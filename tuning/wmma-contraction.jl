@@ -21,9 +21,16 @@ const jsonData = JSON.parse(read(fp, String))
 
 include("../configs/configs.jl")
 
+# GK_PROBLEMS selects contractions by their number in the TCCG suite (1-48, the order of
+# test/benchmark-suite.json), e.g. GK_PROBLEMS=13,14,20; unset or empty means all of them.
 function generate_problems()
+    selection = strip(get(ENV, "GK_PROBLEMS", ""))
+    selected = isempty(selection) ? collect(eachindex(jsonData)) :
+                                    [parse(Int, strip(i)) for i in split(selection, ',')]
+    all(in(eachindex(jsonData)), selected) ||
+        error("GK_PROBLEMS=$selection: contraction numbers must be between 1 and $(length(jsonData))")
     problems = []
-    for el in jsonData
+    for el in jsonData[selected]
         push!(problems, WMMATensorContraction(; name=el["parseableName"], extents=el["extents"],
                                                 data_type, compute_type, accumulate_type, zero_c))
     end
@@ -46,6 +53,7 @@ function create_configs()
         OP_N=Int[],
         OP_K=Int[],
         kernel_str=String[],
+        SPLIT_K=Int[],
         ## layout
         is_A_col_major=Bool[],
         is_B_col_major=Bool[],
@@ -58,6 +66,53 @@ function create_configs()
     )
 end
 
+# All kernels the GPU supports: the asynchronous-copy kernels need sm_80 or later. Exclude
+# them with GEMMKERNELS_TUNE_ASYNC=0 (e.g. to reproduce sweeps that didn't have them). The
+# async kernels come with 2-4 stages, with the fragments of A and B in single registers
+# (pipelined_async_<stages>) or double-buffered (pipelined_async_db_<stages>; see
+# Kernel.matmul_pipelined_async's `double_buffer`); GEMMKERNELS_TUNE_ASYNC_DB=0 leaves out
+# the latter.
+const TUNE_ASYNC = get(ENV, "GEMMKERNELS_TUNE_ASYNC", "1") != "0" &&
+                   CUDA.functional() && CUDA.capability(device()) >= v"8.0"
+const TUNE_ASYNC_DB = TUNE_ASYNC && get(ENV, "GEMMKERNELS_TUNE_ASYNC_DB", "1") != "0"
+const KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
+                            TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
+                            TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
+
+# The number of stages of an async kernel string (pipelined_async_<n> or
+# pipelined_async_db_<n>), and whether it double-buffers the fragments
+async_stages(str) = parse(Int, last(split(str, '_')))
+async_double_buffer(str) = startswith(str, "pipelined_async_db_")
+
+# Split-K (several thread blocks per output tile, each computing part of K) only helps when
+# there are too few output tiles to fill the GPU and K is long enough to divide: it is tried for
+# contractions with fewer than 256 output tiles of 128 × 128 (under two waves on a GPU with
+# 108-142 SMs) and K of at least 1024 (in the TCCG suite: TC13, TC14 and TC19), with these
+# numbers of parts (GK_SPLIT_K; "1" disables it). Only singlestage and the async kernels
+# support it; precheck_config rejects the other combinations without a worker.
+const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), ','))
+
+# GPU memory a configuration allocates on top of the problem's tensors (tune.jl adds it to the
+# measurement worker's memory limit): the split-K workspace, one partial tile per part and
+# output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
+# and the most parts; plus the counters, one Int32 per output tile of the smallest tile shape.
+function extra_gpu_memory(problem)
+    parts = maximum(split_k_values(problem))
+    parts == 1 && return 0
+    D, A, B = problem.modes
+    padded = Configs.pad_extents(problem.extents, problem.modes)
+    M = prod(padded[m] for m in intersect(D, A); init = 1)
+    N = prod(padded[n] for n in intersect(D, B); init = 1)
+    return parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
+end
+
+function split_k_values(problem)
+    D, A, B = problem.modes
+    extent(modes) = prod(problem.extents[m] for m in modes; init = 1)
+    M, N, K = extent(intersect(D, A)), extent(intersect(D, B)), extent(intersect(A, B))
+    return (cld(M, 128) * cld(N, 128) < 256 && K >= 1024) ? SPLIT_K_VALUES : [1]
+end
+
 function config_iterator(problem)
     param_product = shuffle_product(
         2 .^ (3:9),
@@ -66,7 +121,8 @@ function config_iterator(problem)
         2 .^ (0:3),
         2 .^ (0:3),
         [(16, 16, 16), (8, 32, 16), (32, 8, 16)],
-        ["singlestage", "pipelined", "pipelined_ng"],
+        KERNEL_STRINGS,
+        split_k_values(problem),
 
         [false, true],
         [false, true],
@@ -90,6 +146,7 @@ function config_iterator(problem)
         WARPS_N,
         OP_M, OP_N, OP_K,
         kernel_str,
+        SPLIT_K,
 
         is_A_col_major,
         is_B_col_major,
@@ -101,10 +158,108 @@ function config_iterator(problem)
         cta_swizzle_str
     ) for (
         BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
-        (OP_M, OP_N, OP_K), kernel_str, is_A_col_major,
+        (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, is_A_col_major,
         is_B_col_major, is_D_col_major, PERM_M, PERM_N,
         PERM_K, cta_swizzle_str
     ) in param_product)
+end
+
+# Julia's type inference only handles tuples of up to `max_tuple_splat` elements (32 by default)
+# precisely; beyond that, updating the tuple of accumulator fragments allocates, which a kernel
+# can't (an `InvalidIRError`). The paper's results used a GPUCompiler patched to raise the limit
+# (`max_tuple_splat = typemax(Int)` in its `inference_params`), so read the active value rather
+# than assume the default.
+const MAX_TUPLE_SPLAT = try
+    job = CUDA.GPUCompiler.CompilerJob(
+        CUDA.GPUCompiler.methodinstance(typeof(identity), Tuple{Int}),
+        CUDA.compiler_config(nothing; cap = v"8.0"))
+    CUDA.GPUCompiler.inference_params(job).max_tuple_splat
+catch err
+    @warn "Could not read GPUCompiler's max_tuple_splat; assuming Julia's default of 32" exception = err
+    32
+end
+
+# Reject configurations that GemmKernels is certain to reject, without sending them to a
+# compilation worker, where each costs over a second (setting up types and a plan). Every rule
+# implies an error that the worker would raise: the ConfigErrors of `get_config` (block shape,
+# operator shape, elements per thread, warp tile) and of `plan_matmul` (pipelined stages,
+# shared memory, with a lower bound of the kernels' `shmem_size`), for the parameters that
+# `prepare(::TensorContraction)` passes. Configurations with more accumulator fragments per warp
+# than MAX_TUPLE_SPLAT fail to compile (an `InvalidIRError`: updating the tuple of fragments
+# allocates). A split-K configuration whose split equals that of a smaller number of parts in
+# the search space is a "duplicate". Returns the status to record, or `nothing` to compile the
+# configuration.
+# Checked against the outcomes in four sweeps (November 2026 trial, February 2026,
+# December 2025): no configuration that compiled would have been rejected.
+function precheck_config(config; max_shmem)
+    (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel_str) = config
+    SPLIT_K = hasproperty(config, :SPLIT_K) ? config.SPLIT_K : 1
+    warps = WARPS_M * WARPS_N
+    rejected = "config_error_during_prepare"
+
+    # get_config: the block shape is too small
+    (BLOCK_M * BLOCK_K < 128 || BLOCK_K * BLOCK_N < 128 || BLOCK_K < 8) && return rejected
+    # get_config: mismatch between the block shape and the operator shape
+    (BLOCK_M < 2 * OP_M || BLOCK_N < 2 * OP_N || BLOCK_K < OP_K) && return rejected
+    # get_config: at least one element per thread for copying A, B and C
+    (BLOCK_M * BLOCK_K < 32 * warps || BLOCK_K * BLOCK_N < 32 * warps ||
+     BLOCK_M * BLOCK_N < 32 * warps) && return rejected
+    # get_config: the warp tile (BLOCK ÷ WARPS) must be a multiple of the operator shape
+    warp_m, warp_n = BLOCK_M ÷ WARPS_M, BLOCK_N ÷ WARPS_N
+    (warp_m == 0 || warp_n == 0 || warp_m % OP_M != 0 || warp_n % OP_N != 0) && return rejected
+    # plan_matmul: the pipelined kernel needs at least two stages
+    (kernel_str == "pipelined" && BLOCK_K < 2 * OP_K) && return rejected
+    # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
+    if SPLIT_K != 1
+        kernel_str in ("pipelined", "pipelined_ng") && return rejected
+        modes = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
+        padded = Configs.pad_extents(config.extents, modes, (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K))
+        k_tiles = prod(padded[intersect(modes[2], modes[3])]) ÷ BLOCK_K
+        (SPLIT_K < 1 || SPLIT_K > k_tiles) && return rejected
+        # each part computes cld(k_tiles, SPLIT_K) K-tiles, and the parts beyond K are empty:
+        # when a smaller number of parts in the search space gives the same split, only that
+        # one is worth measuring
+        per_part = cld(k_tiles, SPLIT_K)
+        any(s -> 1 <= s < SPLIT_K && cld(k_tiles, s) == per_part, SPLIT_K_VALUES) &&
+            return "duplicate"
+    end
+    # plan_matmul: shared memory. A and B are Float16, D is Float32. The shared layouts of A
+    # and B are padded by 8 elements along their contiguous dimension (M or K for A, K or N for
+    # B, as the tensor is column- or row-major); without the layout, a lower bound. (With the
+    # padding, this caught all 3,700 configurations rejected for their shared memory on a
+    # compilation worker in the 28 November sweep, and none of the 42,140 that compiled.)
+    stages = kernel_str == "pipelined_ng" ? 2 :
+             startswith(kernel_str, "pipelined_async_") ? async_stages(kernel_str) : 1
+    pad_a, pad_b = 0, 0
+    if hasproperty(config, :is_A_col_major) && hasproperty(config, :is_B_col_major)
+        pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
+        pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
+    end
+    shmem = max(4 * BLOCK_M * BLOCK_N,
+                stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
+    shmem > max_shmem && return rejected
+
+    # plan_matmul: the async kernels copy A or B (at least one) with cp.async, which needs a
+    # non-strided GETT layout (the vectorised dimension starts with the tensor's stride-1 mode)
+    # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
+    # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
+    if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
+        _, A, B = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
+        positions(tensor_modes, ordered_modes) = [findfirst(==(m), tensor_modes) for m in ordered_modes]
+        nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
+        dimsA = config.is_A_col_major ? positions(A, collect(config.PERM_M)) :
+                                        positions(A, collect(config.PERM_K))
+        dimsB = config.is_B_col_major ? positions(B, collect(config.PERM_K)) :
+                                        positions(B, collect(config.PERM_N))
+        async_a = dimsA[1] == 1 && nA in (2, 4, 8)
+        async_b = dimsB[1] == 1 && nB in (2, 4, 8)
+        (async_a || async_b) || return rejected
+    end
+
+    # more accumulator fragments per warp than MAX_TUPLE_SPLAT do not compile
+    (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > MAX_TUPLE_SPLAT && return "compilation_error"
+
+    return nothing
 end
 
 function select_configs(configs, problem)
@@ -130,7 +285,9 @@ function repr_row(row)
         print(io, "col-major")
     end
     print(io, ", $(row.cta_swizzle_str) swizzle")
-    print(io, ", $(row.kernel_str) kernel)")
+    print(io, ", $(row.kernel_str) kernel")
+    hasproperty(row, :SPLIT_K) && row.SPLIT_K != 1 && print(io, ", split-K $(row.SPLIT_K)")
+    print(io, ")")
 
     return String(take!(io))
 end
@@ -152,9 +309,11 @@ function create_params(row)
     PERM_N = row.PERM_N
     PERM_K = row.PERM_K
     cta_swizzle = cta_swizzle_string_to_function(row.cta_swizzle_str)
+    # configurations from before split-K have no SPLIT_K column
+    SPLIT_K = hasproperty(row, :SPLIT_K) ? row.SPLIT_K : 1
 
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
-       is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle)
+       is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K)
 end
 
 function kernel_string_to_function(str)
@@ -164,6 +323,8 @@ function kernel_string_to_function(str)
         return Kernel.matmul_pipelined
     elseif str == "pipelined_ng"
         return Kernel.matmul_pipelined_ng
+    elseif startswith(str, "pipelined_async_")
+        return Kernel.matmul_pipelined_async(async_stages(str); double_buffer = async_double_buffer(str))
     else
         error("Unknown kernel string: $str")
     end
