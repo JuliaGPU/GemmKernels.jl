@@ -339,6 +339,7 @@ function prepare_config(problem, config, fake=false)
 
         prepared_state[] = (; problem, data, params, args)
     catch err
+        is_sticky_cuda_error(err) && rethrow()
         log = sprint(Base.showerror, err)
 
         # determine the cause of the error
@@ -358,6 +359,15 @@ function prepare_config(problem, config, fake=false)
 
     return "success"
 end
+
+# A kernel that faults (an illegal or misaligned address, an illegal instruction, a trap, ...)
+# leaves the worker's CUDA context unusable: every later CUDA call on that worker fails with the
+# same error. Such errors are rethrown, so that the main process replaces the worker. Before,
+# they were recorded as an unknown error and the worker was kept: in a test on a branch where
+# row-major D still crashed, every configuration after the first crash then failed to prepare
+# (5,316 configurations of TC1 in 5 minutes, all with the same CUDA error).
+const STICKY_CUDA_ERRORS = (700, 702, 710, 714, 715, 716, 717, 718, 719)
+is_sticky_cuda_error(err) = err isa CuError && Int(err.code) in STICKY_CUDA_ERRORS
 
 # Stop the processes a worker started, such as a ptxas compiling a huge kernel: removing a
 # worker that timed out does not stop them (in the 28 November sweep a ptxas kept running
@@ -400,6 +410,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
                 synchronize()
             end
         catch err
+            is_sticky_cuda_error(err) && rethrow()
             log = sprint(Base.showerror, err)
 
             # NOTE: normally we would expect any configuration here to be executable,
