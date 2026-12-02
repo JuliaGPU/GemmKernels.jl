@@ -28,6 +28,7 @@ try
         include("rowmajor-d.jl")
         include("pipelined-ng-stages.jl")
         include("gett-indexing.jl")
+        include("gett-edge.jl")
     end
 finally
     if myid() == 1

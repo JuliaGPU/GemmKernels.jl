@@ -328,6 +328,71 @@ Base.@propagate_inbounds @inline Layout.tile_pointer(
              isLoadOrStoreStrided, strideOverExtent} =
     pointer(workspace) + (lean_offset(L, tile) - 1) * sizeof(T)
 
+# Partial edge tiles (opt-in, see `createGETTLayout`'s `bounds`). The layouts above require
+# the GEMM dimensions to be multiples of the block shape, so the tensors are padded: whole
+# modes, which for a 128-wide tile over two modes of 72 means padding one to 80, i.e. 11% more
+# work per dimension. GETTLayoutMasked instead lets the last row and column of thread blocks
+# extend past the edge: it wraps a GETT layout, and skips the stores of the tiles of each
+# thread whose logical coordinate lies beyond `bound1` (first dimension) or `bound2` (second
+# dimension). A bound of 0 means that dimension is not masked. A thread's tile never straddles
+# a bound: `setUpGETTKernel` requires the bounds to be multiples of the tile sizes of the
+# copies.
+#
+# Loads beyond a bound need no zeros: a row of A beyond M (a column of B beyond N) only
+# contributes to rows (columns) of D beyond M (N), which are never stored. So instead of
+# masking them, such loads read the last tile within the bound again ("clamped"). Unlike
+# masked loads, that needs no branch and no zero values, and keeps the generated code close to
+# that of the padded layouts. With masked loads, LLVM restructured the main loops of the
+# pipelined kernels, and pipelined_ng spilled registers (TCCG TC13, TC19 and TC24 became
+# 16-34% slower than with padding); with clamped loads, TC19 and TC24 are 4% and 16% faster
+# than with padding.
+abstract type GETTLayoutMasked{T, L, bound1, bound2} <: Layout.LayoutBase{T} end
+
+@inline function in_bounds(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile) where {T, L, bound1, bound2}
+    (bound1 == 0 || tile.base[1] + tile.offset[1] < bound1) &&
+        (bound2 == 0 || tile.base[2] + tile.offset[2] < bound2)
+end
+
+# the tile, moved back to the last tile within the bounds if it lies beyond them
+@inline function clamp_tile(::Type{GETTLayoutMasked{T, L, bound1, bound2}},
+                            tile::Tile{size, names, TT}) where {T, L, bound1, bound2, size, names, TT}
+    G1 = tile.base[1] + tile.offset[1]
+    G2 = tile.base[2] + tile.offset[2]
+    C1 = bound1 == 0 ? G1 : min(G1, oftype(G1, bound1 - size[1]))
+    C2 = bound2 == 0 ? G2 : min(G2, oftype(G2, bound2 - size[2]))
+    return Tile{size, names, TT}(NamedTuple{names}((C1 - tile.offset[1], C2 - tile.offset[2])), tile.offset)
+end
+
+Base.@propagate_inbounds @inline Layout.load(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, workspace, tile::Tile
+    ) where {T, L, bound1, bound2} =
+    Layout.load(L, workspace, clamp_tile(M, tile))
+
+Base.@propagate_inbounds @inline function Layout.store!(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, workspace, value, tile::Tile
+    ) where {T, L, bound1, bound2}
+    if in_bounds(M, tile)
+        Layout.store!(L, workspace, value, tile)
+    end
+    return
+end
+
+# the register fragments of the kernels that copy through registers
+@inline Layout.fragtype(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size::NamedTuple) where {T, L, bound1, bound2} =
+    Layout.fragtype(L, tile_size)
+
+# asynchronous copies: clamped like the loads
+Layout.contiguous_tiles(::Type{GETTLayoutMasked{T, L, bound1, bound2}}) where {T, L, bound1, bound2} =
+    Layout.contiguous_tiles(L)
+
+Base.@propagate_inbounds @inline function Layout.copy_async!(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, shared_layout,
+        shared_workspace, global_workspace, shared_tile::Tile, global_tile::Tile
+    ) where {T, L, bound1, bound2}
+    Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile,
+                       clamp_tile(M, global_tile))
+end
+
 # The address arithmetic of the GETT layouts (see GETTLayoutLean):
 #   :default   the original layouts
 #   :lean32    unsigned 32-bit, without the redundant modulos (tensors < 2^31 elements)
@@ -341,6 +406,7 @@ function createGETTLayout(
     isLoadOrStoreStrided::Bool,
     strideOver::Union{Vector{Int}, Nothing} = nothing;
     indexing::Symbol = :default,
+    bounds::Tuple{Int, Int} = (0, 0),
 )
     (
         divT1, divT2,
@@ -349,7 +415,7 @@ function createGETTLayout(
         isLoadOrStoreStrided, strideOverExtent
     ) = precomputeGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
 
-    if indexing == :default
+    L = if indexing == :default
         if (isColMajor == true)
             GETTLayoutColMajor{DT, divT1, modT1, strides1, divT2, modT2, strides2,
                                isLoadOrStoreStrided, strideOverExtent}
@@ -369,6 +435,9 @@ function createGETTLayout(
                                    isLoadOrStoreStrided, strideOverExtent}
         end
     end
+
+    # partial edge tiles: mask the dimensions with a non-zero bound
+    return bounds == (0, 0) ? L : GETTLayoutMasked{DT, L, bounds[1], bounds[2]}
 end
 
 end
