@@ -132,7 +132,103 @@ const INDEXING_VALUES = String.(strip.(split(get(ENV, "GK_INDEXING", "default,le
 # restores the search space from before).
 const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial"), ',')))
 
-function config_iterator(problem)
+# The order in which configurations are tried (GK_STRATEGY): "random" (the default: a random
+# permutation of the whole space), or "model" (first the configurations a cost model rates
+# best, with every 10th one taken from the random order, then the rest in random order; see
+# tuning/MODEL-ORDER.md).
+const STRATEGY = get(ENV, "GK_STRATEGY", "random")
+STRATEGY in ("random", "model") || error("GK_STRATEGY must be random or model, not $STRATEGY")
+
+include(joinpath(@__DIR__, "model-order.jl"))
+
+config_iterator(problem) = STRATEGY == "model" ? ModelOrderIterator(problem, random_config_iterator(problem)) :
+                                                 random_config_iterator(problem)
+
+const SWIZZLES = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
+                  "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"]
+
+# the GPU, as the cost model sees it (queried once, before tune.jl gives up the GPU)
+const MODEL_GPU = Ref{Any}(nothing)
+function model_gpu()
+    MODEL_GPU[] === nothing || return MODEL_GPU[]
+    dev = device()
+    attr(a) = CUDA.attribute(dev, a)
+    gpu = ModelOrder.GPUInfo(; sms = attr(CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
+                         smem_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR),
+                         smem_per_block = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
+                         regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
+                         max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
+                         max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
+                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)))
+    MODEL_GPU[] = gpu
+end
+
+# The model's order, with every RANDOM_EVERY-th configuration from the random order. Its
+# length is that of the whole space (as tune.jl reports coverage); configurations it yields
+# twice are skipped by tune.jl.
+# Revision 3 (see MODEL-ORDER.md): every 3rd configuration comes from the random order, and
+# those random configurations are drawn first from the ones the model estimates within
+# MODEL_FILTER (GK_MODEL_FILTER, default 3) times its best estimate; only when the random order
+# has no more of those does it continue with the rest of the space (in a new random order).
+const RANDOM_EVERY = ModelOrder.REVISION >= 3 ? 3 : 10
+const MODEL_FILTER = ModelOrder.REVISION >= 3 ? parse(Float64, get(ENV, "GK_MODEL_FILTER", "3")) : Inf
+
+struct ModelOrderIterator{R}
+    problem::Any
+    random::R
+end
+
+Base.length(it::ModelOrderIterator) = length(it.random)
+
+# The model's order of a problem's configurations, computed once (tune.jl does so before the
+# problem's sweep starts, so that the workers starting up do not slow it down; it reports the
+# time, which compare-orders.jl adds to the model's runs)
+const MODEL_ORDERS = Dict{String, Any}()
+function model_order(problem)
+    get!(MODEL_ORDERS, problem.name) do
+        gpu = model_gpu()
+        t = @elapsed candidates = ModelOrder.ordered_candidates(
+            problem.name, [problem.extents...];
+            kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
+            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES, swizzles = SWIZZLES,
+            gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
+        @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
+        (candidates, t)
+    end
+end
+
+function Base.iterate(it::ModelOrderIterator, state = nothing)
+    if state === nothing
+        candidates, _ = model_order(it.problem)
+        p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
+        # the best estimate (the first candidate's: the order starts with the lowest estimate)
+        best = isempty(candidates) ? Inf : ModelOrder.score(first(candidates); gpu = model_gpu(), problem = p)
+        # random phase 1: filtered by the model; phase 2: the rest, in a new random order
+        state = (candidates, 1, 0, (1, it.random, nothing), (p, best))
+    end
+    candidates, i, n, (phase, random, rstate), (p, best) = state
+    n += 1
+    # every RANDOM_EVERY-th, and after the model's list, from the random order
+    if n % RANDOM_EVERY == 0 || i > length(candidates)
+        while true
+            r = rstate === nothing ? iterate(random) : iterate(random, rstate)
+            if r === nothing
+                phase == 1 && isfinite(MODEL_FILTER) || return nothing
+                phase, random, rstate = 2, random_config_iterator(it.problem), nothing
+                continue
+            end
+            rstate = r[2]
+            if phase == 1 && isfinite(MODEL_FILTER) &&
+               !(ModelOrder.score(r[1]; gpu = model_gpu(), problem = p) <= MODEL_FILTER * best)
+                continue
+            end
+            return r[1], (candidates, i, n, (phase, random, rstate), (p, best))
+        end
+    end
+    return candidates[i], (candidates, i + 1, n, (phase, random, rstate), (p, best))
+end
+
+function random_config_iterator(problem)
     param_product = shuffle_product(
         2 .^ (3:9),
         2 .^ (3:9),
@@ -152,8 +248,7 @@ function config_iterator(problem)
         permutations(intersect(problem.modes[1], problem.modes[3])),
         permutations(intersect(problem.modes[2], problem.modes[3])),
 
-        ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
-         "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"]
+        SWIZZLES
     )
 
     return ((;
@@ -282,13 +377,13 @@ function precheck_config(config; max_shmem)
     # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
     # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
     if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
-        _, A, B = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
-        positions(tensor_modes, ordered_modes) = [findfirst(==(m), tensor_modes) for m in ordered_modes]
+        p = ModelOrder.Problem(config.name, collect(config.extents))
+        _, A, B = p.modes
         nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
-        dimsA = config.is_A_col_major ? positions(A, collect(config.PERM_M)) :
-                                        positions(A, collect(config.PERM_K))
-        dimsB = config.is_B_col_major ? positions(B, collect(config.PERM_K)) :
-                                        positions(B, collect(config.PERM_N))
+        dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
+                                        ModelOrder.positions(A, collect(config.PERM_K))
+        dimsB = config.is_B_col_major ? ModelOrder.positions(B, collect(config.PERM_K)) :
+                                        ModelOrder.positions(B, collect(config.PERM_N))
         async_a = dimsA[1] == 1 && nA in (2, 4, 8)
         async_b = dimsB[1] == 1 && nB in (2, 4, 8)
         (async_a || async_b) || return rejected
