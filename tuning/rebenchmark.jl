@@ -29,7 +29,9 @@ end
 
 best_path = joinpath(@__DIR__, "best-configs.bin")
 isfile(best_path) && mv(best_path, best_path * ".old"; force = true)
-best_configs = benchmark_configs(copy(all_configs))
+# a kernel cache of its own, deleted when Julia exits, instead of the shared scratch folder
+kernel_cache_run = KERNEL_CACHE_CLEANUP ? mktempdir(get_scratch!(GemmKernels, "matmul_cache"); prefix = "rebenchmark-") : nothing
+best_configs = benchmark_configs(copy(all_configs); kernel_cache_run)
 serialize(best_path, best_configs)
 @info "Wrote $best_path"
 plot_best_configs(all_configs, best_configs)
