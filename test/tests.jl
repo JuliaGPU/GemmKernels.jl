@@ -13,6 +13,7 @@ try
     @testset runner=DistributedTestRunner() "GemmKernels.jl" begin
         include("tiling.jl")
         include("cta-swizzle.jl")
+        include("block-shape.jl")
         include("matmul.jl")
         include("blas.jl")
         include("async-copy.jl")
