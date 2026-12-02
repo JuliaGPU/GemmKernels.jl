@@ -25,6 +25,7 @@ try
         include("baseline.jl")
         include("kernel-cache.jl")
         include("rowmajor-d.jl")
+        include("pipelined-ng-stages.jl")
     end
 finally
     if myid() == 1
