@@ -11,12 +11,16 @@ OVERRIDE_perm_N = nothing
 OVERRIDE_perm_K = nothing
 OVERRIDE_cta_swizzle = nothing
 
+# the masked layouts handle dimensions that are not multiples of the block shape
+GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutMasked}) = false
+
 struct GETTPlan <: AbstractAlgorithmPlan
     gemmConf
 end
 
 export createGETTContractionPlan
-function createGETTContractionPlan(desc::ContractionDescriptor)
+function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol=:default,
+                                   edge::Symbol=:pad)
     # Get the modes from the contraction descriptor.
     modeA, modeB, modeC, modeD = desc.modeA, desc.modeB, desc.modeC, desc.modeD
 
@@ -270,18 +274,36 @@ function createGETTContractionPlan(desc::ContractionDescriptor)
         K = prod(desc.descA.extent[dimensionsAK]),
     )
 
+    # Partial edge tiles (edge = :partial): the M and N dimensions need not be multiples of the
+    # block shape; the layouts skip the stores of the tiles beyond them, and clamp their loads
+    # (see GETTLayout.GETTLayoutMasked).
+    edge in (:pad, :partial) || throw(ArgumentError("edge must be :pad or :partial, but is :$edge"))
+    boundsA, boundsB, boundsD = edge == :partial ?
+        ((gemmShape.M, 0), (0, gemmShape.N), (gemmShape.M, gemmShape.N)) : ((0, 0), (0, 0), (0, 0))
+
+    # 32-bit address arithmetic only works if every offset fits
+    if indexing == :lean32
+        for (name, tdesc) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
+            prod(tdesc.extent) <= typemax(Int32) ||
+                throw(GemmKernels.ConfigError("indexing = :lean32 needs tensors with fewer than 2^31 elements, but $name has $(prod(tdesc.extent))"))
+        end
+    end
+
     TensorLayoutA =
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
-                                    isColMajorA, isLoadStridedA, strideOverA)
+                                    isColMajorA, isLoadStridedA, strideOverA; indexing,
+                                    bounds = boundsA)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
-                                    isColMajorB, isLoadStridedB, strideOverB)
+                                    isColMajorB, isLoadStridedB, strideOverB; indexing,
+                                    bounds = boundsB)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
-                                    isColMajorD, isStoreStridedD, strideOverD)
+                                    isColMajorD, isStoreStridedD, strideOverD; indexing,
+                                    bounds = boundsD)
 
     return (
         gemmShape,
@@ -292,17 +314,43 @@ function createGETTContractionPlan(desc::ContractionDescriptor)
     )
 end
 
+is_packed_colmajor(desc::TensorDescriptor) =
+    desc.stride == cumprod([1; desc.extent[1:end-1]])
+
+# Reject contractions the GETT kernels would silently compute incorrectly.
+function check_gett_support(desc::ContractionDescriptor, β)
+    # The GETT layouts compute addresses from the extents only, assuming a dense
+    # column-major tensor.
+    for (name, tdesc) in (("A", desc.descA), ("B", desc.descB), ("C", desc.descC), ("D", desc.descD))
+        is_packed_colmajor(tdesc) ||
+            throw(ArgumentError("GETT contractions only support dense column-major tensors, but $name has extents $(tdesc.extent) and strides $(tdesc.stride)."))
+    end
+
+    # C is loaded using the layout of D (as in cuTENSOR, C and D must have identical
+    # modes, extents and data types).
+    if !iszero(β)
+        desc.modeC == desc.modeD ||
+            throw(ArgumentError("The modes of C ($(desc.modeC)) and D ($(desc.modeD)) must be identical."))
+        desc.descC.extent == desc.descD.extent ||
+            throw(ArgumentError("The extents of C ($(desc.descC.extent)) and D ($(desc.descD.extent)) must be identical."))
+        desc.descC.dataType == desc.descD.dataType ||
+            throw(ArgumentError("The data types of C ($(desc.descC.dataType)) and D ($(desc.descD.dataType)) must be identical."))
+    end
+end
+
 export setUpGETTKernel
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
-                         α, β)
+                         α, β; indexing::Symbol=:default, edge::Symbol=:pad)
+    check_gett_support(desc, β)
+
     (
         gemmShape,
         TensorLayoutA, isColMajorA,
         TensorLayoutB, isColMajorB,
         TensorLayoutC,
         TensorLayoutD, isColMajorD
-    ) = createGETTContractionPlan(desc)
+    ) = createGETTContractionPlan(desc; indexing, edge)
 
     if (isColMajorA)
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},
@@ -340,13 +388,16 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
                             Layout.UnsafeAlignedRowMajor{desc.accumulateType}
                         end
 
-    # TODO: conditionally use blockShape and other things.
-    gemmConf = GemmKernels.get_config(
-        gemm_shape = gemmShape,
-        block_shape = blockShape,
-        warps_per_block = warpsPerBlock,
+    # Only pass the parameters the user specified, so that get_config() falls back to its
+    # heuristics for the others (passing `nothing` would override those defaults).
+    user_params = (; block_shape = blockShape, warps_per_block = warpsPerBlock,
+                     compute_warp = computeWarp)
+    user_params = NamedTuple(k => v for (k, v) in pairs(user_params) if v !== nothing)
 
-        compute_warp = computeWarp,
+    gemmConf = GemmKernels.get_config(;
+        user_params...,
+
+        gemm_shape = gemmShape,
 
         operator = operator,
 
@@ -366,6 +417,31 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
 
         cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity
     )
+
+    # Partial edge tiles: get_config does not check the masked layouts' dimensions. K must
+    # still be a multiple of the block shape (the kernels' K loops assume it), and no thread's
+    # copy tile may straddle the edge of M or N (the layouts mask whole tiles).
+    if edge == :partial
+        (; M, N, K) = gemmConf.matmul_shape
+        K % gemmConf.block_shape.K == 0 ||
+            throw(GemmKernels.ConfigError("With edge = :partial, K ($K) must still be a multiple of BLOCK_K ($(gemmConf.block_shape.K))"))
+        (M % gemmConf.mem_a_thread.M == 0 && M % gemmConf.mem_cd_thread.M == 0 &&
+         N % gemmConf.mem_b_thread.N == 0 && N % gemmConf.mem_cd_thread.N == 0) ||
+            throw(GemmKernels.ConfigError("With edge = :partial, M ($M) and N ($N) must be multiples of the copy tiles ($(gemmConf.mem_a_thread), $(gemmConf.mem_b_thread), $(gemmConf.mem_cd_thread))"))
+    end
+
+    # The copies of the GETT layouts must not cross from one tensor mode into the next (see
+    # GETTLayout.copy_tile_crossing): reject such configurations instead of computing wrong
+    # results.
+    for (name, layout, tile) in (("A", gemmConf.global_a_layout, gemmConf.mem_a_thread),
+                                 ("B", gemmConf.global_b_layout, gemmConf.mem_b_thread),
+                                 ("C", gemmConf.global_c_layout, gemmConf.mem_cd_thread),
+                                 ("D", gemmConf.global_d_layout, gemmConf.mem_cd_thread))
+        crossing = GETTLayout.copy_tile_crossing(layout, tile)
+        crossing === nothing && continue
+        d, n, run = crossing
+        throw(GemmKernels.ConfigError("The copies of $name ($n consecutive elements along $(keys(tile)[d])) would cross a tensor mode boundary: the leading mode(s) of $(keys(tile)[d]) in $name span $run elements, which is not a multiple of $n."))
+    end
 
     return GETTPlan(gemmConf)
 end
