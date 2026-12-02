@@ -31,7 +31,9 @@ function curve(df)
     (ok.found_after, accumulate(min, ok.time))
 end
 # the time the cost model took to order the configurations, before the sweep's clock started
-# (" - cost model: N configurations in order, in T s" in the run's log): added to its curve
+# (" - cost model: N configurations in order, in T s" in the run's log): added to its curve.
+# Since tune.jl counts the ranking within each problem's time (" - cost model: ranked N
+# configurations in T s, within the problem's time"), newer logs do not match, and add nothing.
 function ordering_time(file)
     log = replace(file, r"\.arrow$" => ".log")
     isfile(log) || return 0.0
