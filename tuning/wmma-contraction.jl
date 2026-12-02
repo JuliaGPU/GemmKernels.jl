@@ -132,103 +132,7 @@ const INDEXING_VALUES = String.(strip.(split(get(ENV, "GK_INDEXING", "default,le
 # restores the search space from before).
 const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial"), ',')))
 
-# The order in which configurations are tried (GK_STRATEGY): "random" (the default: a random
-# permutation of the whole space), or "model" (first the configurations a cost model rates
-# best, with every 10th one taken from the random order, then the rest in random order; see
-# tuning/MODEL-ORDER.md).
-const STRATEGY = get(ENV, "GK_STRATEGY", "random")
-STRATEGY in ("random", "model") || error("GK_STRATEGY must be random or model, not $STRATEGY")
-
-include(joinpath(@__DIR__, "model-order.jl"))
-
-config_iterator(problem) = STRATEGY == "model" ? ModelOrderIterator(problem, random_config_iterator(problem)) :
-                                                 random_config_iterator(problem)
-
-const SWIZZLES = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
-                  "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"]
-
-# the GPU, as the cost model sees it (queried once, before tune.jl gives up the GPU)
-const MODEL_GPU = Ref{Any}(nothing)
-function model_gpu()
-    MODEL_GPU[] === nothing || return MODEL_GPU[]
-    dev = device()
-    attr(a) = CUDA.attribute(dev, a)
-    gpu = ModelOrder.GPUInfo(; sms = attr(CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
-                         smem_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR),
-                         smem_per_block = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
-                         regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
-                         max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
-                         max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
-                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)))
-    MODEL_GPU[] = gpu
-end
-
-# The model's order, with every RANDOM_EVERY-th configuration from the random order. Its
-# length is that of the whole space (as tune.jl reports coverage); configurations it yields
-# twice are skipped by tune.jl.
-# Revision 3 (see MODEL-ORDER.md): every 3rd configuration comes from the random order, and
-# those random configurations are drawn first from the ones the model estimates within
-# MODEL_FILTER (GK_MODEL_FILTER, default 3) times its best estimate; only when the random order
-# has no more of those does it continue with the rest of the space (in a new random order).
-const RANDOM_EVERY = ModelOrder.REVISION >= 3 ? 3 : 10
-const MODEL_FILTER = ModelOrder.REVISION >= 3 ? parse(Float64, get(ENV, "GK_MODEL_FILTER", "3")) : Inf
-
-struct ModelOrderIterator{R}
-    problem::Any
-    random::R
-end
-
-Base.length(it::ModelOrderIterator) = length(it.random)
-
-# The model's order of a problem's configurations, computed once (tune.jl does so before the
-# problem's sweep starts, so that the workers starting up do not slow it down; it reports the
-# time, which compare-orders.jl adds to the model's runs)
-const MODEL_ORDERS = Dict{String, Any}()
-function model_order(problem)
-    get!(MODEL_ORDERS, problem.name) do
-        gpu = model_gpu()
-        t = @elapsed candidates = ModelOrder.ordered_candidates(
-            problem.name, [problem.extents...];
-            kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
-            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES, swizzles = SWIZZLES,
-            gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
-        @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
-        (candidates, t)
-    end
-end
-
-function Base.iterate(it::ModelOrderIterator, state = nothing)
-    if state === nothing
-        candidates, _ = model_order(it.problem)
-        p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
-        # the best estimate (the first candidate's: the order starts with the lowest estimate)
-        best = isempty(candidates) ? Inf : ModelOrder.score(first(candidates); gpu = model_gpu(), problem = p)
-        # random phase 1: filtered by the model; phase 2: the rest, in a new random order
-        state = (candidates, 1, 0, (1, it.random, nothing), (p, best))
-    end
-    candidates, i, n, (phase, random, rstate), (p, best) = state
-    n += 1
-    # every RANDOM_EVERY-th, and after the model's list, from the random order
-    if n % RANDOM_EVERY == 0 || i > length(candidates)
-        while true
-            r = rstate === nothing ? iterate(random) : iterate(random, rstate)
-            if r === nothing
-                phase == 1 && isfinite(MODEL_FILTER) || return nothing
-                phase, random, rstate = 2, random_config_iterator(it.problem), nothing
-                continue
-            end
-            rstate = r[2]
-            if phase == 1 && isfinite(MODEL_FILTER) &&
-               !(ModelOrder.score(r[1]; gpu = model_gpu(), problem = p) <= MODEL_FILTER * best)
-                continue
-            end
-            return r[1], (candidates, i, n, (phase, random, rstate), (p, best))
-        end
-    end
-    return candidates[i], (candidates, i + 1, n, (phase, random, rstate), (p, best))
-end
-
-function random_config_iterator(problem)
+function config_iterator(problem)
     param_product = shuffle_product(
         2 .^ (3:9),
         2 .^ (3:9),
@@ -248,7 +152,8 @@ function random_config_iterator(problem)
         permutations(intersect(problem.modes[1], problem.modes[3])),
         permutations(intersect(problem.modes[2], problem.modes[3])),
 
-        SWIZZLES
+        ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8", "horizontal-16",
+         "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"]
     )
 
     return ((;
@@ -377,13 +282,13 @@ function precheck_config(config; max_shmem)
     # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
     # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
     if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
-        p = ModelOrder.Problem(config.name, collect(config.extents))
-        _, A, B = p.modes
+        _, A, B = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
+        positions(tensor_modes, ordered_modes) = [findfirst(==(m), tensor_modes) for m in ordered_modes]
         nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
-        dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
-                                        ModelOrder.positions(A, collect(config.PERM_K))
-        dimsB = config.is_B_col_major ? ModelOrder.positions(B, collect(config.PERM_K)) :
-                                        ModelOrder.positions(B, collect(config.PERM_N))
+        dimsA = config.is_A_col_major ? positions(A, collect(config.PERM_M)) :
+                                        positions(A, collect(config.PERM_K))
+        dimsB = config.is_B_col_major ? positions(B, collect(config.PERM_K)) :
+                                        positions(B, collect(config.PERM_N))
         async_a = dimsA[1] == 1 && nA in (2, 4, 8)
         async_b = dimsB[1] == 1 && nB in (2, 4, 8)
         (async_a || async_b) || return rejected
@@ -487,12 +392,6 @@ end
 
 ## output
 
-# Plots the best configuration of every problem relative to cuTENSOR with its GETT algorithm
-# forced (baseline_times = 100%, as in the paper): the bars. If best_configs has the times of
-# cuTENSOR with its own choice of algorithm (baseline_own_times), they are drawn relative to the
-# same 100% as blue markers, so that higher is faster for both: a marker above a bar means that
-# cuTENSOR's own choice beats our best configuration. Also writes both times per problem to
-# <device>.csv.
 function plot_best_configs(all_configs, best_configs)
     markershapes = Dict(
         "NN" => :circle,
@@ -503,10 +402,7 @@ function plot_best_configs(all_configs, best_configs)
 
     p = plot()
     plot!(guidefontsize=8)
-    ylabel!("Performance relative to cuTENSOR (GETT) [%]")
-    own = hasproperty(best_configs, :baseline_own_times)
-    own || @warn "best-configs.bin has no times for cuTENSOR with its own choice of algorithm; remove it to benchmark again"
-    own_ratios = Float64[]   # cuTENSOR's own choice, relative to cuTENSOR with GETT forced
+    ylabel!("Performance relative to cuTENSOR [%]")
 
     problems = generate_problems()
     idx = 1:length(problems)
@@ -520,11 +416,10 @@ function plot_best_configs(all_configs, best_configs)
     for (i, problem) in enumerate(problems)
         name_idx = findfirst(el -> el["parseableName"] == problem.name, jsonData)
         name_idx == nothing && error("Unknown parseable name: $(problem.name)")
-        push!(labels, "$name_idx")   # the TC's number, also when GK_PROBLEMS selects a subset
+        push!(labels, "$i")
 
         best_config = select_configs(best_configs, problem)
         if isempty(best_config)
-            push!(own_ratios, NaN)
             push!(coverage, 0)
             push!(ratios, 0)
             push!(ratios_lo, 0)
@@ -537,9 +432,6 @@ function plot_best_configs(all_configs, best_configs)
         push!(ratios, 100 * perf_ratio(best_config.gemmkernels_times, best_config.baseline_times))
         push!(ratios_lo, 100 * perf_ratio_lo(best_config.gemmkernels_times, best_config.baseline_times))
         push!(ratios_hi, 100 * perf_ratio_hi(best_config.gemmkernels_times, best_config.baseline_times))
-        # (NaN, i.e. no marker, if cuTENSOR's own choice failed to run: its times are infinite)
-        own_ratio = own ? 100 * perf_ratio(best_config.baseline_own_times, best_config.baseline_times) : NaN
-        push!(own_ratios, isfinite(own_ratio) && own_ratio > 0 ? own_ratio : NaN)
         push!(coverage, 100 * size(configs, 1) / length(config_iterator(problem)))
     end
 
@@ -558,113 +450,35 @@ function plot_best_configs(all_configs, best_configs)
 
     mean_speedup = geomean(filter(>=(1e-6), ratios))
     mean_speedup_combine = geomean(max.(ratios, 100))
-    own_valid = filter(!isnan, own_ratios)
-    mean_own = isempty(own_valid) ? NaN : geomean(own_valid)
-
-    # Logarithmic y-axis, from just below the lowest to just above the highest bar, error bar or
-    # diamond, so that nothing is cut off: on a log scale, 2x faster and 2x slower look alike, and
-    # outliers (forced GETT is 10-14x slower than cuTENSOR's own choice on TC14, 28 and 30) don't
-    # squash the other bars. Missing bars (no result for a TC) are left out.
-    present(r) = r > 0 ? Float64(r) : NaN
-    bars = present.(ratios)
-    bars_lo = present.(ratios_lo)
-    bars_hi = present.(ratios_hi)
-    shown = filter(isfinite, vcat(bars, bars_lo, bars_hi, own_ratios, [mean_speedup, mean_speedup_combine, 100]))
-    ylo, yhi = minimum(shown) / 1.15, maximum(shown) * 1.15
-
-    # gridlines at round percentages: the densest set that gives at most 16 within the range
-    tick_sets = (
-        [10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300,
-         350, 400, 500, 600, 700, 800, 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000],
-        [10, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 200, 250, 300, 400, 500, 700, 1000,
-         1500, 2000, 3000, 5000, 10000],
-        [10, 20, 30, 50, 70, 100, 150, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000],
-        [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000])
-    in_range(set) = filter(t -> ylo <= t <= yhi, set)
-    k = findfirst(set -> length(in_range(set)) <= 16, tick_sets)
-    ticks = in_range(tick_sets[something(k, length(tick_sets))])
 
     bar!(p, idx, legend=false,
          xticks=(idx, labels), xrotation=90, xtickfont=font(5),
-         bars, err=(bars .- bars_lo, bars_hi .- bars), fillto=100,   # faster: up from 100%, slower: down
-         color=colors, yscale=:log10, ylims=(ylo, yhi),
-         yticks=(ticks, ["$(t)%" for t in ticks]), ytickfont=font(6),
-         grid=:y, gridalpha=0.3, gridlinewidth=0.5,
+         ratios, err=(ratios .- ratios_lo, ratios_hi .- ratios),
+         color=colors, ylims=(0, max(mean_speedup + 10, mean_speedup_combine + 10, 150)),
+        #  series_annotations=text.(annotations, :top, 6, rotation = 90),
          # xxx: work around title getting cut off
          left_margin=1Plots.cm, bottom_margin=1Plots.cm)
-    hline!([100], color=:gray, linewidth=0.8)   # cuTENSOR with GETT forced
 
-    # put our relative performance at the base of each bar (100%), running along the bar
-    for (x, r) in zip(idx, ratios)
-        r > 0 || continue
-        label = " $(round(Int, r))% "
-        if r >= 100
-            annotate!(p, x, 100, text(label, 4, rotation=90, :left))
-        else
-            annotate!(p, x, 100, text(label, 4, rotation=90, :right))
-        end
+    # # put the coverage percentage and relative performance in the bar
+    # annotations = map(coverage, ratios) do cov_pct, perf_pct
+    #     "   $(round(Int, cov_pct))% | $(round(Int, perf_pct))%"
+    # end
+    # annotate!(p, idx, 0, text.(annotations, 4, rotation=90, :left))
+
+    # put the coverage percentage and relative performance in the bar
+    annotations = map(coverage, ratios) do cov_pct, perf_pct
+        "   $(round(Int, perf_pct))%"
     end
+    annotate!(p, idx, 0, text.(annotations, 4, rotation=90, :left))
 
     # draw geometric mean of speedup factors
-    label_x = min(9, length(idx))
+    text_margin = 0.25
     hline!([mean_speedup], color=:black, linestyle=:dash)
-    # GM2 >= GM1 (when every TC has a result): GM1's label goes below its line, GM2's above it
-    annotate!(p, label_x, mean_speedup / 1.01, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :top, color=:black))
+    annotate!(p, 9, mean_speedup + text_margin, text(L"\mathrm{GM}_1: %$(round(Int, mean_speedup))\%", 7, rotation=0, :left, :bottom, color=:black))
 
     hline!([mean_speedup_combine], color=:red, linestyle=:dash)
-    annotate!(p, label_x, mean_speedup_combine * 1.01, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
-
-    # cuTENSOR with its own choice of algorithm, relative to the same 100%, and its geometric mean
-    if !isempty(own_valid)
-        scatter!(p, idx, own_ratios, marker=:diamond, markersize=2.5, markerstrokewidth=0, color=:blue)
-        hline!([mean_own], color=:blue, linestyle=:dot)
-        annotate!(p, max(1, length(idx) ÷ 2), mean_own * 1.01, text("cuTENSOR, own choice (diamonds), GM: $(round(Int, mean_own))%", 7, rotation=0, :left, :bottom, color=:blue))
-    end
+    annotate!(p, 9, mean_speedup_combine + text_margin, text(L"\mathrm{GM}_2: %$(round(Int, mean_speedup_combine))\%", 7, rotation=0, :left, :bottom, color=:red))
 
     plot!(size=(600, 325)) # default (600, 400)
     savefig(p, joinpath(@__DIR__, "$(name(device())).pdf"))
-
-    write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
-end
-
-# One line per problem: our best time and both cuTENSOR times (minimum over the samples, in µs),
-# our performance relative to each (pct_of_cutensor_gett is the plot's bar), and cuTENSOR's own
-# choice relative to GETT forced (the plot's marker). Higher is faster throughout. (The kernels
-# cuTENSOR ran are in baseline-data.bin.)
-function write_best_configs_csv(best_configs, path)
-    us(times) = round(1e6 * minimum(times); digits = 2)
-    pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
-    cols = filter(c -> hasproperty(best_configs, c), cols)
-    own = hasproperty(best_configs, :baseline_own_times)
-    # the SM clock (MHz) right after the fastest run of each (results from before tune.jl
-    # recorded clocks: NaN)
-    clocked = hasproperty(best_configs, :gemmkernels_clocks)
-    function mhz(r, times, clocks)
-        (clocked && hasproperty(r, clocks)) || return NaN
-        t, c = r[times], r[clocks]
-        length(t) == length(c) && !isempty(t) ? c[argmin(t)] : NaN
-    end
-    open(path, "w") do io
-        println(io, join(["tc", "name", "ours_us", "cutensor_gett_us", "cutensor_own_us",
-                          "pct_of_cutensor_gett", "pct_of_cutensor_own", "cutensor_own_pct_of_gett",
-                          string.(cols)...,
-                          "ours_sm_clock_mhz", "cutensor_gett_sm_clock_mhz", "cutensor_own_sm_clock_mhz"], ","))
-        for problem in generate_problems()
-            i = findfirst(el -> el["parseableName"] == problem.name, jsonData)
-            rows = select_configs(best_configs, problem)
-            (rows === nothing || isempty(rows)) && continue
-            r = rows[1, :]
-            own_us = own ? us(r.baseline_own_times) : NaN
-            own_pct = own ? pct(r.gemmkernels_times, r.baseline_own_times) : NaN
-            own_gett_pct = own ? pct(r.baseline_own_times, r.baseline_times) : NaN
-            println(io, join(Any[i, problem.name, us(r.gemmkernels_times), us(r.baseline_times), own_us,
-                                 pct(r.gemmkernels_times, r.baseline_times), own_pct, own_gett_pct,
-                                 (r[c] for c in cols)...,
-                                 mhz(r, :gemmkernels_times, :gemmkernels_clocks),
-                                 mhz(r, :baseline_times, :baseline_clocks),
-                                 mhz(r, :baseline_own_times, :baseline_own_clocks)], ","))
-        end
-    end
-    @info "Wrote $path"
 end
