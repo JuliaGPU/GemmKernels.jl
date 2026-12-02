@@ -22,6 +22,7 @@ try
         include("contraction-configs.jl")
         include("split-k.jl")
         include("tuning-overrides.jl")
+        include("baseline.jl")
     end
 finally
     if myid() == 1
