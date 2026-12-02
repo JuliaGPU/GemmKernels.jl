@@ -1,5 +1,7 @@
 # Profile the best configuration of some TCCG contractions, and cuTENSOR on the same data,
-# with Nsight Compute: one launch each, inside an NVTX range "TC<n> ours" or "TC<n> cutensor".
+# with Nsight Compute: one launch each, inside an NVTX range "TC<n> ours", "TC<n> cutensor"
+# (cuTENSOR with its GETT algorithm forced, as in the paper) or "TC<n> cutensor own" (cuTENSOR
+# with its own choice of algorithm).
 #
 # usage (on the GPU machine, with nothing else running on the GPU; Nsight Compute needs access
 # to the GPU performance counters, i.e. root, unless the driver allows it for all users):
@@ -51,8 +53,10 @@ function profile_tc(tc, problem, config)
     initialize_data(problem, data...)
     reference = Array(calculate_reference(problem, data...))
 
-    baseline_args = prepare_baseline(problem, data...)
+    baseline_args = prepare_baseline(problem, data...; algo = :gett)
     execute_baseline(problem, data...; baseline_args...)
+    own_args = prepare_baseline(problem, data...; algo = :default)
+    execute_baseline(problem, data...; own_args...)
 
     # each variant: compile, warm up and verify outside the profiled range, then profile
     valid = true
@@ -76,6 +80,7 @@ function profile_tc(tc, problem, config)
         CUDA.@profile external=true NVTX.@range label execute(problem, data...; args...)
     end
     CUDA.@profile external=true NVTX.@range "TC$tc cutensor" execute_baseline(problem, data...; baseline_args...)
+    CUDA.@profile external=true NVTX.@range "TC$tc cutensor own" execute_baseline(problem, data...; own_args...)
 
     foreach(CUDA.unsafe_free!, data)
     return valid

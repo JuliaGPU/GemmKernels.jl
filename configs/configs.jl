@@ -838,7 +838,11 @@ function calculate_reference(tc::TensorContraction, a, b, c, d)
     end
 end
 
-function prepare_baseline(tc::TensorContraction, a, b, c, d)
+# algo: :gett forces cuTENSOR's GETT algorithm (the baseline of the paper); :default lets
+# cuTENSOR choose with its own heuristic (CUTENSOR_ALGO_DEFAULT), which may also pick TTGT
+# (transpose, GEMM, transpose). The plan allocates any workspace the algorithm needs.
+function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :gett)
+    algo in (:gett, :default) || throw(ArgumentError("algo must be :gett or :default, not :$algo"))
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
         b = padded_view(b, tc.extents[tc.modes[3]]),
@@ -852,7 +856,7 @@ function prepare_baseline(tc::TensorContraction, a, b, c, d)
             b, tc.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
             d, tc.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY,
             cuTENSOR.CUTENSOR_OP_IDENTITY,
-            algo=cuTENSOR.CUTENSOR_ALGO_GETT,
+            algo = algo == :gett ? cuTENSOR.CUTENSOR_ALGO_GETT : cuTENSOR.CUTENSOR_ALGO_DEFAULT,
             compute_type=tc.accumulate_type
         )
 

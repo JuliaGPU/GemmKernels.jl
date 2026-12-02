@@ -130,10 +130,13 @@ const WORKER_CODE = quote
         data = allocate_data(problem)
         initialize_data(problem, data...)
         reference = Array(calculate_reference(problem, data...))
-        baseline_args = prepare_baseline(problem, data...)
+        # cuTENSOR twice: GETT forced (as in the paper) and its own choice of algorithm
+        baseline_args = prepare_baseline(problem, data...; algo = :gett)
         execute_baseline(problem, data...; baseline_args...)
+        own_args = prepare_baseline(problem, data...; algo = :default)
+        execute_baseline(problem, data...; own_args...)
         synchronize()
-        STATE[] = (; problem, data, reference, baseline_args)
+        STATE[] = (; problem, data, reference, baseline_args, own_args)
         return
     end
 
@@ -168,10 +171,12 @@ const WORKER_CODE = quote
         end
     end
 
-    function measure_baseline(samples)
-        (; problem, data, baseline_args) = STATE[]
+    # own = true: cuTENSOR with its own choice of algorithm instead of GETT forced
+    function measure_baseline(samples, own = false)
+        (; problem, data, baseline_args, own_args) = STATE[]
+        args = own ? own_args : baseline_args
         return minimum(1:samples) do _
-            device_time(CUDA.@profile concurrent=false execute_baseline(problem, data...; baseline_args...))
+            device_time(CUDA.@profile concurrent=false execute_baseline(problem, data...; args...))
         end
     end
 
@@ -215,7 +220,8 @@ function main()
 
         remotecall_fetch(setup_problem, w, problem)
         cutensor = remotecall_fetch(measure_baseline, w, SAMPLES)
-        println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs")
+        cutensor_own = remotecall_fetch(measure_baseline, w, SAMPLES, true)
+        println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs with GETT forced, $(round(cutensor_own * 1e6; digits=1)) μs with its own choice")
 
         for var in (SET == "indexing" ? indexing_variants(tc) : SET == "edge" ? edge_variants(tc) :
                     SET == "asyncdb" ? asyncdb_variants(tc) : variants(tc))
@@ -223,13 +229,15 @@ function main()
             config = merge(thesis, overrides)
             desc = repr_row(merge(config, (; SPLIT_K = split_k)))
             row = (; tc, label, split_k, config = desc, ours_us = NaN, cutensor_us = round(cutensor * 1e6; digits = 1),
-                     relative_pct = NaN, valid = false, outcome = "")
+                     relative_pct = NaN, cutensor_own_us = round(cutensor_own * 1e6; digits = 1),
+                     relative_own_pct = NaN, valid = false, outcome = "")
             try
                 status, info = remotecall_fetch(prepare_variant, w, config, split_k)
                 if status == :ok
                     ours = remotecall_fetch(measure_variant, w, SAMPLES)
                     row = merge(row, (; ours_us = round(ours * 1e6; digits = 1),
                                         relative_pct = round(100 * cutensor / ours; digits = 1),
+                                        relative_own_pct = round(100 * cutensor_own / ours; digits = 1),
                                         valid = info, outcome = info ? "ok" : "invalid result"))
                 else
                     row = merge(row, (; outcome = "$status: $(replace(info, r"\s+" => " "))"))

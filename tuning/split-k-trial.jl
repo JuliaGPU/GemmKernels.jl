@@ -34,10 +34,13 @@ end
         data = allocate_data(problem)
         initialize_data(problem, data...)
         reference = Array(calculate_reference(problem, data...))
-        baseline_args = prepare_baseline(problem, data...)
+        # cuTENSOR twice: GETT forced (as in the paper) and its own choice of algorithm
+        baseline_args = prepare_baseline(problem, data...; algo = :gett)
         execute_baseline(problem, data...; baseline_args...)
+        own_args = prepare_baseline(problem, data...; algo = :default)
+        execute_baseline(problem, data...; own_args...)
         synchronize()
-        STATE[] = (; problem, data, reference, baseline_args)
+        STATE[] = (; problem, data, reference, baseline_args, own_args)
         return
     end
 
@@ -71,10 +74,12 @@ end
         end
     end
 
-    function measure_baseline(samples)
-        (; problem, data, baseline_args) = STATE[]
+    # own = true: cuTENSOR with its own choice of algorithm instead of GETT forced
+    function measure_baseline(samples, own = false)
+        (; problem, data, baseline_args, own_args) = STATE[]
+        args = own ? own_args : baseline_args
         return minimum(1:samples) do _
-            device_time(CUDA.@profile concurrent=false execute_baseline(problem, data...; baseline_args...))
+            device_time(CUDA.@profile concurrent=false execute_baseline(problem, data...; args...))
         end
     end
 
@@ -100,7 +105,8 @@ for tc in TCS
 
     remotecall_fetch(setup_problem, w, problem)
     cutensor = remotecall_fetch(measure_baseline, w, SAMPLES)
-    println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs")
+    cutensor_own = remotecall_fetch(measure_baseline, w, SAMPLES, true)
+    println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs with GETT forced, $(round(cutensor_own * 1e6; digits=1)) μs with its own choice")
 
     kernels = unique(["singlestage", "pipelined_async_2", "pipelined_async_3", "pipelined_async_4"])
     for kernel_str in kernels, split_k in SPLITS
@@ -113,7 +119,9 @@ for tc in TCS
         ours = remotecall_fetch(measure_variant, w, SAMPLES)
         row = (; tc, kernel = kernel_str, split_k, ours_us = round(ours * 1e6; digits = 1),
                  cutensor_us = round(cutensor * 1e6; digits = 1),
-                 relative_pct = round(100 * cutensor / ours; digits = 1), valid = outcome)
+                 relative_pct = round(100 * cutensor / ours; digits = 1),
+                 cutensor_own_us = round(cutensor_own * 1e6; digits = 1),
+                 relative_own_pct = round(100 * cutensor_own / ours; digits = 1), valid = outcome)
         println("   ", row)
         push!(rows, row)
     end
