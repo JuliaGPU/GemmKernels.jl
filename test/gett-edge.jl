@@ -23,6 +23,17 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         @test GETTLayout.clamp_tile(masked, tile).base.K == 3
         tile = GemmKernels.Tiling.Tile{(M = 8, K = 1), (:M, :K), Tuple{Int, Int}}((M = 64, K = 3), (M = 8, K = 0))
         @test GETTLayout.clamp_tile(masked, tile) == tile
+
+        # partial K tiles (EDGE = "partialk"): zeros beyond K, here K = 72 (dimension 2)
+        kmasked = GETTLayout.createGETTLayout(args...; bounds = (5184, 0), kmask = (2, 72))
+        @test kmasked <: GETTLayout.GETTLayoutKMasked{Float16, masked, 2, 72}
+        @test !GemmKernels.require_tile_sized_global(kmasked)
+        tile = GemmKernels.Tiling.Tile{(M = 1, K = 8), (:M, :K), Tuple{Int, Int}}((M = 0, K = 64), (M = 3, K = 8))
+        @test !GETTLayout.in_k(kmasked, tile)
+        @test GETTLayout.clamp_k(kmasked, tile).base.K + 8 == 64 && GETTLayout.clamp_k(kmasked, tile).base.M == 0
+        tile = GemmKernels.Tiling.Tile{(M = 1, K = 8), (:M, :K), Tuple{Int, Int}}((M = 0, K = 32), (M = 3, K = 32))
+        @test GETTLayout.in_k(kmasked, tile)
+        @test GETTLayout.zero_like(ntuple(i -> VecElement(Float16(i)), 4)) == ntuple(_ -> VecElement(Float16(0)), 4)
     end
 
     if CUDA.functional()
@@ -62,6 +73,76 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                         PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity,
                         INDEXING = indexing, EDGE = edge)
             @test run_contraction(problem, params)
+        end
+
+        # partial K tiles: K (72, 200) not a multiple of BLOCK_K, nothing padded, with every kind
+        # of kernel. For K = 72, A (3.1) has K contiguous and is row-major, so A's 8-element
+        # copies run along K, and B (2.3) copies along N; for K = 200, A (1.3) copies along M and
+        # B (3.2), col-major, along K. Every operand is copied contiguously, so the asynchronous
+        # kernels copy both with cp.async (with a layout against the tensor's memory order, both
+        # operands load strided and the asynchronous kernels reject the configuration: ripper,
+        # 3 December 2026)
+        kernels_k = Any[kernels..., Kernel.matmul_sliced(Kernel.matmul_singlestage, 2),
+                        Kernel.matmul_sliced(Kernel.matmul_pipelined, 2)]
+        capability(device()) ≥ v"8.0" &&
+            push!(kernels_k, Kernel.matmul_pipelined_async(2; double_buffer = true),
+                  Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 2))
+        @testcase "partial K tiles, K = $K, $kernel, indexing = $indexing" for K in [72, 200],
+                                                                              kernel in kernels_k,
+                                                                              indexing in ["default", "lean32"]
+            problem = WMMATensorContraction(; name = K == 72 ? "1.2-3.1-2.3" : "1.2-1.3-3.2", extents = [200, 136, K],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                        is_A_col_major = K == 200, is_B_col_major = K == 200, is_D_col_major = true,
+                        PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
+                        INDEXING = indexing, EDGE = "partialk")
+            @test run_contraction(problem, params)
+        end
+
+        @testcase "partial K tiles, TC20's pattern and split-K" begin
+            # K = 24 × 8 = 192 over two modes, BLOCK_K = 128: one and a half K-tiles
+            problem = WMMATensorContraction(; name = "1.2.3.4-1.5.2.6-4.6.3.5", extents = [24, 24, 24, 24, 24, 8],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 128, WARPS_M = 2, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage,
+                        is_A_col_major = true, is_B_col_major = false, is_D_col_major = true,
+                        PERM_M = [1, 2], PERM_N = [4, 3], PERM_K = [6, 5], cta_swizzle = CTASwizzle.Identity,
+                        EDGE = "partialk")
+            @test run_contraction(problem, params)
+            problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, 520],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            split_kernels = Any[Kernel.matmul_singlestage]
+            capability(device()) ≥ v"8.0" && push!(split_kernels, Kernel.matmul_pipelined_async(3))
+            for split in [2, 3, 4], kernel in split_kernels
+                params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                            OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                            is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
+                            PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
+                            EDGE = "partialk", SPLIT_K = split)
+                @test run_contraction(problem, params)
+            end
+        end
+
+        @testcase "partial K tiles need K to be a multiple of the copies along K" begin
+            # K = 100: A is row-major, so its 8-element copies run along K
+            problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, 100],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage,
+                        is_A_col_major = false, is_B_col_major = true, is_D_col_major = true,
+                        PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
+                        EDGE = "partialk")
+            data = allocate_data(problem)
+            @test_throws GemmKernels.ConfigError try
+                prepare(problem, data...; params...)
+            finally
+                GemmKernels.Tensors.OVERRIDE_do_override = false
+            end
         end
 
         @testcase "split-K with partial edge tiles" begin

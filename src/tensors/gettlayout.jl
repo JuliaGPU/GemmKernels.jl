@@ -437,6 +437,74 @@ copy_tile_crossing(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1
 copy_tile_crossing(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size) where {T, L, bound1, bound2} =
     copy_tile_crossing(L, tile_size)
 
+# Partial K tiles (opt-in, see `createGETTLayout`'s `kmask`; the configs' EDGE = "partialk"):
+# K need not be a multiple of BLOCK_K either, so the tensors are not padded along K at all. Unlike
+# the rows of A beyond M, the elements of A and B beyond K do contribute to every element of D,
+# so they must be zeros: GETTLayoutKMasked wraps a GETT layout (masked along M or N or not) and,
+# for the tiles of a thread whose coordinate along dimension `kdim` (1 or 2) lies at or beyond
+# `kbound`, loads zeros, read from the last tile within the bound (so that no address lies
+# beyond the tensor) and replaced, without a branch; an asynchronous copy of such a tile stores
+# zeros to shared memory instead. As with the M and N bounds, a thread's tile never straddles
+# the bound (`setUpGETTKernel` requires K to be a multiple of the copies' tiles along K). TCCG
+# TC9 (K = 72, padded to 80 for BLOCK_K = 16) is memory-bound: its padded B is 11% larger than
+# the tensor (3 December 2026).
+abstract type GETTLayoutKMasked{T, L, kdim, kbound} <: Layout.LayoutBase{T} end
+
+@inline function in_k(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile) where {T, L, kdim, kbound}
+    tile.index[kdim] < kbound
+end
+
+@inline function clamp_k(::Type{GETTLayoutKMasked{T, L, kdim, kbound}},
+                         tile::Tile{size, names, TT}) where {T, L, kdim, kbound, size, names, TT}
+    G = tile.index[kdim]
+    C = min(G, oftype(G, kbound - size[kdim]))
+    base = ntuple(d -> d == kdim ? C - tile.offset[d] : tile.base[d], Val(2))
+    return Tile{size, names, TT}(NamedTuple{names}(base), tile.offset)
+end
+
+# zeros of the type a load returns
+@inline zero_like(x::NTuple{N, VecElement{E}}) where {N, E} = ntuple(_ -> VecElement(zero(E)), Val(N))
+@inline zero_like(x) = zero(x)
+
+Base.@propagate_inbounds @inline function Layout.load(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, workspace, tile::Tile
+    ) where {T, L, kdim, kbound}
+    inside = in_k(M, tile)
+    x = Layout.load(L, workspace, inside ? tile : clamp_k(M, tile))
+    return ifelse(inside, x, zero_like(x))
+end
+
+Base.@propagate_inbounds @inline function Layout.store!(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, workspace, value, tile::Tile
+    ) where {T, L, kdim, kbound}
+    in_k(M, tile) && Layout.store!(L, workspace, value, tile)
+    return
+end
+
+@inline Layout.fragtype(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size::NamedTuple) where {T, L, kdim, kbound} =
+    Layout.fragtype(L, tile_size)
+
+Layout.contiguous_tiles(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}) where {T, L, kdim, kbound} =
+    Layout.contiguous_tiles(L)
+
+# beyond K: zeros stored to shared memory instead of an asynchronous copy (the buffer is read
+# only after the barrier that follows the copies' wait, as the copies' results are)
+Base.@propagate_inbounds @inline function Layout.copy_async!(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, shared_layout,
+        shared_workspace, global_workspace, shared_tile::Tile{size}, global_tile::Tile
+    ) where {T, L, kdim, kbound, size}
+    if in_k(M, global_tile)
+        Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile)
+    else
+        Layout.store!(shared_layout, shared_workspace,
+                      ntuple(_ -> VecElement(zero(T)), Val(size[1] * size[2])), shared_tile)
+    end
+    return
+end
+
+copy_tile_crossing(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size) where {T, L, kdim, kbound} =
+    copy_tile_crossing(L, tile_size)
+
 # The address arithmetic of the GETT layouts (see GETTLayoutLean):
 #   :default   the original layouts
 #   :lean32    unsigned 32-bit, without the redundant modulos (tensors < 2^31 elements)
@@ -451,6 +519,7 @@ function createGETTLayout(
     strideOver::Union{Vector{Int}, Nothing} = nothing;
     indexing::Symbol = :default,
     bounds::Tuple{Int, Int} = (0, 0),
+    kmask::Tuple{Int, Int} = (0, 0),     # (dimension of K, 1 or 2; K), or (0, 0): see GETTLayoutKMasked
 )
     (
         divT1, divT2,
@@ -481,7 +550,9 @@ function createGETTLayout(
     end
 
     # partial edge tiles: mask the dimensions with a non-zero bound
-    return bounds == (0, 0) ? L : GETTLayoutMasked{DT, L, bounds[1], bounds[2]}
+    L = bounds == (0, 0) ? L : GETTLayoutMasked{DT, L, bounds[1], bounds[2]}
+    # partial K tiles: zeros beyond K
+    return kmask == (0, 0) ? L : GETTLayoutKMasked{DT, L, kmask[1], kmask[2]}
 end
 
 end

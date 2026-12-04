@@ -14,7 +14,7 @@ using LLVMLoopInfo: @loopinfo
 @inline function k_range(conf, epilogue)
     parts = Epilogue.split_count(epilogue)
     parts == 1 && return 0, conf.matmul_shape.K
-    k_tiles = conf.matmul_shape.K ÷ conf.block_shape.K
+    k_tiles = cld(conf.matmul_shape.K, conf.block_shape.K)   # (partial K tiles: K need not be a multiple)
     per_part = cld(k_tiles, parts)
     part = Int(blockIdx().z) - 1
     return min(part * per_part, k_tiles) * conf.block_shape.K,
@@ -731,7 +731,7 @@ end
         @inbounds @immutable b_frags[warp_mma_k % 2 + 1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, 1), b_tile), b_tile)
     end
 
-    NUM_MAIN_LOOP_ITERS = gemm_sz.size.K ÷ block_tile.size.K
+    NUM_MAIN_LOOP_ITERS = cld(gemm_sz.size.K, block_tile.size.K)   # (partial K tiles: K need not be a multiple)
     @loopinfo unrollcount=2 for main_loop_it = 0 : NUM_MAIN_LOOP_ITERS - 1
         block_k = main_loop_it * block_tile.size.K
 
@@ -973,7 +973,7 @@ end
     # the K-tiles of this block: all of them, or with split-K, those of its part
     k_begin, k_end = k_range(conf, epilogue)
     FIRST_K_TILE = k_begin ÷ block_tile.size.K
-    NUM_K_TILES = (k_end - k_begin) ÷ block_tile.size.K
+    NUM_K_TILES = cld(k_end - k_begin, block_tile.size.K)   # (partial K tiles: K need not be a multiple)
 
     # Copy K-tile `kt` into stage buffer `stage`: asynchronously, or through registers. The
     # buffer was last read in iteration kt - STAGES, before the barrier that precedes this
@@ -1161,7 +1161,7 @@ end
     # the K-tiles of this block: all of them, or with split-K, those of its part
     k_begin, k_end = k_range(conf, epilogue)
     FIRST_K_TILE = k_begin ÷ block_tile.size.K
-    NUM_K_TILES = (k_end - k_begin) ÷ block_tile.size.K
+    NUM_K_TILES = cld(k_end - k_begin, block_tile.size.K)   # (partial K tiles: K need not be a multiple)
 
     # Copy K-tile `kt` into stage buffer `stage`: asynchronously, or through registers. The
     # buffer was last read in iteration kt - STAGES, before the barrier that precedes this

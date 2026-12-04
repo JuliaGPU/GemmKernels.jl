@@ -13,6 +13,7 @@ OVERRIDE_cta_swizzle = nothing
 
 # the masked layouts handle dimensions that are not multiples of the block shape
 GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutMasked}) = false
+GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutKMasked}) = false
 
 struct GETTPlan <: AbstractAlgorithmPlan
     gemmConf
@@ -277,9 +278,13 @@ function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol
     # Partial edge tiles (edge = :partial): the M and N dimensions need not be multiples of the
     # block shape; the layouts skip the stores of the tiles beyond them, and clamp their loads
     # (see GETTLayout.GETTLayoutMasked).
-    edge in (:pad, :partial) || throw(ArgumentError("edge must be :pad or :partial, but is :$edge"))
-    boundsA, boundsB, boundsD = edge == :partial ?
+    # Partial K tiles too (edge = :partialk): K need not be a multiple of BLOCK_K; A and B load
+    # zeros beyond it (see GETTLayout.GETTLayoutKMasked).
+    edge in (:pad, :partial, :partialk) ||
+        throw(ArgumentError("edge must be :pad, :partial or :partialk, but is :$edge"))
+    boundsA, boundsB, boundsD = edge in (:partial, :partialk) ?
         ((gemmShape.M, 0), (0, gemmShape.N), (gemmShape.M, gemmShape.N)) : ((0, 0), (0, 0), (0, 0))
+    kmaskA, kmaskB = edge == :partialk ? ((2, gemmShape.K), (1, gemmShape.K)) : ((0, 0), (0, 0))
 
     # 32-bit address arithmetic only works if every offset fits
     if indexing == :lean32
@@ -293,12 +298,12 @@ function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
                                     isColMajorA, isLoadStridedA, strideOverA; indexing,
-                                    bounds = boundsA)
+                                    bounds = boundsA, kmask = kmaskA)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
                                     isColMajorB, isLoadStridedB, strideOverB; indexing,
-                                    bounds = boundsB)
+                                    bounds = boundsB, kmask = kmaskB)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
@@ -438,13 +443,19 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity
     )
 
-    # Partial edge tiles: get_config does not check the masked layouts' dimensions. K must
-    # still be a multiple of the block shape (the kernels' K loops assume it), and no thread's
-    # copy tile may straddle the edge of M or N (the layouts mask whole tiles).
-    if edge == :partial
+    # Partial edge tiles: get_config does not check the masked layouts' dimensions. With
+    # edge = :partial, K must still be a multiple of the block shape; with :partialk it need not
+    # (the kernels run cld(K, BLOCK_K) K-tiles). No thread's copy tile may straddle the edge of
+    # M or N, or with :partialk of K (the layouts mask whole tiles).
+    if edge in (:partial, :partialk)
         (; M, N, K) = gemmConf.matmul_shape
-        K % gemmConf.block_shape.K == 0 ||
-            throw(GemmKernels.ConfigError("With edge = :partial, K ($K) must still be a multiple of BLOCK_K ($(gemmConf.block_shape.K))"))
+        if edge == :partial
+            K % gemmConf.block_shape.K == 0 ||
+                throw(GemmKernels.ConfigError("With edge = :partial, K ($K) must still be a multiple of BLOCK_K ($(gemmConf.block_shape.K))"))
+        else
+            (K % gemmConf.mem_a_thread.K == 0 && K % gemmConf.mem_b_thread.K == 0) ||
+                throw(GemmKernels.ConfigError("With edge = :partialk, K ($K) must be a multiple of the copy tiles along K ($(gemmConf.mem_a_thread), $(gemmConf.mem_b_thread))"))
+        end
         (M % gemmConf.mem_a_thread.M == 0 && M % gemmConf.mem_cd_thread.M == 0 &&
          N % gemmConf.mem_b_thread.N == 0 && N % gemmConf.mem_cd_thread.N == 0) ||
             throw(GemmKernels.ConfigError("With edge = :partial, M ($M) and N ($N) must be multiples of the copy tiles ($(gemmConf.mem_a_thread), $(gemmConf.mem_b_thread), $(gemmConf.mem_cd_thread))"))
