@@ -17,10 +17,12 @@ mutable struct ContractionPlan
     function ContractionPlan(desc::ContractionDescriptor, α, a, b, β, c, d;
                              algo::ALGO=ALGO_GETT, operator=Operator.WMMAOp,
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
-                             kernel=Kernel.matmul_singlestage)
+                             kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
+                             edge=:pad, sharedPadding::Symbol=SHARED_PADDING[])
         if algo == ALGO_GETT
             algorithmPlan =
-                setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β)
+                setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
+                                indexing, edge, sharedPadding)
 
             unaryOpA = desc.descA.unaryOp
             unaryOpB = desc.descB.unaryOp
@@ -30,13 +32,15 @@ mutable struct ContractionPlan
             α = desc.computeType(α)
             β = desc.computeType(β)
 
+            # D = α ⋅ opA(A) ⋅ opB(B) + β ⋅ opC(C), as in cuTENSOR: α scales the result of the
+            # elementwise operation, not its input.
             matmulPlan = GemmKernels.plan_matmul(
                 algorithmPlan.gemmConf, a, b, c, d;
-                transform_shared_to_regs_a = Transform.Elementwise(x -> unaryOpA(α * x)),
+                transform_shared_to_regs_a = Transform.Elementwise(x -> α * unaryOpA(x)),
                 transform_shared_to_regs_b = Transform.Elementwise(x -> unaryOpB(x)),
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
                 transform_shared_to_global_d = Transform.Elementwise(x -> unaryOpD(x)),
-                kernel)
+                kernel, split_k = splitK)
             end
 
         return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β)
@@ -56,7 +60,11 @@ mutable struct ContractionPlan
         blockShape=nothing,
         warpsPerBlock=nothing,
         computeWarp=nothing,
-        kernel=Kernel.matmul_singlestage
+        kernel=Kernel.matmul_singlestage,
+        splitK=1,
+        indexing=:default,
+        edge=:pad,
+        sharedPadding::Symbol=SHARED_PADDING[]
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -67,11 +75,8 @@ mutable struct ContractionPlan
             accumulateType
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
-                               blockShape, warpsPerBlock, computeWarp)
-    end
-
-    function ContractionPlan(plan::ContractionPlan, operator)
-        return ContractionPlan(plan.desc; plan.algo, operator)
+                               blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
+                               sharedPadding)
     end
 end
 
@@ -100,7 +105,8 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d, opAB, opABC)
     if (opAB == *) && (opABC == +)
         contraction!(plan, α, a, b, β, c, d)
     elseif (opAB == +) && (opABC == max)
-        plan = ContractionPlan(plan, Operator.TropicalFPUOp)
+        plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
+                               plan.algo, operator=Operator.TropicalFPUOp)
         contraction!(plan, α, a, b, β, c, d)
     else
         error("Unsupported operator combination!")
