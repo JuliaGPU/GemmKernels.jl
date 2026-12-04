@@ -54,6 +54,10 @@ function permuted_operands(desc::ContractionDescriptor, permute::Symbol, a, b)
 end
 
 export ContractionPlan
+# Where a GETT plan applies α by default (ContractionPlan's alphaPlacement): :fragments (A's, as
+# they are loaded) or :accumulators (where β = 0 and without split-K).
+const ALPHA_PLACEMENT = Ref(:fragments)
+
 mutable struct ContractionPlan
     desc::ContractionDescriptor
     algo::ALGO
@@ -80,7 +84,10 @@ mutable struct ContractionPlan
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
                              kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
                              edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
+                             alphaPlacement::Symbol=ALPHA_PLACEMENT[],
                              sharedPadding::Symbol=SHARED_PADDING[])
+        alphaPlacement in (:fragments, :accumulators) ||
+            throw(ArgumentError("alphaPlacement must be :fragments or :accumulators, not :$alphaPlacement"))
         permA, permB = nothing, nothing
         if algo == ALGO_TGETT
             permute in (:A, :B, :AB) ||
@@ -104,12 +111,30 @@ mutable struct ContractionPlan
             β = desc.computeType(β)
 
             # D = α ⋅ opA(A) ⋅ opB(B) + β ⋅ opC(C), as in cuTENSOR: α scales the result of the
-            # elementwise operation, not its input.
+            # elementwise operation, not its input. By default (alphaPlacement = :fragments)
+            # every fragment of A is scaled as it is loaded from shared memory: 4 HMUL2 per
+            # fragment, 22% of the instructions of the tuner's best kernel for TCCG TC12 on the
+            # RTX 4070 (α = 2), where cuTENSOR scales its accumulators once. With
+            # alphaPlacement = :accumulators, β = 0 (C adds nothing) and no split-K (whose
+            # partial tiles are summed after the transform), the accumulators are scaled
+            # before they are stored instead, in their own type. That is not faster everywhere:
+            # re-timing p5's best configurations (3 December 2026), it made TC20 6% faster on
+            # the RTX 2080 Ti, but TC12 3-4% slower on both GPUs, and LLVM unrolled the main
+            # loop of TC20's best kernel on the RTX 4070 three times, which made it 28% slower.
+            # For α = 1, no scaling either way.
+            transf_a, transf_d = if isone(α)
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise()
+            elseif alphaPlacement == :accumulators && iszero(β) && splitK == 1
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(x -> oftype(x, α) * x)
+            else
+                Transform.Elementwise(x -> α * unaryOpA(x)), Transform.Elementwise()
+            end
             matmulPlan = GemmKernels.plan_matmul(
                 algorithmPlan.gemmConf, a, b, c, d;
-                transform_shared_to_regs_a = Transform.Elementwise(x -> α * unaryOpA(x)),
+                transform_shared_to_regs_a = transf_a,
                 transform_shared_to_regs_b = Transform.Elementwise(x -> unaryOpB(x)),
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
+                transform_regs_to_shared_d = transf_d,
                 transform_shared_to_global_d = Transform.Elementwise(x -> unaryOpD(x)),
                 kernel, split_k = splitK)
 
@@ -139,6 +164,7 @@ mutable struct ContractionPlan
         indexing=:default,
         edge=:pad,
         permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
+        alphaPlacement::Symbol=ALPHA_PLACEMENT[],
         sharedPadding::Symbol=SHARED_PADDING[]
     )
         desc = ContractionDescriptor(
@@ -151,7 +177,7 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               permute, sharedPadding)
+                               permute, alphaPlacement, sharedPadding)
     end
 end
 
