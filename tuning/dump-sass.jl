@@ -7,7 +7,8 @@
 #   julia +1.11 --project=tuning tuning/dump-sass.jl <thesis configs.arrow> [TCs] [out dir]
 #
 # TCs defaults to 12,20,22,24; out dir to sass/. Writes tc<N>-<indexing>.sass per
-# configuration, and prints its registers per thread and local memory (spills). With
+# configuration, and prints its registers per thread and local memory (spills). Given a whole
+# sweep (with a status column), the fastest successful configuration per TC. With
 # GK_DUMP_EDGE=pad,partial, each is dumped with padding and with partial edge tiles
 # (tc<N>-<indexing>-<edge>.sass); with GK_DUMP_KERNELS (kernel strings as in the tuner), with
 # each of those kernels instead of the configuration's own (tc<N>-<kernel>-<indexing>.sass).
@@ -66,13 +67,16 @@ end
 
 mkpath(OUT)
 configs = DataFrame(Arrow.Table(CONFIGS))
+# a whole sweep: its fastest successful configuration per TC
+"status" in names(configs) && (configs = filter(:status => ==("success"), configs))
 delete!(ENV, "GK_PROBLEMS")
 problems = generate_problems()
 for tc in TCS
     problem = problems[tc]
     sel = filter(:name => ==(problem.name), configs)
-    nrow(sel) == 1 || (@warn "TC$tc: $(nrow(sel)) configurations; skipped"; continue)
-    thesis = NamedTuple(first(sel))
+    nrow(sel) == 0 && (@warn "TC$tc: no configuration; skipped"; continue)
+    nrow(sel) == 1 || "time" in names(sel) || (@warn "TC$tc: $(nrow(sel)) configurations; skipped"; continue)
+    thesis = NamedTuple(nrow(sel) == 1 ? first(sel) : sel[argmin(sel.time), :])
     println("TC$tc: $(repr_row(thesis))")
     for indexing in ("default", "lean32"), edge in (isempty(EDGES) ? [nothing] : EDGES),
         kernel in (isempty(KERNELS) ? [nothing] : KERNELS)

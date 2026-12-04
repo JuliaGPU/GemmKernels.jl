@@ -12,7 +12,10 @@ const accumulate_type = Float32
 
 const zero_c = true
 
-config_path = joinpath(@__DIR__, "../test/benchmark-suite.json")
+# GK_SUITE: another list of contractions in the format of test/benchmark-suite.json (the TCCG
+# suite, the default), e.g. variants of TCCG contractions with an operand stored in another mode
+# order (tuning/permute-trial.jl). GK_PROBLEMS then counts in that list.
+config_path = get(ENV, "GK_SUITE", joinpath(@__DIR__, "../test/benchmark-suite.json"))
 fp = open(config_path, "r")
 const jsonData = JSON.parse(read(fp, String))
 
@@ -56,6 +59,7 @@ function create_configs()
         SPLIT_K=Int[],
         INDEXING=String[],
         EDGE=String[],
+        PERMUTE=String[],
         ## layout
         is_A_col_major=Bool[],
         is_B_col_major=Bool[],
@@ -77,13 +81,38 @@ end
 const TUNE_ASYNC = get(ENV, "GEMMKERNELS_TUNE_ASYNC", "1") != "0" &&
                    CUDA.functional() && CUDA.capability(device()) >= v"8.0"
 const TUNE_ASYNC_DB = TUNE_ASYNC && get(ENV, "GEMMKERNELS_TUNE_ASYNC_DB", "1") != "0"
-const KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
-                            TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
-                            TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
+# <kernel>_sliced_<n> (Kernel.matmul_sliced, Kernel.matmul_singlestage_sliced): a kernel with C
+# and D passed through shared memory in n slices, which allows larger tiles and more blocks per
+# SM (cuBLAS's GEMMs for TCCG TC12 and TC20 use 256 x 128 tiles on the RTX 2080 Ti, which need
+# 128 KiB of shared memory for D otherwise). The single-stage kernel's won TC12 and TC20 on
+# both GPUs in the first sweep with them (3 December 2026: 128 x 128 tiles, which did not fit
+# before on the RTX 2080 Ti). With every kernel sliced (GEMMKERNELS_TUNE_SLICED=all), the
+# winners of the next sweep (TC12, 9, 20, 1) were sliced single-stage, pipelined and async
+# kernels, never pipelined_ng or the double-buffered async ones, and the 2.5 times larger
+# search space cost the other TCs: so by default (1) only those three are sliced.
+# GEMMKERNELS_TUNE_SLICED=0 leaves them out, =singlestage only has the single-stage kernel's.
+const TUNE_SLICED = get(ENV, "GEMMKERNELS_TUNE_SLICED", "1")
+TUNE_SLICED in ("0", "1", "all", "singlestage") ||
+    error("GEMMKERNELS_TUNE_SLICED must be 0, 1, all or singlestage, not $TUNE_SLICED")
+const BASE_KERNEL_STRINGS = vcat(["singlestage", "pipelined", "pipelined_ng"],
+                                 TUNE_ASYNC ? ["pipelined_async_2", "pipelined_async_3", "pipelined_async_4"] : String[],
+                                 TUNE_ASYNC_DB ? ["pipelined_async_db_2", "pipelined_async_db_3", "pipelined_async_db_4"] : String[])
+const KERNEL_STRINGS = vcat(BASE_KERNEL_STRINGS,
+                            [k * "_sliced_$n" for k in (TUNE_SLICED == "all" ? BASE_KERNEL_STRINGS :
+                                                        TUNE_SLICED == "1" ? filter(k -> k in ("singlestage", "pipelined") ||
+                                                                                         startswith(k, "pipelined_async_") &&
+                                                                                         !startswith(k, "pipelined_async_db_"),
+                                                                                    BASE_KERNEL_STRINGS) :
+                                                        TUNE_SLICED == "singlestage" ? ["singlestage"] : String[])
+                                              for n in (2, 4)])
+
+# The slices of a kernel string (1 if not sliced), and the kernel it slices
+kernel_slices(str) = ModelOrder.slices(str)
+kernel_base(str) = ModelOrder.base_kernel(str)
 
 # The number of stages of an async kernel string (pipelined_async_<n> or
-# pipelined_async_db_<n>), and whether it double-buffers the fragments
-async_stages(str) = parse(Int, last(split(str, '_')))
+# pipelined_async_db_<n>, possibly sliced), and whether it double-buffers the fragments
+async_stages(str) = ModelOrder.last_number(kernel_base(str), '_')
 async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 
 # Split-K (several thread blocks per output tile, each computing part of K) only helps when
@@ -99,13 +128,18 @@ const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), '
 # output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
 # and the most parts; plus the counters, one Int32 per output tile of the smallest tile shape.
 function extra_gpu_memory(problem)
-    parts = maximum(split_k_values(problem))
-    parts == 1 && return 0
     D, A, B = problem.modes
     padded = Configs.pad_extents(problem.extents, problem.modes)
+    # pre-permuted operands: a buffer for each permuted one
+    permutes = permute_values(problem)
+    permuted = (any(v -> occursin('A', v), permutes) ? prod(padded[A]) : 0) +
+               (any(v -> occursin('B', v), permutes) ? prod(padded[B]) : 0)
+    extra = permuted * sizeof(Float16)
+    parts = maximum(split_k_values(problem))
+    parts == 1 && return extra
     M = prod(padded[m] for m in intersect(D, A); init = 1)
     N = prod(padded[n] for n in intersect(D, B); init = 1)
-    return parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
+    return extra + parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
 end
 
 function split_k_values(problem)
@@ -129,8 +163,30 @@ const INDEXING_VALUES = String.(strip.(split(get(ENV, "GK_INDEXING", "default,le
 # see GETTLayout.GETTLayoutMasked). Neither is faster for every contraction (with the thesis
 # configurations on an RTX 6000 Ada, "partial" made 9 of 11 TCCG contractions 4-27% faster, but
 # TC12 and TC13, which gain no tiles, 1-3% slower), so both are tuned (GK_EDGE; "pad"
-# restores the search space from before).
-const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial"), ',')))
+# restores the search space from before). "partialk": partial K tiles too (A and B load zeros
+# beyond K, see GETTLayout.GETTLayoutKMasked), so nothing is padded: TCCG TC9 is memory-bound,
+# and padding its K of 72 to 80 makes B 11% larger (3 December 2026). Tried only where K is not
+# a multiple of BLOCK_K (elsewhere precheck_config calls it a duplicate of "partial").
+const EDGE_VALUES = String.(strip.(split(get(ENV, "GK_EDGE", "pad,partial,partialk"), ',')))
+
+# Pre-permuted operands (the configurations' PERMUTE; ALGO_TGETT, see src/tensors/contraction.jl):
+# "none" (the GETT kernel reads A and B as they are), or "A", "B" or "AB": that operand is first
+# permuted into GEMM order by a kernel of its own, as cuTENSOR's TTGT does, and the measured time
+# includes the permutation. It pays off where the GETT kernel cannot copy an operand
+# contiguously: on TCCG TC14 and TC28, tuned on pre-permuted variants, our kernels plus the
+# permutation were 2.3-6.5 times faster than on the originals (RTX 2080 Ti and RTX 4070, 2
+# December 2026). Per problem, only the values that permute an operand not yet in GEMM order are
+# tried (ModelOrder.permute_options). GK_PERMUTE=none restores the search space from before.
+const PERMUTE_VALUES = String.(strip.(split(get(ENV, "GK_PERMUTE", "none,A,B,AB"), ',')))
+permute_values(problem) = ModelOrder.permute_options(ModelOrder.Problem(problem.name, collect(problem.extents)),
+                                                     PERMUTE_VALUES)
+
+# Where the contractions' α is applied (GK_ALPHA; Tensors.ALPHA_PLACEMENT): "fragments" (the
+# default, every fragment of A) or "accumulators" (once, before D is stored, where β = 0 and
+# without split-K). Set in every process that includes this file (the tuner and its workers).
+const ALPHA_PLACEMENT = Symbol(get(ENV, "GK_ALPHA", "fragments"))
+ALPHA_PLACEMENT in (:fragments, :accumulators) || error("GK_ALPHA must be fragments or accumulators, not $ALPHA_PLACEMENT")
+isdefined(GemmKernels.Tensors, :ALPHA_PLACEMENT) && (GemmKernels.Tensors.ALPHA_PLACEMENT[] = ALPHA_PLACEMENT)
 
 # The order in which configurations are tried (GK_STRATEGY): "random" (the default: a random
 # permutation of the whole space), or "model" (first the configurations a cost model rates
@@ -159,7 +215,12 @@ function model_gpu()
                          regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
                          max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
                          max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
-                         async = TUNE_ASYNC, max_tuple_splat = min(MAX_TUPLE_SPLAT, typemax(Int32)))
+                         async = TUNE_ASYNC, max_tuple_splat = FRAGMENT_LIMIT,
+                         # DRAM bytes per SM cycle: 2 transfers per memory clock (the attribute
+                         # gives 10501 MHz for the RTX 4070's 504 GB/s), at the highest SM clock
+                         dram_bytes = 2 * attr(CUDA.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
+                                      attr(CUDA.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH) / 8 /
+                                      attr(CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE))
     MODEL_GPU[] = gpu
 end
 
@@ -184,20 +245,145 @@ Base.length(it::ModelOrderIterator) = length(it.random)
 # problem's sweep starts, so that the workers starting up do not slow it down; it reports the
 # time, which compare-orders.jl adds to the model's runs)
 const MODEL_ORDERS = Dict{String, Any}()
+# The operands a problem's PERMUTE values permute, with their permutation into GEMM order:
+# (operand name, the tensor in `data` (A, B, ...), permutation)
+function permuted_operands(problem, data)
+    D, A, B = problem.modes
+    targetA, targetB = GemmKernels.Tensors.gemm_order(A, B, D)
+    permutes = permute_values(problem)
+    [(op, x, [findfirst(==(m), modes) for m in target])
+     for (op, x, modes, target) in (("A", data[1], A, targetA), ("B", data[2], B, targetB))
+     if any(v -> occursin(op, v), permutes)]
+end
+
+# Choose the fastest variant of the permutation kernel for each operand a problem's PERMUTE
+# values permute (Tensors.choose_permute_variant!; kept for the rest of this process's runs,
+# see Tensors.PERMUTE_VARIANT), on `data` (A, B, ...), and log every variant's time. The
+# measurement worker does this before it times a problem's permutations; tune.jl's phase 3
+# (and profile-best.jl) in their own process, which measured permuted configurations with the
+# default variant before (3 December 2026: TC14's best on the RTX 2080 Ti, 928 μs in the sweep
+# with the two-element kernel, came out at 1015 μs in phase 3).
+# Since the variants are kept per size (4 December 2026), this chooses for the unpadded
+# operands (the size the configurations with EDGE = partial or partialk permute, logged; `data`
+# is padded to the largest padding, which no configuration permutes), and the configurations
+# padded otherwise get theirs chosen when they first permute (PERMUTE_CHOOSE, turned on below),
+# in their warm-up run.
+function choose_permutations!(problem, data)
+    isdefined(GemmKernels.Tensors, :choose_permute_variant!) || return
+    D, A, B = problem.modes
+    for (op, x, perm) in permuted_operands(problem, data)
+        ext = Tuple(problem.extents[op == "A" ? A : B])
+        isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (x = Configs.padded_view(x, ext))
+        dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
+        try
+            timed = GemmKernels.Tensors.choose_permute_variant!(dst, x, perm)
+            @info "Permuting $op of $(problem.name) ($(join(size(x), "×"))): " * join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", ")
+        finally
+            CUDA.unsafe_free!(dst)
+        end
+    end
+end
+
+# the tuner's processes choose the permutation kernel's variant for every size they permute
+# (see choose_permutations!)
+isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (GemmKernels.Tensors.PERMUTE_CHOOSE[] = true)
+
+# The time of permuting A and B into GEMM order (Tensors.permute_tensor!, as ALGO_TGETT does),
+# on the measurement worker's data for the problem (allocated by prepare_problem, padded to the
+# largest padding), for the cost model (ModelOrder.MEASURED_PERMUTE): operand => (μs, elements,
+# SM clock in MHz). Only the operands some PERMUTE value permutes, each with the fastest
+# variant of the permutation kernel (choose_permutations!).
+function measure_permutations(problem)
+    out = Dict{String, NTuple{3, Float64}}()
+    state = prepared_state[]
+    (state === nothing || !hasproperty(state, :data)) && return out
+    choose_permutations!(problem, state.data)
+    for (op, x, perm) in permuted_operands(problem, state.data)
+        dst = CuArray{eltype(x)}(undef, ntuple(i -> size(x, perm[i]), ndims(x)))
+        try
+            GemmKernels.Tensors.permute_tensor!(dst, x, perm)
+            synchronize()
+            t = minimum(CUDA.@elapsed(GemmKernels.Tensors.permute_tensor!(dst, x, perm)) for _ in 1:5)
+            mhz = sm_clock()
+            isfinite(mhz) || (mhz = attribute(device(), CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE) / 1000)
+            out[op] = (1e6 * t, Float64(length(x)), mhz)
+        finally
+            CUDA.unsafe_free!(dst)
+        end
+    end
+    return out
+end
+
 function model_order(problem)
     get!(MODEL_ORDERS, problem.name) do
         gpu = model_gpu()
         t = @elapsed candidates = ModelOrder.ordered_candidates(
             problem.name, [problem.extents...];
             kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
-            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES, swizzles = SWIZZLES,
+            indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES,
+            permute_values = permute_values(problem), swizzles = SWIZZLES,
             gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
         @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
+        # the tuner adds configurations to its table by position
+        isempty(candidates) || keys(first(candidates)) == Tuple(Symbol.(names(create_configs()))) ||
+            error("the cost model's configurations have fields $(keys(first(candidates))), not the tuner's columns $(names(create_configs()))")
         (candidates, t)
     end
 end
 
+# Refinement (GK_REFINE=1): whenever a configuration becomes a problem's best (tune.jl calls
+# refine! then), its neighbours come next, before the model's order continues: the same
+# configuration with every other arrangement of its warps and with the other operator shapes.
+# The cost model rates the warp arrangements of a block alike, so in a 5-minute sweep the tuner
+# tried none of the 4-warp ones of TC12's best block on the RTX 4070 (the first came at position
+# 74,881 of the model's 200,000), whereas p5's best with 4 × 1 warps instead of 2 × 8 was 7%
+# faster (p9, 3 December 2026). In p10's sweeps (8 TCs, 5 minutes each), a neighbour of the
+# previous best was the last improvement for 3 TCs on the RTX 2080 Ti and 5 on the RTX 4070.
+# Only neighbours the cost model considers valid are queued (it rejects, e.g., 256 × 64 blocks
+# with 1 × 1 warps, too many accumulator fragments per warp, which the pre-check lets through:
+# 30 of p10's 38 compilation errors on the RTX 2080 Ti were configurations the model rejects,
+# 36 of 40 on the RTX 4070), at most 1024 threads, and each once per problem; the tuner skips
+# configurations it has seen.
+const REFINE = get(ENV, "GK_REFINE", "0") == "1"
+const REFINE_QUEUE = Dict{String, Vector{Any}}()
+const REFINE_SEEN = Dict{String, Set{UInt}}()
+const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
+const NEIGHBOUR_OPS = ((16, 16, 16), (8, 32, 16), (32, 8, 16))
+function refine!(problem, row)
+    REFINE || return 0
+    keys = Tuple(Symbol.(names(create_configs())))
+    base = NamedTuple{keys}(Tuple(k in (:extents, :PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) : row[k]
+                                  for k in keys))
+    queue = get!(Vector{Any}, REFINE_QUEUE, problem.name)
+    seen = get!(Set{UInt}, REFINE_SEEN, problem.name)
+    push!(seen, hash(base))
+    p = ModelOrder.Problem(problem.name, collect(problem.extents))
+    gpu = model_gpu()
+    n = length(queue)
+    function add(c)
+        32 * c.WARPS_M * c.WARPS_N <= 1024 || return
+        h = hash(c)
+        h in seen && return
+        push!(seen, h)
+        isfinite(ModelOrder.score(c; gpu, problem = p)) && push!(queue, c)
+    end
+    for (wm, wn) in NEIGHBOUR_WARPS
+        add(merge(base, (; WARPS_M = wm, WARPS_N = wn)))
+    end
+    for (om, on, ok) in NEIGHBOUR_OPS
+        add(merge(base, (; OP_M = om, OP_N = on, OP_K = ok)))
+    end
+    return length(queue) - n
+end
+
 function Base.iterate(it::ModelOrderIterator, state = nothing)
+    # refinement first (see refine!); the model's order keeps its place
+    if state !== nothing
+        queue = get(REFINE_QUEUE, it.problem.name, nothing)
+        if queue !== nothing && !isempty(queue)
+            return popfirst!(queue), state
+        end
+    end
     if state === nothing
         candidates, _ = model_order(it.problem)
         p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
@@ -240,6 +426,7 @@ function random_config_iterator(problem)
         split_k_values(problem),
         INDEXING_VALUES,
         EDGE_VALUES,
+        permute_values(problem),
 
         [false, true],
         [false, true],
@@ -265,6 +452,7 @@ function random_config_iterator(problem)
         SPLIT_K,
         INDEXING,
         EDGE,
+        PERMUTE,
 
         is_A_col_major,
         is_B_col_major,
@@ -276,7 +464,7 @@ function random_config_iterator(problem)
         cta_swizzle_str
     ) for (
         BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
-        (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, INDEXING, EDGE, is_A_col_major,
+        (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, INDEXING, EDGE, PERMUTE, is_A_col_major,
         is_B_col_major, is_D_col_major, PERM_M, PERM_N,
         PERM_K, cta_swizzle_str
     ) in param_product)
@@ -296,6 +484,14 @@ catch err
     @warn "Could not read GPUCompiler's max_tuple_splat; assuming Julia's default of 32" exception = err
     32
 end
+# The limit the pre-check and the cost model apply: at most 32 fragments per warp. Whatever
+# max_tuple_splat says (the patched GPUCompiler on the RTX 2080 Ti and RTX 4070: typemax(Int)),
+# no configuration with more has ever run: of about 860,000 rows with more in the configs.arrow
+# of the sweeps since June 2025, about 38,000 failed to compile and the rest were configuration
+# errors; in p10's sweeps (3 December 2026), all 66 such configurations, mostly neighbours that
+# refinement queued, failed to compile (InvalidIRError: a call to gpu_gc_pool_alloc). Base's
+# tuple functions switch to generic, allocating code beyond 32 elements.
+const FRAGMENT_LIMIT = min(MAX_TUPLE_SPLAT, 32)
 
 # Reject configurations that GemmKernels is certain to reject, without sending them to a
 # compilation worker, where each costs over a second (setting up types and a plan). Every rule
@@ -309,11 +505,39 @@ end
 # configuration.
 # Checked against the outcomes in four sweeps (November 2026 trial, February 2026,
 # December 2025): no configuration that compiled would have been rejected.
+# A configuration's problem (its modes parsed from the name) and padded extents, for
+# precheck_config: the cost model calls it for every layout it keeps (millions of times per TC,
+# on several threads), and parsing the name each time made the ranking on the RTX 4070, where
+# the async kernels need the modes, 2.4 times slower in the tuner than on its own (3 December
+# 2026). Cached per task, as the ranking's threads share nothing.
+function precheck_problem(config)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}}, ModelOrder.Problem}(), task_local_storage(),
+                 :precheck_problems)::Dict{Tuple{String, Vector{Int}}, ModelOrder.Problem}
+    key = (config.name, config.extents isa Vector{Int} ? config.extents : collect(Int, config.extents))
+    get!(() -> ModelOrder.Problem(config.name, key[2]), cache, key)
+end
+function precheck_permuted(config, permute)
+    permute == "none" && return precheck_problem(config)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}, String}, ModelOrder.Problem}(), task_local_storage(),
+                 :precheck_permuted)::Dict{Tuple{String, Vector{Int}, String}, ModelOrder.Problem}
+    p = precheck_problem(config)
+    get!(() -> ModelOrder.permuted_problem(p, permute), cache, (p.name, p.extents, permute))
+end
+function precheck_padded(config, multiples)
+    cache = get!(() -> Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}(), task_local_storage(),
+                 :precheck_padded)::Dict{Tuple{String, Vector{Int}, Int, Int, Int}, Vector{Int}}
+    p = precheck_problem(config)
+    # (Configs.pad_extents returns a tuple)
+    get!(() -> collect(Int, Configs.pad_extents(p.extents, p.modes, multiples)), cache,
+         (p.name, p.extents, multiples.M, multiples.N, multiples.K))
+end
+
 function precheck_config(config; max_shmem)
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel_str) = config
     SPLIT_K = hasproperty(config, :SPLIT_K) ? config.SPLIT_K : 1
     INDEXING = hasproperty(config, :INDEXING) ? config.INDEXING : "default"
     EDGE = hasproperty(config, :EDGE) ? config.EDGE : "pad"
+    PERMUTE = hasproperty(config, :PERMUTE) ? config.PERMUTE : "none"
     warps = WARPS_M * WARPS_N
     rejected = "config_error_during_prepare"
 
@@ -328,18 +552,33 @@ function precheck_config(config; max_shmem)
     warp_m, warp_n = BLOCK_M ÷ WARPS_M, BLOCK_N ÷ WARPS_N
     (warp_m == 0 || warp_n == 0 || warp_m % OP_M != 0 || warp_n % OP_N != 0) && return rejected
     # plan_matmul: the pipelined kernel needs at least two stages
-    (kernel_str == "pipelined" && BLOCK_K < 2 * OP_K) && return rejected
+    (kernel_base(kernel_str) == "pipelined" && BLOCK_K < 2 * OP_K) && return rejected
     # createGETTContractionPlan: known edge handling. The tensors are padded as `prepare` pads
     # them: with partial edge tiles only K is (setUpGETTKernel also requires M and N to be
     # multiples of the copy tiles, which is left to the worker: in the TCCG suite they are)
-    EDGE in ("pad", "partial") || return rejected
+    EDGE in ("pad", "partial", "partialk") || return rejected
+    # ContractionPlan: known operands to permute (ALGO_TGETT)
+    PERMUTE in ("none", "A", "B", "AB") || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
+    # partial K tiles only differ from partial edge tiles where K is not a multiple of BLOCK_K;
+    # setUpGETTKernel requires K to be a multiple of the copies along K (8 elements at most)
+    if EDGE == "partialk"
+        K = prod(precheck_problem(config).extents[precheck_problem(config).Kmodes])
+        K % BLOCK_K == 0 && return "duplicate"
+        K % 8 == 0 || return rejected
+    end
+    # check_kernel: the sliced kernels need every fragment in one slice (block_shape.N / slices
+    # a multiple of the operator's N, and so of the copy tiles of D, at most 8 wide); no split-K
+    slices = kernel_slices(kernel_str)
+    if slices > 1
+        (BLOCK_N % slices != 0 || (BLOCK_N ÷ slices) % OP_N != 0 || SPLIT_K != 1) && return rejected
+    end
     # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
     if SPLIT_K != 1
         kernel_str in ("pipelined", "pipelined_ng") && return rejected
-        modes = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
-        padded = Configs.pad_extents(config.extents, modes, multiples)
-        k_tiles = prod(padded[intersect(modes[2], modes[3])]) ÷ BLOCK_K
+        p = precheck_problem(config)
+        padded = precheck_padded(config, multiples)
+        k_tiles = cld(prod(padded[p.Kmodes]), BLOCK_K)
         (SPLIT_K < 1 || SPLIT_K > k_tiles) && return rejected
         # each part computes cld(k_tiles, SPLIT_K) K-tiles, and the parts beyond K are empty:
         # when a smaller number of parts in the search space gives the same split, only that
@@ -352,23 +591,23 @@ function precheck_config(config; max_shmem)
     # than 2^31 elements
     INDEXING in ("default", "lean32") || return rejected
     if INDEXING == "lean32"
-        modes = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
-        padded = Configs.pad_extents(config.extents, modes, multiples)
-        any(m -> prod(padded[m]) > typemax(Int32), modes) && return rejected
+        padded = precheck_padded(config, multiples)
+        any(m -> prod(padded[m]) > typemax(Int32), precheck_problem(config).modes) && return rejected
     end
     # plan_matmul: shared memory. A and B are Float16, D is Float32. The shared layouts of A
     # and B are padded by 8 elements along their contiguous dimension (M or K for A, K or N for
     # B, as the tensor is column- or row-major); without the layout, a lower bound. (With the
     # padding, this caught all 3,700 configurations rejected for their shared memory on a
     # compilation worker in the 28 November sweep, and none of the 42,140 that compiled.)
-    stages = kernel_str == "pipelined_ng" ? 2 :
-             startswith(kernel_str, "pipelined_async_") ? async_stages(kernel_str) : 1
+    base = kernel_base(kernel_str)
+    stages = base == "pipelined_ng" ? 2 :
+             startswith(base, "pipelined_async_") ? async_stages(base) : 1
     pad_a, pad_b = 0, 0
     if hasproperty(config, :is_A_col_major) && hasproperty(config, :is_B_col_major)
         pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
         pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
     end
-    shmem = max(4 * BLOCK_M * BLOCK_N,
+    shmem = max(4 * BLOCK_M * BLOCK_N ÷ slices,
                 stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
     shmem > max_shmem && return rejected
 
@@ -377,7 +616,8 @@ function precheck_config(config; max_shmem)
     # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
     # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
     if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
-        p = ModelOrder.Problem(config.name, collect(config.extents))
+        # with a pre-permuted operand (PERMUTE), the kernel copies it in GEMM order
+        p = precheck_permuted(config, PERMUTE)
         _, A, B = p.modes
         nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
         dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
@@ -390,7 +630,7 @@ function precheck_config(config; max_shmem)
     end
 
     # more accumulator fragments per warp than MAX_TUPLE_SPLAT do not compile
-    (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > MAX_TUPLE_SPLAT && return "compilation_error"
+    (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > FRAGMENT_LIMIT && return "compilation_error"
 
     return nothing
 end
@@ -422,6 +662,7 @@ function repr_row(row)
     hasproperty(row, :SPLIT_K) && row.SPLIT_K != 1 && print(io, ", split-K $(row.SPLIT_K)")
     hasproperty(row, :INDEXING) && row.INDEXING != "default" && print(io, ", $(row.INDEXING) indexing")
     hasproperty(row, :EDGE) && row.EDGE != "pad" && print(io, ", $(row.EDGE) edge")
+    hasproperty(row, :PERMUTE) && row.PERMUTE != "none" && print(io, ", $(row.PERMUTE) permuted")
     print(io, ")")
 
     return String(take!(io))
@@ -452,14 +693,23 @@ function create_params(row)
     # partial edge tiles instead of padding M and N (see EDGE_VALUES); configurations from
     # before that dimension have no EDGE column
     EDGE = hasproperty(row, :EDGE) ? row.EDGE : "pad"
+    # pre-permuted operands (see PERMUTE_VALUES); configurations from before that dimension have
+    # no PERMUTE column
+    PERMUTE = hasproperty(row, :PERMUTE) ? row.PERMUTE : "none"
+
+    # where α is applied (Tensors.ContractionPlan's alphaPlacement): phase 3 records its choice
+    # per configuration (ALPHA); without that column, GK_ALPHA's (see ALPHA_PLACEMENT)
+    ALPHA = hasproperty(row, :ALPHA) ? row.ALPHA : nothing
 
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE)
+       INDEXING, EDGE, PERMUTE, ALPHA)
 end
 
 function kernel_string_to_function(str)
-    if str == "singlestage"
+    if occursin("_sliced_", str)
+        return Kernel.matmul_sliced(kernel_string_to_function(kernel_base(str)), kernel_slices(str))
+    elseif str == "singlestage"
         return Kernel.matmul_singlestage
     elseif str == "pipelined"
         return Kernel.matmul_pipelined
@@ -634,7 +884,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl

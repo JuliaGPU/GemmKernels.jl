@@ -84,6 +84,18 @@ isinteractive() || include("wmma-contraction.jl")
 # (or reached the time limit). GK_EXHAUSTIVE=1 continues, e.g. to compare search orders.
 const EXHAUSTIVE = get(ENV, "GK_EXHAUSTIVE", "0") == "1"
 
+# What "beating the baseline" means, i.e. when a problem is fast enough (without GK_EXHAUSTIVE):
+# GK_TARGET=gett (the default, as for the paper's sweeps): faster than cuTENSOR with GETT
+# forced; own: faster than cuTENSOR with its own choice of algorithm (its heuristics); best:
+# faster than both. cuTENSOR with GETT forced can be far slower than its own choice (22.2 ms
+# against 0.86 ms for TCCG TC14 on an RTX 2080 Ti, 3 December 2026), so with gett a sweep could
+# stop long before reaching cuTENSOR's best. Only this decision changes: the limit beyond which
+# a configuration counts as slow stays 3 times the forced-GETT time.
+const TARGET = get(ENV, "GK_TARGET", "gett")
+TARGET in ("gett", "own", "best") || error("GK_TARGET must be gett, own or best, not $TARGET")
+stop_target(gett, own) = TARGET == "gett" || !isfinite(own) ? gett :
+                         TARGET == "own" ? own : min(gett, own)
+
 # The time limit for the entire sweep, in seconds.
 # This will be used to determine a per-problem time limit.
 const SWEEP_TIME_LIMIT = 24*3600
@@ -199,6 +211,11 @@ end
 #   maximum SM clock. With locked clocks, both rankings are the same.
 const RANK = get(ENV, "GK_RANK", "time")
 RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
+
+# Phase 3 times each candidate with α on A's fragments and on the accumulators (where that
+# applies) and keeps the faster (GK_ALPHA_CHOICE=1, the default; see benchmark_problem); with 0,
+# only GK_ALPHA's placement.
+const ALPHA_CHOICE = get(ENV, "GK_ALPHA_CHOICE", "1") == "1"
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
@@ -794,9 +811,17 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         params = create_params(config)
-        args = prepare(problem, data...; params...)
-        push!(variants, (; kind = :ours, config, times = Float64[], clocks = Float64[],
-                           run = () -> execute(problem, data...; args...)))
+        # each candidate with α on A's fragments and, where that applies (β = 0, no split-K),
+        # on the accumulators: neither is faster everywhere (p8, 3 December 2026: the
+        # accumulators made TC28, TC30 and TC20 6-8 points faster on the RTX 2080 Ti, TC12 2-4
+        # points slower on both GPUs), so phase 3 keeps the faster per configuration (ALPHA)
+        placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
+                     ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
+        for alpha in placements
+            args = prepare(problem, data...; params..., ALPHA = alpha)
+            push!(variants, (; kind = :ours, config, alpha, times = Float64[], clocks = Float64[],
+                               run = () -> execute(problem, data...; args...)))
+        end
     end
 
     # warm-up: compile everything before the profiled runs
@@ -833,7 +858,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              padded_extents = collect(padded_extents),
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
-                             copy(config)...)
+                             copy(config)...,
+                             ALPHA = v.alpha)
         end
     end
 
@@ -872,6 +898,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     best_configs.baseline_clocks = Vector{Float64}[]
     best_configs.baseline_own_clocks = Vector{Float64}[]
     best_configs.padded_extents = Vector{Int}[]
+    hasproperty(best_configs, :ALPHA) || (best_configs.ALPHA = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
@@ -881,6 +908,9 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
         set_kernel_cache(kernel_cache_dir(kernel_cache_run, problem))
 
         data = allocate_data(problem)
+        # the permutation kernel's fastest variant per operand, as the measurement worker
+        # chose it in phase 2 (this process has not chosen; see choose_permutations!)
+        choose_permutations!(problem, data)
 
         baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks =
             benchmark_problem(problem, problem_idx, data, candidate_configs, p)
@@ -1158,6 +1188,11 @@ function main()
                 insertcols!(all_configs, findfirst(==("INDEXING"), names(all_configs)) + 1,
                             :EDGE => fill("pad", nrow(all_configs)))
             end
+            # configurations from before the PERMUTE dimension: add it, after EDGE
+            if !("PERMUTE" in names(all_configs)) && "EDGE" in names(all_configs)
+                insertcols!(all_configs, findfirst(==("EDGE"), names(all_configs)) + 1,
+                            :PERMUTE => fill("none", nrow(all_configs)))
+            end
 
             @info "Loaded $(size(all_configs, 1)) configurations in $(prettytime(read_time))."
         catch err
@@ -1252,6 +1287,9 @@ function main()
         println("Ranking configurations by cycles: times normalized to the maximum SM clock of $(ref_clock) MHz")
     end
     ranked_targets = Dict()
+    # likewise cuTENSOR with its own choice of algorithm (its heuristics): reported next to the
+    # target, which stays cuTENSOR with GETT forced (NaN where it was not measured)
+    ranked_own_targets = Dict()
     for problem in problems
         bd = get(baseline_data, "$problem", nothing)
         ranked_targets[problem] =
@@ -1260,7 +1298,17 @@ function main()
             else
                 baseline_performances[problem]
             end
+        ranked_own_targets[problem] =
+            if RANK == "cycles" && TARGET_PERF_FILE === "" && bd !== nothing && haskey(bd, "own_clocks")
+                minimum(normalize_time.(bd["own_times"], bd["own_clocks"], ref_clock))
+            else
+                get(baseline_own_performances, problem, NaN)
+            end
     end
+    # "12.3% of forced GETT, 45.6% of cuTENSOR heuristics": a best time against both targets
+    percentages(best, gett, own) =
+        "$(round(100 * gett / best; digits=2))% of forced GETT" *
+        (isfinite(own) ? ", $(round(100 * own / best; digits=2))% of cuTENSOR heuristics" : "")
     # a configuration's time as it is ranked
     ranked_time(config) = normalize_time(config.time, config.sm_clock, ref_clock)
 
@@ -1395,14 +1443,15 @@ function main()
         best_event_config_time = Ref(Inf)
         # (with GK_RANK=cycles, target and best times are normalized to the maximum clock)
         target_time = ranked_targets[problem]
+        own_target_time = ranked_own_targets[problem]
         println(" - target time: $(prettytime(baseline_performances[problem])) (cuTENSOR with GETT forced; " *
                 "with its own choice of algorithm: $(prettytime(baseline_own_performances[problem])))" *
-                (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : ""))
+                (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : "") *
+                (EXHAUSTIVE ? "" : "; stops when faster than $(prettytime(stop_target(target_time, own_target_time))) (GK_TARGET=$TARGET)"))
         if best_time != Inf
-            perf_percentage = round(100 * target_time / best_time; digits=2)
-            println(" - best time so far: $(prettytime(best_time)) ($perf_percentage%)")
-            if !EXHAUSTIVE && best_time < target_time
-                println("   fast enough already")
+            println(" - best time so far: $(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))")
+            if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
+                println("   fast enough already (GK_TARGET=$TARGET)")
                 continue
             end
         end
@@ -1490,6 +1539,23 @@ function main()
                     @error "Failed to prepare $problem on the measurement worker: $prep_status"
                     remove_worker(measurement_worker[])
                     measurement_worker[] = nothing
+                end
+            end
+            # the cost model's permutation times (PERMUTE): measured on the GPU, before the
+            # problem's clock starts (see ModelOrder.MEASURED_PERMUTE)
+            if STRATEGY == "model" && measurement_worker[] !== nothing && permute_values(problem) != ["none"] &&
+               !haskey(ModelOrder.MEASURED_PERMUTE, problem.name)
+                measured = try
+                    r = remotecall_until(measure_permutations, measurement_worker[], problem; timeout=120)
+                    r === nothing ? nothing : r[2]
+                catch err
+                    @warn "Could not measure the permutations of $problem: $(sprint(Base.showerror, err))"
+                    nothing
+                end
+                if measured !== nothing && !isempty(measured)
+                    ModelOrder.MEASURED_PERMUTE[problem.name] = measured
+                    println(" - permutations into GEMM order: " *
+                            join(["$op $(round(us; digits = 1)) μs" for (op, (us, _, _)) in sort(collect(measured))], ", "))
                 end
             end
             # a measurement worker that failed to start is started by the measurement task,
@@ -1645,7 +1711,12 @@ function main()
                     for config in config_iterator(problem)
                         try
                             # only process new configurations
-                            if !in(hash_config(config), seen_configs)
+                            h = hash_config(config)
+                            if !in(h, seen_configs)
+                                # once only: refinement (GK_REFINE) queues configurations the
+                                # model's order yields too (234 of 7,209 rows were repeats in
+                                # p10's sweep on the RTX 2080 Ti)
+                                push!(seen_configs, h)
                                 push!(all_configs, (config..., "pending", Inf, -Inf, NaN))
                                 i = size(all_configs, 1)
                                 # reject what is certain to fail here, without a worker
@@ -1944,6 +2015,11 @@ function main()
 
                             # Update configuration
                             if config.status == "success"
+                                # a new best: try its neighbours next (GK_REFINE, see refine!)
+                                if ranked_time(config) < best_time && @isdefined(refine!)
+                                    n = refine!(problem, config)
+                                    n > 0 && @info "New best for $(problem.name): $n neighbours queued"
+                                end
                                 best_time = min(best_time, ranked_time(config))
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
@@ -1979,10 +2055,11 @@ function main()
                             push!(vals, ("", ""))
 
                             # configuration times
-                            push!(vals, ("target time", prettytime(target_time)))
+                            push!(vals, ("target forced GETT time", prettytime(target_time)))
+                            isfinite(own_target_time) &&
+                                push!(vals, ("target cuTENSOR heuristics time", prettytime(own_target_time)))
                             if !isinf(best_time)
-                                perf_percentage = round(100 * target_time / best_time; digits=2)
-                                push!(vals, ("best time", "$(prettytime(best_time)) ($perf_percentage%)"))
+                                push!(vals, ("best time", "$(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))"))
                             end
 
                             push!(vals, ("", ""))
@@ -2105,9 +2182,9 @@ function main()
                             close(promising_jobs, EOFError())
                             break
                         end
-                        stop_reason = if !EXHAUSTIVE && best_time < target_time
+                        stop_reason = if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                             finish!(p)
-                            "found a configuration that beats the baseline"
+                            "found a configuration that beats the baseline (GK_TARGET=$TARGET)"
                         elseif (time() - sweep_start) > time_limits[problem]
                             # (not ProgressMeter's default "Aborted before all tasks were
                             # completed" in red: stopping at the time limit is the normal end)
@@ -2150,7 +2227,9 @@ function main()
                     # Print a summary
                     new_count = size(new_configs, 1)
                     perf_percentage = round(100 * target_time / best_time; digits=2)
-                    println(" - final result: $(prettytime(best_time)) / $(prettytime(target_time)) ($perf_percentage%), after processing $(round(100*(new_count)/total_count; digits=2))% ($(new_count)/$(total_count)) additional configurations")
+                    own_note = isfinite(own_target_time) ?
+                        "; $(prettytime(own_target_time)) for cuTENSOR heuristics ($(round(100 * own_target_time / best_time; digits=2))%)" : ""
+                    println(" - final result: $(prettytime(best_time)) / $(prettytime(target_time)) ($perf_percentage%)$own_note, after processing $(round(100*(new_count)/total_count; digits=2))% ($(new_count)/$(total_count)) additional configurations")
                 end)
             end
 

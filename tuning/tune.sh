@@ -142,16 +142,21 @@ if [[ "$DISABLE_SYSTEMD" == "1" ]]; then
     export GK_NO_SYSTEMD=1
 fi
 
+# The tuner's own process ranks the configurations with the cost model on several threads
+# (GK_STRATEGY=model): up to 8, or GK_THREADS. Its workers stay single-threaded.
+THREADS=${GK_THREADS:-$(nproc 2>/dev/null || echo 1)}
+[ "$THREADS" -gt 8 ] && [ -z "${GK_THREADS:-}" ] && THREADS=8
+
 echo "+++ :julia: Instantiating project"
 julia --project -e 'using Pkg; Pkg.develop(path=dirname(@__DIR__)); Pkg.instantiate(); Pkg.precompile()'
 
 if [[ "$PERPETUAL" == "1" ]]; then
     while true; do
-        julia --project --heap-size-hint=5G tune.jl "$@"
+        julia --project --threads=$THREADS --heap-size-hint=5G tune.jl "$@"
 
         echo "Sweep finished at $(date). Restarting sweep after 10 seconds..."
         sleep 10
     done
 else
-    julia --project --heap-size-hint=5G tune.jl "$@"
+    julia --project --threads=$THREADS --heap-size-hint=5G tune.jl "$@"
 fi

@@ -21,7 +21,9 @@
 # GK_PROFILE_EDGE=pad,partial profiles it with padding and with partial edge tiles; with both,
 # every combination is profiled ("TC<n> ours lean32 partial" etc.). GK_PROFILE_KERNELS (kernel
 # strings as in the tuner, e.g. pipelined,pipelined_async_3) profiles the configuration with
-# each of those kernels instead of its own, in the same combinations.
+# each of those kernels instead of its own, in the same combinations. GK_PROFILE_PADDING (e.g.
+# default,auto) profiles it with each padding of the shared tiles of A and B
+# (Tensors.SHARED_PADDING), in ranges "TC<n> ours ... auto" etc.
 #
 # Nsight Compute locks the clocks to the base clock by default (--clock-control base), so
 # the kernel durations it reports are not those of the tuner.
@@ -47,9 +49,12 @@ end
 const INDEXINGS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_INDEXING", ""), ','))))
 const EDGES = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_EDGE", ""), ','))))
 const KERNELS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_KERNELS", ""), ','))))
+const PADDINGS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_PADDING", ""), ','))))
 
 function profile_tc(tc, problem, config)
     data = allocate_data(problem)
+    # the permutation kernel's fastest variant per operand, as in the tuner
+    choose_permutations!(problem, data)
     initialize_data(problem, data...)
     reference = Array(calculate_reference(problem, data...))
 
@@ -62,21 +67,24 @@ function profile_tc(tc, problem, config)
     valid = true
     for indexing in (isempty(INDEXINGS) ? [nothing] : INDEXINGS),
         edge in (isempty(EDGES) ? [nothing] : EDGES),
-        kernel in (isempty(KERNELS) ? [nothing] : KERNELS)
+        kernel in (isempty(KERNELS) ? [nothing] : KERNELS),
+        padding in (isempty(PADDINGS) ? [nothing] : PADDINGS)
         variant = config
         kernel === nothing || (variant = merge(variant, (; kernel_str = kernel)))
         indexing === nothing || (variant = merge(variant, (; INDEXING = indexing)))
         edge === nothing || (variant = merge(variant, (; EDGE = edge)))
         params = create_params(variant)
+        GemmKernels.Tensors.SHARED_PADDING[] = padding === nothing ? :default : Symbol(padding)
         args = try
             prepare(problem, data...; params...)
         finally
             GemmKernels.Tensors.OVERRIDE_do_override = false
+            GemmKernels.Tensors.SHARED_PADDING[] = :default
         end
         initialize_data(problem, data...; params...)
         valid &= verify(problem, reference, adapt(Array, execute(problem, data...; args...)))
         synchronize()
-        label = join(filter(!isnothing, ["TC$tc ours", kernel, indexing, edge]), ' ')
+        label = join(filter(!isnothing, ["TC$tc ours", kernel, indexing, edge, padding]), ' ')
         CUDA.@profile external=true NVTX.@range label execute(problem, data...; args...)
     end
     CUDA.@profile external=true NVTX.@range "TC$tc cutensor" execute_baseline(problem, data...; baseline_args...)
