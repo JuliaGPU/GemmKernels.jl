@@ -339,9 +339,29 @@ function check_gett_support(desc::ContractionDescriptor, β)
 end
 
 export setUpGETTKernel
+# The padding of the shared tiles of A and B, per column of their contiguous dimension (`dim`
+# of the block shape). With SHARED_PADDING[] = :default, 16 bytes, as get_config pads: then a
+# column of 128 bytes or a multiple of them does not start in the same bank as the next one.
+# But a column of 16, 32 or 64 bytes (e.g. BLOCK_K = 16 or 32 along K in Float16) then makes the
+# next columns start in the middle of a 128-byte line, and the copies into the tile and the
+# WMMA loads from it conflict on banks (8.1 times as many store conflicts as cuBLAS on TCCG TC20
+# on an RTX 2080 Ti, with B (16 x 64, K contiguous) padded to 48 bytes per column; 3 December
+# 2026). :auto leaves such columns unpadded, packing them into 128-byte lines, and pads the others
+# as :default does; without a given block shape, :default. setUpGETTKernel's (and ContractionPlan's)
+# sharedPadding chooses; SHARED_PADDING[] is its default.
+const SHARED_PADDING = Ref(:default)
+function shared_padding(blockShape, dim::Symbol, T, mode::Symbol = SHARED_PADDING[])
+    mode in (:default, :auto) || throw(ArgumentError("sharedPadding must be :default or :auto, not :$mode"))
+    default = 16 ÷ sizeof(T)
+    (mode == :auto && blockShape !== nothing) || return default
+    bytes = getproperty(blockShape, dim) * sizeof(T)
+    return (bytes <= 64 && 128 % bytes == 0) ? 0 : default
+end
+
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
-                         α, β; indexing::Symbol=:default, edge::Symbol=:pad)
+                         α, β; indexing::Symbol=:default, edge::Symbol=:pad,
+                         sharedPadding::Symbol=SHARED_PADDING[])
     check_gett_support(desc, β)
 
     (
@@ -354,18 +374,18 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
 
     if (isColMajorA)
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},
-                                      16 ÷ sizeof(desc.descA.dataType)}
+                                      shared_padding(blockShape, :M, desc.descA.dataType, sharedPadding)}
     else
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descA.dataType},
-                                      16 ÷ sizeof(desc.descA.dataType)}
+                                      shared_padding(blockShape, :K, desc.descA.dataType, sharedPadding)}
     end
 
     if (isColMajorB)
         SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descB.dataType},
-                                      16 ÷ sizeof(desc.descB.dataType)}
+                                      shared_padding(blockShape, :K, desc.descB.dataType, sharedPadding)}
     else
         SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descB.dataType},
-                                      16 ÷ sizeof(desc.descB.dataType)}
+                                      shared_padding(blockShape, :N, desc.descB.dataType, sharedPadding)}
     end
 
     if (operator == Operator.WMMAOp)
