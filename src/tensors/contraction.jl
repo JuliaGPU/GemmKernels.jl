@@ -1,6 +1,58 @@
 using GemmKernels.Tensors
 using GemmKernels.Operator
 
+# ALGO_TGETT (transpose, then GETT): permuting an operand first can pay off where the GETT
+# kernel's copies of it cannot be contiguous, e.g. when both operands have a different contracted
+# mode as their stride-1 mode (TCCG TC14, TC28 and TC30: no order of K suits both). In GEMM order,
+# A is stored as (M modes, K modes) and B as (K modes, N modes), M and N in the order of C's
+# modes and K in A's order, so that the GETT layouts copy both contiguously.
+export gemm_order
+function gemm_order(modeA, modeB, modeC)
+    M = filter(in(modeA), modeC)
+    N = filter(in(modeB), modeC)
+    K = filter(in(modeB), modeA)
+    return vcat(M, K), vcat(K, N)
+end
+
+permuted_size(x, perm) = ntuple(i -> size(x, perm[i]), length(perm))
+
+# a stand-in for an array that is allocated later (as CuArray{T}(undef, dims)): the right type
+# and size. Planning only uses its type and size, never its memory. Where the operand itself is
+# such an array with as many elements, a reshape of it: that needs no CUDA context, which the
+# tuner's compilation workers do not have while planning (unsafe_wrap would create one).
+function placeholder(x, dims)
+    T = eltype(x)
+    x isa CuArray{T, length(dims), CUDA.DeviceMemory} && length(x) == prod(dims) &&
+        return reshape(x, Tuple(dims))
+    unsafe_wrap(CuArray{T, length(dims), CUDA.DeviceMemory}, convert(CuPtr{T}, CU_NULL), Tuple(dims))
+end
+
+# the descriptor of the contraction with A and/or B in GEMM order, the permutations of their
+# modes, and stand-ins for the permuted operands
+function permuted_operands(desc::ContractionDescriptor, permute::Symbol, a, b)
+    targetA, targetB = gemm_order(desc.modeA, desc.modeB, desc.modeC)
+    function permuted(tdesc, modes, target, x)
+        perm = [findfirst(==(m), modes) for m in target]
+        extent = tdesc.extent[perm]
+        stride = collect(Int, cumprod([1; extent[1:end-1]]))
+        TensorDescriptor(tdesc.numModes, extent, stride, tdesc.dataType, tdesc.unaryOp),
+            Tuple(perm), placeholder(x, extent)
+    end
+    descA, modeA, permA = desc.descA, desc.modeA, nothing
+    descB, modeB, permB = desc.descB, desc.modeB, nothing
+    if permute in (:A, :AB)
+        descA, permA, a = permuted(desc.descA, desc.modeA, targetA, a)
+        modeA = targetA
+    end
+    if permute in (:B, :AB)
+        descB, permB, b = permuted(desc.descB, desc.modeB, targetB, b)
+        modeB = targetB
+    end
+    newdesc = ContractionDescriptor(descA, modeA, descB, modeB, desc.descC, desc.modeC,
+                                    desc.descD, desc.modeD, desc.computeType, desc.accumulateType)
+    return newdesc, permA, permB, a, b
+end
+
 export ContractionPlan
 mutable struct ContractionPlan
     desc::ContractionDescriptor
@@ -14,12 +66,31 @@ mutable struct ContractionPlan
     alpha
     beta
 
+    # ALGO_TGETT: A and/or B are first permuted into GEMM order (see gemm_order), into these
+    # buffers (allocated when the plan is first executed, so that a plan can be made without a
+    # CUDA context, e.g. on the tuner's compilation workers); `nothing` for an operand that is
+    # used as it is
+    permA       # the permutation of A's modes (for permute_tensor!), or nothing
+    permB
+    bufA
+    bufB
+
     function ContractionPlan(desc::ContractionDescriptor, α, a, b, β, c, d;
                              algo::ALGO=ALGO_GETT, operator=Operator.WMMAOp,
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
                              kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
-                             edge=:pad, sharedPadding::Symbol=SHARED_PADDING[])
-        if algo == ALGO_GETT
+                             edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
+                             sharedPadding::Symbol=SHARED_PADDING[])
+        permA, permB = nothing, nothing
+        if algo == ALGO_TGETT
+            permute in (:A, :B, :AB) ||
+                throw(ArgumentError("ALGO_TGETT permutes A, B or both (permute = :A, :B or :AB), not permute = :$permute"))
+            desc, permA, permB, a, b = permuted_operands(desc, permute, a, b)
+        elseif permute != :none
+            throw(ArgumentError("permute = :$permute needs algo = ALGO_TGETT"))
+        end
+
+        if algo == ALGO_GETT || algo == ALGO_TGETT
             algorithmPlan =
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
                                 indexing, edge, sharedPadding)
@@ -41,9 +112,12 @@ mutable struct ContractionPlan
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
                 transform_shared_to_global_d = Transform.Elementwise(x -> unaryOpD(x)),
                 kernel, split_k = splitK)
-            end
 
-        return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β)
+        else
+            throw(ArgumentError("Unsupported algorithm $algo: only ALGO_GETT and ALGO_TGETT are implemented"))
+        end
+
+        return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β, permA, permB, nothing, nothing)
     end
 
     function ContractionPlan(
@@ -64,6 +138,7 @@ mutable struct ContractionPlan
         splitK=1,
         indexing=:default,
         edge=:pad,
+        permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
         sharedPadding::Symbol=SHARED_PADDING[]
     )
         desc = ContractionDescriptor(
@@ -76,8 +151,22 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               sharedPadding)
+                               permute, sharedPadding)
     end
+end
+
+# ALGO_TGETT: permute the operands the plan permutes into its buffers (allocated on first use);
+# returns the arrays to run the GETT kernel on
+function permuted_operands!(plan::ContractionPlan, a, b)
+    if plan.permA !== nothing
+        plan.bufA === nothing && (plan.bufA = CuArray{eltype(a)}(undef, permuted_size(a, plan.permA)))
+        a = permute_tensor!(plan.bufA, a, plan.permA)
+    end
+    if plan.permB !== nothing
+        plan.bufB === nothing && (plan.bufB = CuArray{eltype(b)}(undef, permuted_size(b, plan.permB)))
+        b = permute_tensor!(plan.bufB, b, plan.permB)
+    end
+    return a, b
 end
 
 export contraction!
@@ -95,6 +184,9 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
 
     if plan.algo == ALGO_GETT
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
+    elseif plan.algo == ALGO_TGETT
+        a, b = permuted_operands!(plan, a, b)
+        GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
     else
         throw(ArgumentError("Unsupported algorithm!"))
     end
@@ -105,8 +197,15 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d, opAB, opABC)
     if (opAB == *) && (opABC == +)
         contraction!(plan, α, a, b, β, c, d)
     elseif (opAB == +) && (opABC == max)
-        plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
-                               plan.algo, operator=Operator.TropicalFPUOp)
+        if plan.algo == ALGO_TGETT
+            # plan.desc has the operands in GEMM order: permute them, and plan a GETT on that
+            a, b = permuted_operands!(plan, a, b)
+            plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
+                                   algo=ALGO_GETT, operator=Operator.TropicalFPUOp)
+        else
+            plan = ContractionPlan(plan.desc, α, a, b, β, c, d;
+                                   plan.algo, operator=Operator.TropicalFPUOp)
+        end
         contraction!(plan, α, a, b, β, c, d)
     else
         error("Unsupported operator combination!")

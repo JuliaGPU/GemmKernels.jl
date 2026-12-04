@@ -31,6 +31,7 @@ try
         include("gett-indexing.jl")
         include("gett-edge.jl")
         include("sliced.jl")
+        include("permute.jl")
     end
 finally
     if myid() == 1
