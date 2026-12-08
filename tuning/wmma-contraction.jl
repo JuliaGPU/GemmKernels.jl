@@ -263,7 +263,13 @@ end
 # those random configurations are drawn first from the ones the model estimates within
 # MODEL_FILTER (GK_MODEL_FILTER, default 3) times its best estimate; only when the random order
 # has no more of those does it continue with the rest of the space (in a new random order).
-const RANDOM_EVERY = ModelOrder.REVISION >= 3 ? 3 : 10
+# (GK_RANDOM_EVERY; default 10 since 6 December 2026, 3 before: in p12, configurations from the
+# random order were within 5% of their TC's best at 0.1-0.8% of the measurements, against
+# 1.2-3% for the model's order and 4-10% for refinement, throughout the 8 minutes of a TC)
+const RANDOM_EVERY = parse(Int, get(ENV, "GK_RANDOM_EVERY", "10"))
+# where the iterator's last configuration came from (the results' source column): model,
+# random or refine; tune.jl's own warm start (GK_WARM_START) is "warm"
+const CONFIG_SOURCE = Ref("random")
 const MODEL_FILTER = ModelOrder.REVISION >= 3 ? parse(Float64, get(ENV, "GK_MODEL_FILTER", "3")) : Inf
 
 struct ModelOrderIterator{R}
@@ -391,6 +397,14 @@ const REFINE_QUEUE = Dict{String, Vector{Any}}()
 const REFINE_SEEN = Dict{String, Set{UInt}}()
 const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
 const NEIGHBOUR_OPS = OP_SHAPES
+# Since 6 December 2026 refinement also varies one of the block sizes (halved or doubled), the
+# kernel, the CTA swizzle, split-K, the indexing, the edge handling and the permutation, besides
+# the warps and the operator shape; of those neighbours, the GK_REFINE_MAX (default 40) the
+# model estimates best are queued per new best (in p12, refinement found the best configuration
+# of 30 of the 48 TCs on the RTX 2080 Ti, and 29 on the RTX 4070). GK_REFINE_WIDE=0: only the
+# warps and the operator shape, all of them, as before.
+const REFINE_WIDE = get(ENV, "GK_REFINE_WIDE", "1") == "1"
+const REFINE_MAX = parse(Int, get(ENV, "GK_REFINE_MAX", "40"))
 function refine!(problem, row)
     REFINE || return 0
     keys = Tuple(Symbol.(names(create_configs())))
@@ -402,12 +416,14 @@ function refine!(problem, row)
     p = ModelOrder.Problem(problem.name, collect(problem.extents))
     gpu = model_gpu()
     n = length(queue)
+    candidates = Tuple{Float64, Any}[]
     function add(c)
         32 * c.WARPS_M * c.WARPS_N <= 1024 || return
         h = hash(c)
         h in seen && return
         push!(seen, h)
-        isfinite(ModelOrder.score(c; gpu, problem = p)) && push!(queue, c)
+        score = ModelOrder.score(c; gpu, problem = p)
+        isfinite(score) && push!(candidates, (score, c))
     end
     for (wm, wn) in NEIGHBOUR_WARPS
         add(merge(base, (; WARPS_M = wm, WARPS_N = wn)))
@@ -415,6 +431,23 @@ function refine!(problem, row)
     for (om, on, ok) in NEIGHBOUR_OPS
         add(merge(base, (; OP_M = om, OP_N = on, OP_K = ok)))
     end
+    if REFINE_WIDE
+        for f in (2, 1 // 2)
+            8 <= base.BLOCK_M * f <= 512 && add(merge(base, (; BLOCK_M = Int(base.BLOCK_M * f))))
+            8 <= base.BLOCK_N * f <= 512 && add(merge(base, (; BLOCK_N = Int(base.BLOCK_N * f))))
+            8 <= base.BLOCK_K * f <= 128 && add(merge(base, (; BLOCK_K = Int(base.BLOCK_K * f))))
+        end
+        foreach(k -> add(merge(base, (; kernel_str = k))), KERNEL_STRINGS)
+        foreach(s -> add(merge(base, (; cta_swizzle_str = s))), SWIZZLES)
+        foreach(v -> add(merge(base, (; SPLIT_K = v))), split_k_values(problem))
+        foreach(v -> add(merge(base, (; INDEXING = v))), INDEXING_VALUES)
+        foreach(v -> add(merge(base, (; EDGE = v))), EDGE_VALUES)
+        foreach(v -> add(merge(base, (; PERMUTE = v))), permute_values(problem))
+        # the ones the model estimates best (as the model's order does)
+        sort!(candidates; by = first)
+        length(candidates) > REFINE_MAX && resize!(candidates, REFINE_MAX)
+    end
+    foreach(c -> push!(queue, c[2]), candidates)
     return length(queue) - n
 end
 
@@ -423,6 +456,7 @@ function Base.iterate(it::ModelOrderIterator, state = nothing)
     if state !== nothing
         queue = get(REFINE_QUEUE, it.problem.name, nothing)
         if queue !== nothing && !isempty(queue)
+            CONFIG_SOURCE[] = "refine"
             return popfirst!(queue), state
         end
     end
@@ -450,9 +484,11 @@ function Base.iterate(it::ModelOrderIterator, state = nothing)
                !(ModelOrder.score(r[1]; gpu = model_gpu(), problem = p) <= MODEL_FILTER * best)
                 continue
             end
+            CONFIG_SOURCE[] = "random"
             return r[1], (candidates, i, n, (phase, random, rstate), (p, best))
         end
     end
+    CONFIG_SOURCE[] = "model"
     return candidates[i], (candidates, i + 1, n, (phase, random, rstate), (p, best))
 end
 

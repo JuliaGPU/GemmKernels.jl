@@ -1436,9 +1436,12 @@ function main()
 
         # configurations from before tune.jl recorded the SM clock (see sm_clock): unknown
         "sm_clock" in names(all_configs) || (all_configs.sm_clock = fill(NaN, nrow(all_configs)))
+        # configurations from before tune.jl recorded where they came from (see source): unknown
+        "source" in names(all_configs) || (all_configs.source = fill("unknown", nrow(all_configs)))
 
-        # Reorder the status, time, found_after and sm_clock columns.
-        select!(all_configs, Not(["found_after", "status", "time", "sm_clock"]), "status", "time", "found_after", "sm_clock")
+        # Reorder the status, time, found_after, sm_clock and source columns.
+        select!(all_configs, Not(["found_after", "status", "time", "sm_clock", "source"]),
+                "status", "time", "found_after", "sm_clock", "source")
 
         # Convert found_after data.
         all_configs[!, :found_after] = Float64.(all_configs[!, :found_after])
@@ -1449,6 +1452,10 @@ function main()
         all_configs.found_after = Float64[]
         # the SM clock (MHz) right after the configuration's fastest measurement (see sm_clock)
         all_configs.sm_clock = Float64[]
+        # where the configuration came from (since 6 December 2026): model (the model's order),
+        # random, refine (refinement around a new best) or warm (GK_WARM_START); unknown for
+        # older results
+        all_configs.source = String[]
     end
     function checkpoint()
         temp_path = "$(config_path).$(getpid())"
@@ -2022,7 +2029,7 @@ function main()
 
             # Functionality to quickly detect already seen configurations, by hashing
             # all columns except the status/time/found_after/sm_clock ones added by the tuning script.
-            problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(all_configs)))
+            problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock", "source"]), names(all_configs)))
             hash_config(config) = hash(((getproperty(config, col) for col in problem_cols)...,))
             seen_configs = Set(hash_config.(eachrow(configs)))
             # the warm start's configurations (see warm_tables), those not seen before
@@ -2136,16 +2143,19 @@ function main()
                 job_submitter = errormonitor(@async begin
                     # the task's own random number generator draws the random order
                     SEED === nothing || Random.seed!(SEED)
+                    @isdefined(CONFIG_SOURCE) && (CONFIG_SOURCE[] = "random")
                     for config in Iterators.flatten((warm, config_iterator(problem)))
                         try
                             # only process new configurations
                             h = hash_config(config)
+                            # where it came from (see the source column; nothing yields in between)
+                            source = h in warm_hashes ? "warm" : @isdefined(CONFIG_SOURCE) ? CONFIG_SOURCE[] : "random"
                             if !in(h, seen_configs)
                                 # once only: refinement (GK_REFINE) queues configurations the
                                 # model's order yields too (234 of 7,209 rows were repeats in
                                 # p10's sweep on the RTX 2080 Ti)
                                 push!(seen_configs, h)
-                                push!(all_configs, (config..., "pending", Inf, -Inf, NaN))
+                                push!(all_configs, (config..., "pending", Inf, -Inf, NaN, source))
                                 i = size(all_configs, 1)
                                 # reject what is certain to fail here, without a worker
                                 prechecked = precheck_config(config; max_shmem)
