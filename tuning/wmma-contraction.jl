@@ -289,6 +289,11 @@ end
 get(ENV, "GK_FUSE_MODES", "0") == "1" && isdefined(GemmKernels.Tensors.GETTLayout, :FUSE_MODES) &&
     (GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = true)
 
+# the sliced kernels' copies of C and D (GK_SLICE_COPIES=block|slice|interleaved; see Kernel.SLICE_COPIES):
+# over the whole block tile (the default) or over the slice only
+haskey(ENV, "GK_SLICE_COPIES") && isdefined(GemmKernels.Kernel, :SLICE_COPIES) &&
+    (GemmKernels.Kernel.SLICE_COPIES[] = Symbol(ENV["GK_SLICE_COPIES"]))
+
 # the tuner's processes choose the permutation kernel's variant for every size they permute
 # (see choose_permutations!)
 isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (GemmKernels.Tensors.PERMUTE_CHOOSE[] = true)

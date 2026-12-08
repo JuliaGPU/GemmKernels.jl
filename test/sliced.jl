@@ -35,6 +35,39 @@ end
         @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4}
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(3)
         @test_throws ArgumentError Kernel.matmul_singlestage_sliced(0)
+        # the copies of C and D: over the whole block tile (the default) or over the slice only
+        @test Kernel.matmul_singlestage_sliced(4) isa Kernel.MatmulSinglestageSliced{4, :block}
+        @test Kernel.matmul_singlestage_sliced(4; copies = :slice) isa Kernel.MatmulSinglestageSliced{4, :slice}
+        @test Kernel.matmul_sliced(Kernel.matmul_pipelined, 2; copies = :block) isa Kernel.MatmulSliced{typeof(Kernel.matmul_pipelined), 2, :block}
+        @test Kernel.matmul_singlestage_sliced(4; copies = :interleaved) isa Kernel.MatmulSinglestageSliced{4, :interleaved}
+        @test_throws ArgumentError Kernel.matmul_singlestage_sliced(4; copies = :rows)
+    end
+
+    @testcase "the warp tiles of the copies of a slice" begin
+        warp_tile(copies, BM, W, mem_warp, mem_thread, col_major) =
+            Kernel.slice_warp_tile(Val(copies), Val(BM), Val(W), Val(mem_warp), Val(mem_thread), Val(col_major))
+        # D column-major: 256 elements, 128 rows by 2 columns, as in the block tile
+        @test warp_tile(:slice, 128, 32, (M = 128, N = 2), (M = 8, N = 1), true) isa GemmKernels.Tiling.Tile{(M = 128, N = 2)}
+        @test warp_tile(:slice, 64, 32, (M = 64, N = 4), (M = 8, N = 1), true) isa GemmKernels.Tiling.Tile{(M = 64, N = 4)}
+        # D row-major: 2 rows of the block tile's 128 columns become 8 rows of the slice's 32
+        @test warp_tile(:slice, 128, 32, (M = 2, N = 128), (M = 1, N = 8), false) isa GemmKernels.Tiling.Tile{(M = 8, N = 32)}
+        # a slice smaller than a warp tile, or copies over the whole block tile: none
+        @test warp_tile(:slice, 16, 8, (M = 16, N = 16), (M = 8, N = 1), true) === nothing
+        @test warp_tile(:block, 128, 32, (M = 128, N = 2), (M = 8, N = 1), true) === nothing
+        # the scheme a configuration uses: :interleaved needs every warp tile's N to split into
+        # SLICES parts that hold whole fragments (and whole copy tiles)
+        scheme(copies, slices, BM, BN, WN, OPN, mem_warp, mem_thread, col_major) =
+            Kernel.slice_scheme(Val(copies), Val(slices), Val(BM), Val(BN), Val(WN), Val(OPN), Val(mem_warp),
+                                Val(mem_thread), Val(col_major))
+        # TCCG TC9's best on the RTX 2080 Ti: 128 x 128, 2 x 4 warps of 64 x 32, operator N = 8, 4 slices
+        @test scheme(:interleaved, 4, 128, 128, 32, 8, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:interleaved)
+        @test scheme(:slice, 4, 128, 128, 32, 8, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:slice)
+        @test scheme(:block, 4, 128, 128, 32, 8, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:block)
+        # parts of 32 / 4 = 8 columns cannot hold fragments of 16
+        @test scheme(:interleaved, 4, 128, 128, 32, 16, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:block)
+        # D row-major: parts of 8 columns hold the 8-element copies, parts of 4 don't
+        @test scheme(:interleaved, 4, 128, 128, 32, 8, (M = 2, N = 128), (M = 1, N = 8), false) === Val(:interleaved)
+        @test scheme(:interleaved, 8, 128, 128, 32, 4, (M = 2, N = 128), (M = 1, N = 8), false) === Val(:block)
     end
 
     if CUDA.functional()
@@ -48,6 +81,22 @@ end
                                                  BLOCK_M = BM, BLOCK_N = BN, WARPS_M = WM, WARPS_N = WN, OP_N,
                                                  transpose_a = ta, transpose_b = tb)
             @test isapprox(result, expected; rtol = sqrt(eps(Float16)))
+        end
+
+        # the copies of C and D over the slice only, and over the whole block tile (skipping the
+        # copy tiles outside the slice): the same results
+        copy_kernels = [("singlestage", (s, copies) -> Kernel.matmul_singlestage_sliced(s; copies)),
+                        ("pipelined", (s, copies) -> Kernel.matmul_sliced(Kernel.matmul_pipelined, s; copies))]
+        # (OP_N = 16 and 2 x 2 warps of 64 columns, so that 2 and 4 interleaved slices hold whole
+        # fragments, and 8 don't: then :interleaved falls back to :block)
+        @testcase "GEMM: copies $copies, the same result as :block, $kname, $slices slices, transposed $ta" for (kname, make) in copy_kernels,
+                copies in [:slice, :interleaved], slices in [2, 4, 8], ta in [false, true]
+            new, expected = run_sliced_gemm(; kernel = make(slices, copies), OP_N = 16, WARPS_M = 2, WARPS_N = 2,
+                                              transpose_a = ta)
+            old, _ = run_sliced_gemm(; kernel = make(slices, :block), OP_N = 16, WARPS_M = 2, WARPS_N = 2,
+                                       transpose_a = ta)
+            @test new == old
+            @test isapprox(new, expected; rtol = sqrt(eps(Float16)))
         end
 
         @testcase "GEMM: the same result as matmul_singlestage" begin
@@ -96,14 +145,14 @@ end
             result = Array(execute(problem, data...; args...))
             verify(problem, reference, result)
         end
-        @testcase "contraction $name, $slices slices, D col-major $d_col, $edge" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in
+        @testcase "contraction $name, $slices slices, D col-major $d_col, $edge, copies over the $copies" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in
                     [("1.2-1.3-3.2", [200, 136, 128], [1], [2], [3], true, true),
                      ("1.2.3.4-1.5.2.6-4.6.3.5", [24, 24, 24, 24, 16, 16], [1, 2], [4, 3], [6, 5], true, false)],
-                slices in [2, 4], d_col in [true, false], edge in ["pad", "partial"]
+                slices in [2, 4], d_col in [true, false], edge in ["pad", "partial"], copies in [:block, :slice, :interleaved]
             problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
             params = (; BLOCK_M = 128, BLOCK_N = 128, BLOCK_K = 32, WARPS_M = 4, WARPS_N = 2,
-                        OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage_sliced(slices),
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel = Kernel.matmul_singlestage_sliced(slices; copies),
                         is_A_col_major = a_col, is_B_col_major = b_col, is_D_col_major = d_col,
                         PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity, EDGE = edge)
             @test run_contraction(problem, params)
