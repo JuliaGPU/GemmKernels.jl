@@ -4,7 +4,7 @@ module Operator
 using CUDA
 using GemmKernels
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable
+using GemmKernels: LocalArray, @immutable, MMA
 using LLVMLoopInfo: @loopinfo
 
 # -------------------------------------
@@ -242,6 +242,126 @@ end
 function mma(::Type{WMMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT}
     conf = WMMA.Config{M, N, K, AT}
     return WMMA.mma(a_frag, b_frag, c_frag, conf)
+end
+
+# ---
+# MMA
+# ---
+
+# The tensor cores through mma.sync instead of WMMA (see the MMA module): a 16 x 8 x 16
+# operator. As for WMMAOp, CT and AT must be the element types of the shared memory layouts (the
+# fragments are loaded and stored directly).
+struct MMAOp{M, N, K, CT, AT} end
+
+@inline shape(::Type{MMAOp{M, N, K, CT, AT}}) where {M, N, K, CT, AT} = (M = M, N = N, K = K)
+
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor)
+    @eval begin
+        # A and B: a pair of halves per 8 × 8 matrix (16 × 8 × 16: A 4, B 2; 16 × 8 × 8: A 2, B 1)
+        @inline fragtype_a(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{CT}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixA, NTuple{2, VecElement{CT}}, K ÷ 4}
+        @inline fragtype_b(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{CT}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixB, NTuple{2, VecElement{CT}}, K ÷ 8}
+        @inline fragtype_accum(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{$layout_type{AT}}) where {K, CT, AT} = MMA.Fragment{MMA.Accumulator, AT, 4}
+    end
+end
+
+# convert_index_func: as for WMMAOp; align: the alignment (bytes) of the layout's columns (rows,
+# if row-major), which the UnsafeAligned layouts guarantee to be 16 bytes, for C and D (MMA.load_c
+# and store_d then access pairs of elements with one instruction)
+for (layout_type, mma_layout_type, convert_index_func, align) in [
+                                        (Layout.ColMajor, MMA.ColMajor, identity, 0),
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity, 16),
+                                        (Layout.RowMajor, MMA.RowMajor, x -> reverse(Tuple(x)), 0),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x)), 16),
+                                       ]
+    for (f, T) in ((:load_a, :CT), (:load_b, :CT), (:load_c, :AT))
+        @eval @inline function $f(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{$T}}, workspace, tile::Tile) where {M, N, K, CT, AT}
+            linear_base = linearise($convert_index_func(tile.base), size(workspace))
+            linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
+            ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof($T)
+            return $(f === :load_c ?
+                :(MMA.load_c(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT}, Val(max($align, sizeof(AT))))) :
+                :(MMA.$f(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT})))
+        end
+    end
+    @eval @inline function store_d(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{$layout_type{AT}}, workspace, frag, tile::Tile) where {M, N, K, CT, AT}
+        linear_base = linearise($convert_index_func(tile.base), size(workspace))
+        linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
+        ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof(AT)
+        MMA.store_d(ptr, frag, size(workspace, 1), $mma_layout_type, MMA.Config{M, N, K, AT}, Val(max($align, sizeof(AT))))
+    end
+end
+
+# The padding (in elements) that the operator's accesses to C and D in shared memory want: none
+# for WMMA (the kernels' default, unpadded). MMAOp's threads each access (g, 2t), (g, 2t + 1),
+# (g + 8, 2t) and (g + 8, 2t + 1) (g = lane ÷ 4, t = lane % 4). Row-major, as two 8-byte accesses
+# (a half-warp per access), unpadded rows g to g + 3 of a half-warp fall on the same 8 banks when
+# the leading dimension is a multiple of 32 four-byte banks (4-way conflicts; p20: twice WMMA's
+# store conflicts): 32 bytes of padding put them 8 banks apart (p22, RTX 4070: TC32, 35, 36 and 38
+# from 17-30% slower than WMMA to within 1% or 3-4% faster). Column-major: no padding. 16 bytes
+# would avoid its conflicts too, but a larger D tile in shared memory can cost a block per SM, and
+# did (p22: TC15 and TC19 21% and 27% slower than without), so it would have to be a choice.
+shared_cd_padding(op, col_major::Bool) = 0
+shared_cd_padding(::Type{MMAOp{M, N, K, CT, AT}}, col_major::Bool) where {M, N, K, CT, AT} =
+    col_major ? 0 : 32 ÷ sizeof(AT)
+
+@inline load_c(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{Layout.Zero{AT}}, workspace, tile::Tile) where {M, N, K, CT, AT} =
+    MMA.fill_c(zero(AT), MMA.Config{M, N, K, AT})
+
+@inline mma(::Type{MMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT} =
+    MMA.mma(a_frag, b_frag, c_frag, MMA.Config{M, N, K, AT})
+
+# C and D straight between the registers and global memory (Kernel.matmul_direct), element by
+# element: each of a thread's accumulator elements is a 1 × 1 tile of the global layout, at
+# the thread's position in the operator tile (MMA.accumulator_position, which depends on the
+# lane: in the tile's base) plus the element's constant offset (MMA.accumulator_offsets: in the
+# tile's offset). Layout.load and Layout.store_element! of the global layout then do the
+# addressing, so any global layout works: the plain and aligned ones (for ColMajor and RowMajor,
+# bounds checks per element), GETT (the masked variants for partial edge tiles: clamped loads,
+# predicated stores), Zero.
+#
+# `tile`: the operator tile, relative to the block (as the kernels pass it to load_c and
+# store_d); `block`: the block's offset in C and D, (M = block_i, N = block_j); `transform`: the
+# element-wise transform between global and shared memory that the shared-memory path applies
+# to C after loading (transf_gl2sh_c) and to D before storing (transf_sh2gl_d), called with a
+# 1-element tuple of VecElements and the element's tile, relative to the block, as there.
+"""
+    Operator.has_direct_cd(op) -> Bool
+
+Whether the operator can load C from and store D to global memory directly
+([`load_c_direct`](@ref), [`store_d_direct`](@ref)), as `Kernel.matmul_direct` requires.
+"""
+has_direct_cd(op) = false
+has_direct_cd(::Type{<:MMAOp}) = true
+
+@inline function element_tile(::Type{MMAOp{M, N, K, CT, AT}}, tile::Tile{size, names, T}, v) where {M, N, K, CT, AT, size, names, T}
+    config = MMA.Config{M, N, K, AT}
+    row, col = MMA.accumulator_position(config)
+    drow, dcol = @inbounds MMA.accumulator_offsets(config)[v]
+    return Tile{(M = 1, N = 1), names, T}(map(+, tile.base, NamedTuple{names}((row, col))),
+                                          map(+, tile.offset, NamedTuple{names}((drow, dcol))))
+end
+
+@inline function load_c_element(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, tile, block, transform, v) where {M, N, K, CT, AT}
+    el = element_tile(op, tile, v)
+    y = @inbounds Layout.load(layout, workspace, translate_base(el, block))
+    return @inbounds convert(AT, transform(y, el)[1].value)
+end
+
+@inline function load_c_direct(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, tile::Tile, block, transform) where {M, N, K, CT, AT}
+    x = (load_c_element(op, layout, workspace, tile, block, transform, 1),
+         load_c_element(op, layout, workspace, tile, block, transform, 2),
+         load_c_element(op, layout, workspace, tile, block, transform, 3),
+         load_c_element(op, layout, workspace, tile, block, transform, 4))
+    return MMA.Fragment{MMA.Accumulator, AT, 4}(x)
+end
+
+@inline function store_d_direct(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, frag, tile::Tile, block, transform) where {M, N, K, CT, AT}
+    @loopinfo unroll for v = 1 : 4
+        el = element_tile(op, tile, v)
+        y = transform((VecElement(@inbounds MMA.get_index(frag, v)),), el)
+        @inbounds Layout.store_element!(layout, workspace, y, translate_base(el, block))
+    end
+    return
 end
 
 # -----------
