@@ -284,6 +284,11 @@ function choose_permutations!(problem, data)
     end
 end
 
+# mode fusion in the GETT layouts (GK_FUSE_MODES=1; see GETTLayout.FUSE_MODES), in every
+# process that prepares configurations
+get(ENV, "GK_FUSE_MODES", "0") == "1" && isdefined(GemmKernels.Tensors.GETTLayout, :FUSE_MODES) &&
+    (GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = true)
+
 # the tuner's processes choose the permutation kernel's variant for every size they permute
 # (see choose_permutations!)
 isdefined(GemmKernels.Tensors, :PERMUTE_CHOOSE) && (GemmKernels.Tensors.PERMUTE_CHOOSE[] = true)

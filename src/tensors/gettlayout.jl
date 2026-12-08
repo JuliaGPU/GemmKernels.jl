@@ -177,13 +177,42 @@ copy_tile_crossing(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2,
                    tile_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
     copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
 
+# Mode fusion (opt-in, FUSE_MODES[]; 4 December 2026). A tensor's offset is the sum over the
+# modes of a GEMM dimension of `(G ÷ div) % extent * stride`. Two modes that are consecutive in
+# the GEMM dimension's order and also adjacent, in that order, in this tensor (the second's
+# stride is the first's stride times its extent) contribute
+#     (G ÷ d) % e1 * s + (G ÷ (d e1)) % e2 * s e1  ==  (G ÷ d) % (e1 e2) * s,
+# so they can be handled as one mode: the same offsets with one division, one modulo and one
+# multiplication fewer per fused mode, in every address the layout computes. Each tensor is
+# fused on its own (A's M modes need not be adjacent in D for A's to fuse). Example: TCCG TC9
+# (abcd-ea-ebcd), whose N modes b, c, d are adjacent and in order in both B and D: three modes
+# of 72 become one of 373,248. On the RTX 2080 Ti, its best kernel spent about 60% of its
+# instructions on integer address arithmetic (IMAD, ISETP, IADD3, LEA) and 8% on HMMA (p14).
+const FUSE_MODES = Ref(false)
+
+# the runs of consecutive entries of `dims` (tensor mode positions, in GEMM order) that are
+# also adjacent and in order in the tensor: (first position, number of modes) per run
+function fused_runs(dims)
+    runs = Tuple{Int, Int}[]
+    for d in dims
+        if !isempty(runs) && d == runs[end][1] + runs[end][2]
+            runs[end] = (runs[end][1], runs[end][2] + 1)
+        else
+            push!(runs, (d, 1))
+        end
+    end
+    return runs
+end
+
 export precomputeGETTLayoutConstants
 function precomputeGETTLayoutConstants(
     extent::Vector{Int},
     dimensions::Tuple{Vector{Int}, Vector{Int}},
     isLoadOrStoreStrided::Bool,
-    strideOver::Union{Vector{Int}, Nothing} = nothing,
+    strideOver::Union{Vector{Int}, Nothing} = nothing;
+    fuse::Bool = FUSE_MODES[],
 )
+    fuse && return precomputeFusedGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
     # 1. Convert the tensor strides from Tuple{Vector{Int}, Vector{int}}  to two separate
     # Tuple{Int, Int, ...}.
 
@@ -261,6 +290,31 @@ function precomputeGETTLayoutConstants(
         strides1, strides2,
         isLoadOrStoreStrided, strideOverExtent,
     )
+end
+
+# as precomputeGETTLayoutConstants, with the modes of each run (see fused_runs) as one mode
+function precomputeFusedGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
+    stride_of(pos) = prod(extent[1:pos-1]; init = 1)
+    function constants(dims)
+        divs, mods, strides = Int[], Int[], Int[]
+        div = 1
+        for (first, n) in fused_runs(dims)
+            e = prod(extent[first:first+n-1])
+            push!(divs, div); push!(mods, e); push!(strides, stride_of(first))
+            div *= e
+        end
+        return Tuple(divs), Tuple(mods), Tuple(strides)
+    end
+    divT1, modT1, strides1 = constants(dimensions[1])
+    divT2, modT2, strides2 = constants(dimensions[2])
+    strided = Int(isLoadOrStoreStrided)
+    strideOverExtent = 1
+    if !isnothing(strideOver) && isLoadOrStoreStrided
+        for stride_idx in strideOver
+            strideOverExtent *= extent[stride_idx]
+        end
+    end
+    return (divT1, divT2, modT1, modT2, strides1, strides2, strided, strideOverExtent)
 end
 
 # Leaner address arithmetic (opt-in, see `createGETTLayout`'s `indexing`). The layouts above
