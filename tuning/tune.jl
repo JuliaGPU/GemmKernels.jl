@@ -1220,8 +1220,15 @@ function main()
         temp_path = "$(config_path).$(getpid())"
         # write a copy: Arrow.write yields to other tasks, and the sweep's tasks add rows and
         # change statuses meanwhile, which left the column lengths in the file's metadata out
-        # of step with the data written (unreadable string and list columns); copy does not yield
-        Arrow.write(temp_path, copy(all_configs))
+        # of step with the data written (unreadable string and list columns).
+        # The copy is made column by column, in this task: DataFrames' copy, for 100,000 rows or
+        # more and with more than one thread (tune.sh starts Julia with several, for the cost
+        # model's ranking), copies the columns in tasks on other threads and waits for them,
+        # letting the sweep's tasks add rows meanwhile: the copy got columns of unequal lengths,
+        # or, when a column grew (and moved) while another thread copied it, entries pointing to
+        # freed memory (crashes in the garbage collector and in Arrow.write, and hangs).
+        snapshot = DataFrame([copy(c) for c in eachcol(all_configs)], names(all_configs); copycols = false)
+        Arrow.write(temp_path, snapshot)
         mv(temp_path, config_path; force=true)
     end
 
