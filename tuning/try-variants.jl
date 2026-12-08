@@ -179,6 +179,18 @@ copies_variants(tc, base) = Any[[v("best, $c copies"; COPIES = c) for c in COPY_
                                 [v("best, $c copies (again)"; COPIES = c) for c in COPY_SCHEMES]]
 const COPY_SCHEMES = String.(split(get(ENV, "GK_COPIES", "block,slice"), ','))
 
+# set = mma (4 December 2026): a sweep's best configuration per TC with WMMA (as tuned) and with
+# mma.sync (Operator.MMAOp), 16 x 8 x 16 and 16 x 8 x 8; twice each. (Until p23 also the block
+# shape of cuBLAS's kernel for TC9 on the RTX 2080 Ti, 128 x 128 x 32 with 2 x 2 warps: never
+# faster than the best with either operator, so dropped.) A variant that does not fit (warp tile,
+# fragments, shared memory) is reported as rejected.
+const MMA_OP = (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 16)
+const MMA8_OP = (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 8)
+function mma_variants(tc, base)
+    list = Any[v("best"), v("best, mma"; MMA_OP...), v("best, mma 16×8×8"; MMA8_OP...)]
+    return vcat(list, [v(l.label * " (again)", l.split_k; l.overrides...) for l in list])
+end
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -348,7 +360,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse", "copies") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse", "copies", "mma") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -365,6 +377,7 @@ function main()
                     SET == "edges" ? edge_variants(tc, thesis) :
                     SET == "fuse" ? fuse_variants(tc, thesis) :
                     SET == "copies" ? copies_variants(tc, thesis) :
+                    SET == "mma" ? mma_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

@@ -305,11 +305,31 @@ function execute_baseline(gemm::MatrixMultiplication{WMMA}, a, b, c, d)
                    gemm.alpha, a, b, gemm.beta, d)
 end
 
-function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, zero_c, kernel)
+# The tensor-core operator of a configuration: OPERATOR = "wmma" (Operator.WMMAOp, OP_M x OP_N x
+# OP_K) or "mma" (Operator.MMAOp, mma.sync, 16 x 8 x 16 only).
+function operator_type(OPERATOR, OP_M, OP_N, OP_K, CT, AT)
+    if OPERATOR == "wmma"
+        return Operator.WMMAOp{OP_M, OP_N, OP_K, CT, AT}
+    elseif OPERATOR == "mma"
+        (OP_M, OP_N, OP_K) in ((16, 8, 16), (16, 8, 8)) ||
+            throw(GemmKernels.ConfigError("OPERATOR = \"mma\" is 16 x 8 x 16 or 16 x 8 x 8, not $OP_M x $OP_N x $OP_K"))
+        return Operator.MMAOp{16, 8, OP_K, CT, AT}
+    else
+        throw(ArgumentError("OPERATOR must be \"wmma\" or \"mma\", not $(repr(OPERATOR))"))
+    end
+end
+
+function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, zero_c, kernel,
+                 OPERATOR = "wmma")
     @assert gemm.a_type == gemm.b_type
     ab_type = gemm.a_type
     @assert gemm.c_type == gemm.d_type
     cd_type = gemm.c_type
+    operator = operator_type(OPERATOR, OP_M, OP_N, OP_K, ab_type, cd_type)
+    # C and D in shared memory, padded as the operator's accesses want (none for WMMA)
+    cd_padding = Operator.shared_cd_padding(operator, true)
+    shared_cd = cd_padding == 0 ? Layout.UnsafeAlignedColMajor{gemm.d_type} :
+                                  Layout.Padded{Layout.UnsafeAlignedColMajor{gemm.d_type}, cd_padding}
 
     config = GemmKernels.get_config(
         gemm_shape = gemm.shape,
@@ -325,10 +345,10 @@ function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WA
 
         shared_a_layout = Layout.Padded{gemm.transpose_a ? Layout.UnsafeAlignedRowMajor{gemm.a_type} : Layout.UnsafeAlignedColMajor{gemm.a_type}, 16 ÷ sizeof(gemm.a_type)},
         shared_b_layout = Layout.Padded{gemm.transpose_b ? Layout.UnsafeAlignedRowMajor{gemm.b_type} : Layout.UnsafeAlignedColMajor{gemm.b_type}, 16 ÷ sizeof(gemm.b_type)},
-        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : Layout.UnsafeAlignedColMajor{gemm.c_type},
-        shared_d_layout = Layout.UnsafeAlignedColMajor{gemm.d_type},
+        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : shared_cd,
+        shared_d_layout = shared_cd,
 
-        operator = Operator.WMMAOp{OP_M, OP_N, OP_K, ab_type, cd_type},
+        operator = operator,
 
         is_a_col_major = !gemm.transpose_a,
         is_b_col_major = !gemm.transpose_b,
@@ -1077,7 +1097,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         is_A_col_major, is_B_col_major, is_D_col_major,
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
                                         SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
-                                        ALPHA=nothing)
+                                        ALPHA=nothing, OPERATOR="wmma")
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1147,7 +1167,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
             tc.beta,
             padded_c, c_desc, tc.modes[1],
             padded_d, c_desc, tc.modes[1];
-            operator=Operator.WMMAOp{OP_M, OP_N, OP_K, tc.compute_type, tc.accumulate_type},
+            operator=operator_type(OPERATOR, OP_M, OP_N, OP_K, tc.compute_type, tc.accumulate_type),
             computeType=tc.compute_type,
             accumulateType=tc.accumulate_type,
             blockShape=(M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),

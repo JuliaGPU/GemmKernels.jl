@@ -3,7 +3,8 @@ module GemmKernels
 using CUDA
 using LinearAlgebra
 
-# device primitives: asynchronous copies
+# device primitives: tensor-core programming (alongside CUDA.WMMA) and asynchronous copies
+include("mma.jl")
 include("async-copy.jl")
 
 # utilities

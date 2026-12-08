@@ -658,7 +658,7 @@ function repr_row(row)
     # details
     print(io, " ($(row.BLOCK_M)×$(row.BLOCK_N)×$(row.BLOCK_K) block")
     print(io, ", $(row.WARPS_M)×$(row.WARPS_N) warp")
-    print(io, ", $(row.OP_M)×$(row.OP_N)×$(row.OP_K) operator")
+    print(io, ", $(row.OP_M)×$(row.OP_N)×$(row.OP_K) $(hasproperty(row, :OPERATOR) && row.OPERATOR == "mma" ? "mma " : "")operator")
     print(io, ", $(row.PERM_M)×$(row.PERM_N)×$(row.PERM_K) layout")
     if row.is_A_col_major || row.is_B_col_major || row.is_D_col_major
         print(io, ", ")
@@ -711,9 +711,13 @@ function create_params(row)
     # per configuration (ALPHA); without that column, GK_ALPHA's (see ALPHA_PLACEMENT)
     ALPHA = hasproperty(row, :ALPHA) ? row.ALPHA : nothing
 
+    # the tensor-core operator ("wmma", or "mma": Operator.MMAOp); configurations from before
+    # that dimension have no OPERATOR column
+    OPERATOR = hasproperty(row, :OPERATOR) ? row.OPERATOR : "wmma"
+
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE, PERMUTE, ALPHA)
+       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR)
 end
 
 function kernel_string_to_function(str)

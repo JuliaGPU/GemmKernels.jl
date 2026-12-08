@@ -102,6 +102,8 @@ end
 @inline eltype(::Type{<:Padded{L, P}}) where {L, P} = eltype(L)
 @inline physical_size(::Type{<:Padded{L, P}}, logical_size::NamedTuple) where {L, P} = physical_size(L, pad_logical_coord(Padded{L, P}, logical_size))
 @inline Base.@propagate_inbounds load(::Type{<:Padded{L, P}}, workspace, tile::Tile, logical_size::NamedTuple) where {L, P} = load(L, workspace, tile)
+# (also without the logical size, as the epilogues and the copies of C call load: a padded C or D)
+@inline Base.@propagate_inbounds load(::Type{<:Padded{L, P}}, workspace, tile::Tile) where {L, P} = load(L, workspace, tile)
 @inline Base.@propagate_inbounds store!(::Type{<:Padded{L, P}}, workspace, value, tile::Tile) where {L, P} = store!(L, workspace, value, tile::Tile)
 
 # --------

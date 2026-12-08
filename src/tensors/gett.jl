@@ -405,13 +405,13 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
                         TensorLayoutC
                     end
 
-    shared_c_layout = if iszero(β)
-                            Layout.Zero{desc.accumulateType}
-                        elseif isColMajorD
-                            Layout.UnsafeAlignedColMajor{desc.accumulateType}
-                        else
-                            Layout.UnsafeAlignedRowMajor{desc.accumulateType}
-                        end
+    # C and D in shared memory, padded as the operator's accesses want (Operator.shared_cd_padding:
+    # none for WMMA)
+    cd_padding = Operator.shared_cd_padding(operator, isColMajorD)
+    padded_cd(L) = cd_padding == 0 ? L : Layout.Padded{L, cd_padding}
+    shared_d_layout = padded_cd(isColMajorD ? Layout.UnsafeAlignedColMajor{desc.accumulateType} :
+                                              Layout.UnsafeAlignedRowMajor{desc.accumulateType})
+    shared_c_layout = iszero(β) ? Layout.Zero{desc.accumulateType} : shared_d_layout
 
     # Only pass the parameters the user specified, so that get_config() falls back to its
     # heuristics for the others (passing `nothing` would override those defaults).
@@ -434,7 +434,7 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         shared_a_layout = SharedLayoutA,
         shared_b_layout = SharedLayoutB,
         shared_c_layout = shared_c_layout,
-        shared_d_layout = isColMajorD ? Layout.UnsafeAlignedColMajor{desc.accumulateType} : Layout.UnsafeAlignedRowMajor{desc.accumulateType},
+        shared_d_layout = shared_d_layout,
 
         is_a_col_major = isColMajorA,
         is_b_col_major = isColMajorB,
