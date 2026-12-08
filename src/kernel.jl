@@ -4,7 +4,7 @@ module Kernel
 using CUDA
 using GemmKernels
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable, CTASwizzle
+using GemmKernels: LocalArray, @immutable, CTASwizzle, AsyncCopy
 using LLVMLoopInfo: @loopinfo
 
 # The K range [k_begin, k_end) of the product that this thread block computes: all of it, or
@@ -240,10 +240,11 @@ end
 # none fits
 function slice_warp_shape(BM, W, mem_warp, mem_thread, col_major)
     n = mem_warp.M * mem_warp.N
-    m, w = col_major ? (min(n, BM), n ÷ min(n, BM)) : (n ÷ min(n, W), min(n, W))
-    m * w == n && BM % m == 0 && W % w == 0 && m % mem_thread.M == 0 && w % mem_thread.N == 0 ||
-        return nothing
-    return (M = m, N = w)
+    # as get_config lays mem_cd_warp out within the block tile
+    shape = GemmKernels.adjacent_elements(n, (M = BM, N = W), col_major)
+    shape.M * shape.N == n && BM % shape.M == 0 && W % shape.N == 0 &&
+        shape.M % mem_thread.M == 0 && shape.N % mem_thread.N == 0 || return nothing
+    return shape
 end
 
 # the warp tile of the copies of a slice, or nothing (copies = :block, or where none fits)
@@ -1125,7 +1126,7 @@ end
         if kt < NUM_K_TILES
             copy_tile(kt, kt + 1)
         end
-        Layout.cp_async_commit()
+        AsyncCopy.commit()
     end
 
     # The K-tile loop is unrolled by STAGES: K-tile kt uses stage buffer s = kt % STAGES + 1,
@@ -1139,14 +1140,14 @@ end
                 # so it has arrived once at most STAGES - 2 groups are still pending. The barrier
                 # makes the copies of all threads visible, and guarantees that every warp is done
                 # computing on K-tile kt - 1, whose buffer we refill below.
-                Layout.cp_async_wait(Val(STAGES - 2))
+                AsyncCopy.wait(Val(STAGES - 2))
                 sync_threads()
 
                 kt_next = kt + STAGES - 1
                 if kt_next < NUM_K_TILES
                     copy_tile(kt_next, mod1(s - 1, STAGES))
                 end
-                Layout.cp_async_commit()
+                AsyncCopy.commit()
 
                 stage = s
                 shmem_a_stage = view(shmem_a, :, :, stage)
@@ -1183,7 +1184,7 @@ end
 
     # Shared memory for D aliases the A and B buffers: make sure that no copies are still in
     # flight (only empty groups should remain), and that all warps are done computing.
-    Layout.cp_async_wait_all()
+    AsyncCopy.wait_all()
     sync_threads()
 
     if SLICES == 1
@@ -1313,7 +1314,7 @@ end
         if kt < NUM_K_TILES
             copy_tile(kt, kt + 1)
         end
-        Layout.cp_async_commit()
+        AsyncCopy.commit()
     end
 
     # The fragments of A and B are double-buffered in registers, as in matmul_pipelined:
@@ -1343,7 +1344,7 @@ end
     if NUM_K_TILES > 0
         # K-tile 0 is in group 0, which has arrived once at most STAGES - 2 groups are still
         # pending; the barrier makes the copies of all threads visible.
-        Layout.cp_async_wait(Val(STAGES - 2))
+        AsyncCopy.wait(Val(STAGES - 2))
         sync_threads()
 
         # start copying K-tile STAGES - 1, into the one buffer that is not in use yet
@@ -1351,7 +1352,7 @@ end
         if kt_next < NUM_K_TILES
             copy_tile(kt_next, kt_next % STAGES + 1)
         end
-        Layout.cp_async_commit()
+        AsyncCopy.commit()
 
         a_frags, b_frags = load_frags(a_frags, b_frags, 1, 1, 0)
     end
@@ -1380,14 +1381,14 @@ end
                         # arrived once at most STAGES - 2 groups are still pending. The barrier makes
                         # the copies of all threads visible, and guarantees that every warp has loaded
                         # all its fragments of K-tile kt, whose buffer is refilled below.
-                        Layout.cp_async_wait(Val(STAGES - 2))
+                        AsyncCopy.wait(Val(STAGES - 2))
                         sync_threads()
 
                         kt_next = kt + STAGES
                         if kt_next < NUM_K_TILES
                             copy_tile(kt_next, s)
                         end
-                        Layout.cp_async_commit()
+                        AsyncCopy.commit()
 
                         a_frags, b_frags = load_frags(a_frags, b_frags, nxt_buf, mod1(s + 1, STAGES), 0)
                     end
@@ -1420,7 +1421,7 @@ end
 
     # Shared memory for D aliases the A and B buffers: make sure that no copies are still in
     # flight (only empty groups should remain), and that all warps are done computing.
-    Layout.cp_async_wait_all()
+    AsyncCopy.wait_all()
     sync_threads()
 
     if SLICES == 1
