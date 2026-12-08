@@ -37,7 +37,11 @@ Base.@propagate_inbounds @inline function Layout.load(
     ) where {T, divT1, modT1, strides1, divT2, modT2, strides2,
              isLoadOrStoreStrided, strideOverExtent, size}
 
-    NUMEL = 16 ÷ sizeof(T)
+    # Each thread loads/stores exactly the elements of its tile. Note that this can be fewer
+    # than 16 bytes (when a block has few elements per thread), so we must not assume a
+    # fixed 128-bit vector width: that would access memory outside of the tile at an
+    # address that is not 16-byte aligned.
+    NUMEL = size[1] * size[2]
 
     G1 = tile.base[1] + tile.offset[1]
     G2 = tile.base[2] + tile.offset[2]
@@ -71,7 +75,11 @@ Base.@propagate_inbounds @inline function Layout.store!(
     ) where {T, divT1, modT1, strides1, divT2, modT2, strides2,
              isLoadOrStoreStrided, strideOverExtent, size}
 
-    NUMEL = 16 ÷ sizeof(T)
+    # Each thread loads/stores exactly the elements of its tile. Note that this can be fewer
+    # than 16 bytes (when a block has few elements per thread), so we must not assume a
+    # fixed 128-bit vector width: that would access memory outside of the tile at an
+    # address that is not 16-byte aligned.
+    NUMEL = size[1] * size[2]
 
     G1 = tile.base[1] + tile.offset[1]
     G2 = tile.base[2] + tile.offset[2]
@@ -96,17 +104,115 @@ Base.@propagate_inbounds @inline function Layout.store!(
 end
 
 
+# Asynchronous copies (see Layout.copy_async!): only non-strided GETT layouts store the
+# elements of a thread's tile contiguously.
+Layout.contiguous_tiles(
+        ::Union{
+            Type{GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}},
+            Type{GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}}
+        }
+    ) where {T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent} =
+    isLoadOrStoreStrided == false
+
+Base.@propagate_inbounds @inline function Layout.tile_pointer(
+        ::Union{
+            Type{GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}},
+            Type{GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}}
+        },
+        workspace, tile::Tile
+    ) where {T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}
+
+    G1 = tile.base[1] + tile.offset[1]
+    G2 = tile.base[2] + tile.offset[2]
+
+    offset = 1
+
+    @loopinfo unroll for i in eachindex(divT1)
+        stride_offset = (G1 ÷ divT1[i]) % modT1[i]
+        offset += stride_offset * strides1[i]
+    end
+
+    @loopinfo unroll for i in eachindex(divT2)
+        stride_offset = (G2 ÷ divT2[i]) % modT2[i]
+        offset += stride_offset * strides2[i]
+    end
+
+    return pointer(workspace) + (offset - 1) * sizeof(T)
+end
+
 # TODO: Write test. One example given below.
 # precomputeGETTLayoutConstants([16, 512, 32], ([1, 3], [2]))
 # result: ((1, 3), (2,), (1, 16), (1,), (16, 512, 32), (1, 8192), (16,))
+
+# The vectorised (and strided) copies of the GETT layouts compute the address of a thread's
+# copy tile from its first element, and assume that its other elements follow in memory,
+# one after another (or at a fixed stride). That only holds as long as the tile stays within
+# one tensor mode, or within a run of modes that are consecutive in memory: a copy that
+# crosses from one mode into the next, non-adjacent one silently reads or writes the wrong
+# elements. Copy tiles start at multiples of their size, so no copy crosses such a boundary
+# if and only if the extent of that run of modes is a multiple of the copy's size.
+#
+# Returns `nothing` if the copies of a layout with these constants, with copy tiles of
+# `tile_size` (a NamedTuple, in the layout's dimension order), stay within the runs of modes,
+# and otherwise the dimension, the number of elements of a copy, and the extent of the run.
+function copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+    for (d, modT, strides) in ((1, modT1, strides1), (2, modT2, strides2))
+        n = Tuple(tile_size)[d]
+        n == 1 && continue
+        run = 1
+        for j in eachindex(modT)
+            run *= modT[j]
+            (j < length(modT) && strides[j + 1] == strides[j] * modT[j]) || break
+        end
+        run % n == 0 || return (d, n, run)
+    end
+    return nothing
+end
+
+copy_tile_crossing(L, tile_size) = nothing
+copy_tile_crossing(::Type{<:GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+copy_tile_crossing(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+
+# Mode fusion (opt-in, FUSE_MODES[]; 4 December 2026). A tensor's offset is the sum over the
+# modes of a GEMM dimension of `(G ÷ div) % extent * stride`. Two modes that are consecutive in
+# the GEMM dimension's order and also adjacent, in that order, in this tensor (the second's
+# stride is the first's stride times its extent) contribute
+#     (G ÷ d) % e1 * s + (G ÷ (d e1)) % e2 * s e1  ==  (G ÷ d) % (e1 e2) * s,
+# so they can be handled as one mode: the same offsets with one division, one modulo and one
+# multiplication fewer per fused mode, in every address the layout computes. Each tensor is
+# fused on its own (A's M modes need not be adjacent in D for A's to fuse). Example: TCCG TC9
+# (abcd-ea-ebcd), whose N modes b, c, d are adjacent and in order in both B and D: three modes
+# of 72 become one of 373,248. On the RTX 2080 Ti, its best kernel spent about 60% of its
+# instructions on integer address arithmetic (IMAD, ISETP, IADD3, LEA) and 8% on HMMA (p14).
+const FUSE_MODES = Ref(false)
+
+# the runs of consecutive entries of `dims` (tensor mode positions, in GEMM order) that are
+# also adjacent and in order in the tensor: (first position, number of modes) per run
+function fused_runs(dims)
+    runs = Tuple{Int, Int}[]
+    for d in dims
+        if !isempty(runs) && d == runs[end][1] + runs[end][2]
+            runs[end] = (runs[end][1], runs[end][2] + 1)
+        else
+            push!(runs, (d, 1))
+        end
+    end
+    return runs
+end
 
 export precomputeGETTLayoutConstants
 function precomputeGETTLayoutConstants(
     extent::Vector{Int},
     dimensions::Tuple{Vector{Int}, Vector{Int}},
     isLoadOrStoreStrided::Bool,
-    strideOver::Union{Vector{Int}, Nothing} = nothing,
+    strideOver::Union{Vector{Int}, Nothing} = nothing;
+    fuse::Bool = FUSE_MODES[],
 )
+    fuse && return precomputeFusedGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
     # 1. Convert the tensor strides from Tuple{Vector{Int}, Vector{int}}  to two separate
     # Tuple{Int, Int, ...}.
 
@@ -186,13 +292,288 @@ function precomputeGETTLayoutConstants(
     )
 end
 
+# as precomputeGETTLayoutConstants, with the modes of each run (see fused_runs) as one mode
+function precomputeFusedGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
+    stride_of(pos) = prod(extent[1:pos-1]; init = 1)
+    function constants(dims)
+        divs, mods, strides = Int[], Int[], Int[]
+        div = 1
+        for (first, n) in fused_runs(dims)
+            e = prod(extent[first:first+n-1])
+            push!(divs, div); push!(mods, e); push!(strides, stride_of(first))
+            div *= e
+        end
+        return Tuple(divs), Tuple(mods), Tuple(strides)
+    end
+    divT1, modT1, strides1 = constants(dimensions[1])
+    divT2, modT2, strides2 = constants(dimensions[2])
+    strided = Int(isLoadOrStoreStrided)
+    strideOverExtent = 1
+    if !isnothing(strideOver) && isLoadOrStoreStrided
+        for stride_idx in strideOver
+            strideOverExtent *= extent[stride_idx]
+        end
+    end
+    return (divT1, divT2, modT1, modT2, strides1, strides2, strided, strideOverExtent)
+end
+
+# Leaner address arithmetic (opt-in, see `createGETTLayout`'s `indexing`). The layouts above
+# compute every element offset as a sum over the tensor modes of
+# `(G ÷ divisor) % extent * stride`, in signed 64-bit arithmetic. The GPU has no 64-bit
+# multiply, so each division or modulo by a constant takes several instructions, and in
+# kernels like TCCG TC22 they make up most of the main loop. These layouts compute the same
+# offsets in unsigned 32-bit arithmetic (for tensors with fewer than 2^31 elements) and without
+# the modulo of the last mode of each dimension, which is redundant: G is smaller than the
+# product of the extents, so the last quotient is smaller than its extent. The original layouts
+# stay the default, as the generated code is sensitive to such changes: on an RTX 6000 Ada,
+# these made 8 of 9 TCCG contractions 2-27% faster but one 7% slower, so the tuner chooses.
+# (Unsigned 64-bit arithmetic was tried too: it was erratic, up to 25x slower.)
+abstract type GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                     isLoadOrStoreStrided, strideOverExtent
+                                    } <: Layout.UnsafeAlignedColMajor{T} end
+
+abstract type GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                     isLoadOrStoreStrided, strideOverExtent
+                                    } <: Layout.UnsafeAlignedRowMajor{T} end
+
+const GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                     isLoadOrStoreStrided, strideOverExtent} = Union{
+    Type{GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                isLoadOrStoreStrided, strideOverExtent}},
+    Type{GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                isLoadOrStoreStrided, strideOverExtent}}}
+
+# The 1-based element offset of logical position (G1, G2), as straight-line code in IT.
+@generated function lean_offset(::Type{IT}, G1, G2, ::Val{divT1}, ::Val{modT1}, ::Val{strides1},
+                                ::Val{divT2}, ::Val{modT2}, ::Val{strides2}) where
+                                {IT, divT1, modT1, strides1, divT2, modT2, strides2}
+    ex = quote
+        g1 = G1 % $IT
+        g2 = G2 % $IT
+        offset = one($IT)
+    end
+    for (g, divT, modT, strides) in ((:g1, divT1, modT1, strides1), (:g2, divT2, modT2, strides2))
+        n = length(divT)
+        for i in 1:n
+            q = divT[i] == 1 ? g : :(div($g, $(IT(divT[i]))))
+            t = i == n ? q : :(rem($q, $(IT(modT[i]))))
+            term = strides[i] == 1 ? t : :($t * $(IT(strides[i])))
+            push!(ex.args, :(offset += $term))
+        end
+    end
+    push!(ex.args, :(return Int(offset)))
+    return ex
+end
+
+@inline lean_offset(::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2},
+                    tile) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    lean_offset(IT, tile.base[1] + tile.offset[1], tile.base[2] + tile.offset[2],
+                Val(divT1), Val(modT1), Val(strides1), Val(divT2), Val(modT2), Val(strides2))
+
+Base.@propagate_inbounds @inline function Layout.load(
+        L::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                          isLoadOrStoreStrided, strideOverExtent},
+        workspace, tile::Tile{size}
+    ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+             isLoadOrStoreStrided, strideOverExtent, size}
+    NUMEL = size[1] * size[2]
+    offset = lean_offset(L, tile)
+    if (isLoadOrStoreStrided == false)
+        return Layout.vloada(Layout.Vec{NUMEL, T}, pointer(workspace), offset)
+    else
+        return GETTLayout.sloada(Layout.Vec{NUMEL, T}, workspace, offset, strideOverExtent)
+    end
+end
+
+Base.@propagate_inbounds @inline function Layout.store!(
+        L::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                          isLoadOrStoreStrided, strideOverExtent},
+        workspace, value, tile::Tile{size}
+    ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+             isLoadOrStoreStrided, strideOverExtent, size}
+    NUMEL = size[1] * size[2]
+    offset = lean_offset(L, tile)
+    if (isLoadOrStoreStrided == false)
+        return Layout.vstorea!(Layout.Vec{NUMEL, T}, pointer(workspace), value, offset)
+    else
+        GETTLayout.sstorea!(Layout.Vec{NUMEL, T}, workspace, value, offset, strideOverExtent)
+    end
+end
+
+Layout.contiguous_tiles(
+        ::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                         isLoadOrStoreStrided, strideOverExtent}
+    ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+             isLoadOrStoreStrided, strideOverExtent} =
+    isLoadOrStoreStrided == false
+
+Base.@propagate_inbounds @inline Layout.tile_pointer(
+        L::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                          isLoadOrStoreStrided, strideOverExtent},
+        workspace, tile::Tile
+    ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+             isLoadOrStoreStrided, strideOverExtent} =
+    pointer(workspace) + (lean_offset(L, tile) - 1) * sizeof(T)
+
+# Partial edge tiles (opt-in, see `createGETTLayout`'s `bounds`). The layouts above require
+# the GEMM dimensions to be multiples of the block shape, so the tensors are padded: whole
+# modes, which for a 128-wide tile over two modes of 72 means padding one to 80, i.e. 11% more
+# work per dimension. GETTLayoutMasked instead lets the last row and column of thread blocks
+# extend past the edge: it wraps a GETT layout, and skips the stores of the tiles of each
+# thread whose logical coordinate lies beyond `bound1` (first dimension) or `bound2` (second
+# dimension). A bound of 0 means that dimension is not masked. A thread's tile never straddles
+# a bound: `setUpGETTKernel` requires the bounds to be multiples of the tile sizes of the
+# copies.
+#
+# Loads beyond a bound need no zeros: a row of A beyond M (a column of B beyond N) only
+# contributes to rows (columns) of D beyond M (N), which are never stored. So instead of
+# masking them, such loads read the last tile within the bound again ("clamped"). Unlike
+# masked loads, that needs no branch and no zero values, and keeps the generated code close to
+# that of the padded layouts. With masked loads, LLVM restructured the main loops of the
+# pipelined kernels, and pipelined_ng spilled registers (TCCG TC13, TC19 and TC24 became
+# 16-34% slower than with padding); with clamped loads, TC19 and TC24 are 4% and 16% faster
+# than with padding.
+abstract type GETTLayoutMasked{T, L, bound1, bound2} <: Layout.LayoutBase{T} end
+
+@inline function in_bounds(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile) where {T, L, bound1, bound2}
+    (bound1 == 0 || tile.base[1] + tile.offset[1] < bound1) &&
+        (bound2 == 0 || tile.base[2] + tile.offset[2] < bound2)
+end
+
+# the tile, moved back to the last tile within the bounds if it lies beyond them
+@inline function clamp_tile(::Type{GETTLayoutMasked{T, L, bound1, bound2}},
+                            tile::Tile{size, names, TT}) where {T, L, bound1, bound2, size, names, TT}
+    G1 = tile.base[1] + tile.offset[1]
+    G2 = tile.base[2] + tile.offset[2]
+    C1 = bound1 == 0 ? G1 : min(G1, oftype(G1, bound1 - size[1]))
+    C2 = bound2 == 0 ? G2 : min(G2, oftype(G2, bound2 - size[2]))
+    return Tile{size, names, TT}(NamedTuple{names}((C1 - tile.offset[1], C2 - tile.offset[2])), tile.offset)
+end
+
+Base.@propagate_inbounds @inline Layout.load(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, workspace, tile::Tile
+    ) where {T, L, bound1, bound2} =
+    Layout.load(L, workspace, clamp_tile(M, tile))
+
+Base.@propagate_inbounds @inline function Layout.store!(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, workspace, value, tile::Tile
+    ) where {T, L, bound1, bound2}
+    if in_bounds(M, tile)
+        Layout.store!(L, workspace, value, tile)
+    end
+    return
+end
+
+# the register fragments of the kernels that copy through registers
+@inline Layout.fragtype(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size::NamedTuple) where {T, L, bound1, bound2} =
+    Layout.fragtype(L, tile_size)
+
+# asynchronous copies: clamped like the loads
+Layout.contiguous_tiles(::Type{GETTLayoutMasked{T, L, bound1, bound2}}) where {T, L, bound1, bound2} =
+    Layout.contiguous_tiles(L)
+
+Base.@propagate_inbounds @inline function Layout.copy_async!(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, shared_layout,
+        shared_workspace, global_workspace, shared_tile::Tile, global_tile::Tile
+    ) where {T, L, bound1, bound2}
+    Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile,
+                       clamp_tile(M, global_tile))
+end
+
+# copies across mode boundaries (see copy_tile_crossing): the lean layouts have the same
+# constants, and the masked ones copy like the layouts they wrap
+copy_tile_crossing(::Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+copy_tile_crossing(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+copy_tile_crossing(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size) where {T, L, bound1, bound2} =
+    copy_tile_crossing(L, tile_size)
+
+# Partial K tiles (opt-in, see `createGETTLayout`'s `kmask`; the configs' EDGE = "partialk"):
+# K need not be a multiple of BLOCK_K either, so the tensors are not padded along K at all. Unlike
+# the rows of A beyond M, the elements of A and B beyond K do contribute to every element of D,
+# so they must be zeros: GETTLayoutKMasked wraps a GETT layout (masked along M or N or not) and,
+# for the tiles of a thread whose coordinate along dimension `kdim` (1 or 2) lies at or beyond
+# `kbound`, loads zeros, read from the last tile within the bound (so that no address lies
+# beyond the tensor) and replaced, without a branch; an asynchronous copy of such a tile stores
+# zeros to shared memory instead. As with the M and N bounds, a thread's tile never straddles
+# the bound (`setUpGETTKernel` requires K to be a multiple of the copies' tiles along K). TCCG
+# TC9 (K = 72, padded to 80 for BLOCK_K = 16) is memory-bound: its padded B is 11% larger than
+# the tensor (3 December 2026).
+abstract type GETTLayoutKMasked{T, L, kdim, kbound} <: Layout.LayoutBase{T} end
+
+@inline function in_k(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile) where {T, L, kdim, kbound}
+    tile.index[kdim] < kbound
+end
+
+@inline function clamp_k(::Type{GETTLayoutKMasked{T, L, kdim, kbound}},
+                         tile::Tile{size, names, TT}) where {T, L, kdim, kbound, size, names, TT}
+    G = tile.index[kdim]
+    C = min(G, oftype(G, kbound - size[kdim]))
+    base = ntuple(d -> d == kdim ? C - tile.offset[d] : tile.base[d], Val(2))
+    return Tile{size, names, TT}(NamedTuple{names}(base), tile.offset)
+end
+
+# zeros of the type a load returns
+@inline zero_like(x::NTuple{N, VecElement{E}}) where {N, E} = ntuple(_ -> VecElement(zero(E)), Val(N))
+@inline zero_like(x) = zero(x)
+
+Base.@propagate_inbounds @inline function Layout.load(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, workspace, tile::Tile
+    ) where {T, L, kdim, kbound}
+    inside = in_k(M, tile)
+    x = Layout.load(L, workspace, inside ? tile : clamp_k(M, tile))
+    return ifelse(inside, x, zero_like(x))
+end
+
+Base.@propagate_inbounds @inline function Layout.store!(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, workspace, value, tile::Tile
+    ) where {T, L, kdim, kbound}
+    in_k(M, tile) && Layout.store!(L, workspace, value, tile)
+    return
+end
+
+@inline Layout.fragtype(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size::NamedTuple) where {T, L, kdim, kbound} =
+    Layout.fragtype(L, tile_size)
+
+Layout.contiguous_tiles(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}) where {T, L, kdim, kbound} =
+    Layout.contiguous_tiles(L)
+
+# beyond K: zeros stored to shared memory instead of an asynchronous copy (the buffer is read
+# only after the barrier that follows the copies' wait, as the copies' results are)
+Base.@propagate_inbounds @inline function Layout.copy_async!(
+        M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, shared_layout,
+        shared_workspace, global_workspace, shared_tile::Tile{size}, global_tile::Tile
+    ) where {T, L, kdim, kbound, size}
+    if in_k(M, global_tile)
+        Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile)
+    else
+        Layout.store!(shared_layout, shared_workspace,
+                      ntuple(_ -> VecElement(zero(T)), Val(size[1] * size[2])), shared_tile)
+    end
+    return
+end
+
+copy_tile_crossing(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size) where {T, L, kdim, kbound} =
+    copy_tile_crossing(L, tile_size)
+
+# The address arithmetic of the GETT layouts (see GETTLayoutLean):
+#   :default   the original layouts
+#   :lean32    unsigned 32-bit, without the redundant modulos (tensors < 2^31 elements)
+const GETT_INDEXING = (:default, :lean32)
+
 function createGETTLayout(
     DT::DataType,
     extent::Vector{Int},
     dimensions::Tuple{Vector{Int}, Vector{Int}},
     isColMajor::Bool,
     isLoadOrStoreStrided::Bool,
-    strideOver::Union{Vector{Int}, Nothing} = nothing,
+    strideOver::Union{Vector{Int}, Nothing} = nothing;
+    indexing::Symbol = :default,
+    bounds::Tuple{Int, Int} = (0, 0),
+    kmask::Tuple{Int, Int} = (0, 0),     # (dimension of K, 1 or 2; K), or (0, 0): see GETTLayoutKMasked
 )
     (
         divT1, divT2,
@@ -201,13 +582,31 @@ function createGETTLayout(
         isLoadOrStoreStrided, strideOverExtent
     ) = precomputeGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
 
-    if (isColMajor == true)
-        GETTLayoutColMajor{DT, divT1, modT1, strides1, divT2, modT2, strides2,
-                           isLoadOrStoreStrided, strideOverExtent}
+    L = if indexing == :default
+        if (isColMajor == true)
+            GETTLayoutColMajor{DT, divT1, modT1, strides1, divT2, modT2, strides2,
+                               isLoadOrStoreStrided, strideOverExtent}
+        else
+            GETTLayoutRowMajor{DT, divT1, modT1, strides1, divT2, modT2, strides2,
+                               isLoadOrStoreStrided, strideOverExtent}
+        end
     else
-        GETTLayoutRowMajor{DT, divT1, modT1, strides1, divT2, modT2, strides2,
-                           isLoadOrStoreStrided, strideOverExtent}
+        indexing in GETT_INDEXING ||
+            throw(ArgumentError("indexing must be one of $(GETT_INDEXING), but is :$indexing"))
+        IT = UInt32
+        if (isColMajor == true)
+            GETTLayoutLeanColMajor{DT, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                   isLoadOrStoreStrided, strideOverExtent}
+        else
+            GETTLayoutLeanRowMajor{DT, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                   isLoadOrStoreStrided, strideOverExtent}
+        end
     end
+
+    # partial edge tiles: mask the dimensions with a non-zero bound
+    L = bounds == (0, 0) ? L : GETTLayoutMasked{DT, L, bounds[1], bounds[2]}
+    # partial K tiles: zeros beyond K
+    return kmask == (0, 0) ? L : GETTLayoutKMasked{DT, L, kmask[1], kmask[2]}
 end
 
 end
