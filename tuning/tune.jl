@@ -269,6 +269,35 @@ const BENCHMARK_CANDIDATES = parse(Int, get(ENV, "GK_BENCHMARK_CANDIDATES", "3")
 # to the GemmKernels build that compiled it).
 const KERNEL_CACHE_CLEANUP = get(ENV, "GK_KERNEL_CACHE_CLEANUP", "1") == "1"
 kernel_cache_dir(run, problem) = run === nothing ? nothing : joinpath(run, "tc-$(problem.name)")
+
+# A run's folders in GemmKernels' scratch space (its kernel cache, its reference results) are
+# named run-<host>-<pid>-<time> and deleted when the run ends; a run that crashed or was killed
+# leaves them behind (with the reference results never deleted before, 25 GB on ripper and 16 GB
+# on hydor on 8 December 2026). At the start of a run, such leftovers are deleted: folders of
+# this host whose process no longer runs (and those named run-<pid>-<time>, from before the host
+# was in the name), and reference results from before they had folders, older than a day.
+run_folder_name() = "run-$(gethostname())-$(getpid())-$(round(Int, time()))"
+function remove_leftover_runs(dir)
+    isdir(dir) || return 0
+    freed = 0
+    for name in readdir(dir)
+        path = joinpath(dir, name)
+        m = match(r"^run-(?:(.+)-)?(\d+)-\d+$", name)
+        gone = if m !== nothing
+            (m[1] === nothing || m[1] == gethostname()) && !isdir("/proc/$(m[2])")
+        else
+            # (a reference result from before the runs had folders of their own)
+            isfile(path) && time() - mtime(path) > 24 * 3600
+        end
+        gone || continue
+        try
+            freed += isdir(path) ? sum((filesize(joinpath(r, f)) for (r, _, fs) in walkdir(path) for f in fs); init = 0) : filesize(path)
+        catch
+        end
+        rm(path; recursive = true, force = true)
+    end
+    return freed
+end
 function set_kernel_cache(dir)
     dir === nothing && return
     mkpath(dir)
@@ -1222,11 +1251,19 @@ function main()
     baseline_performances = Dict()
     baseline_own_performances = Dict()
     baseline_data = Dict()
-    reference_result_dir = get_scratch!(GemmKernels, "reference_results")
+    # (leftovers of runs that crashed or were killed, see remove_leftover_runs)
+    let freed = remove_leftover_runs(get_scratch!(GemmKernels, "reference_results")) +
+                (KERNEL_CACHE_CLEANUP ? remove_leftover_runs(get_scratch!(GemmKernels, "matmul_cache")) : 0)
+        freed > 0 && println("Deleted $(Base.format_bytes(freed)) of reference results and kernel caches left by earlier runs")
+    end
+    # this run's reference results, deleted when the run ends
+    reference_result_dir = joinpath(get_scratch!(GemmKernels, "reference_results"), run_folder_name())
+    mkpath(reference_result_dir)
+    atexit(() -> rm(reference_result_dir; recursive=true, force=true))
     reference_results = Dict()
     # this run's kernel cache (see KERNEL_CACHE_CLEANUP), deleted when the run ends
     kernel_cache_run = KERNEL_CACHE_CLEANUP ?
-        joinpath(get_scratch!(GemmKernels, "matmul_cache"), "run-$(getpid())-$(round(Int, time()))") : nothing
+        joinpath(get_scratch!(GemmKernels, "matmul_cache"), run_folder_name()) : nothing
     kernel_cache_run === nothing || atexit(() -> rm(kernel_cache_run; recursive=true, force=true))
     let
         worker = addworkers(1; tag="baseline")[1]
