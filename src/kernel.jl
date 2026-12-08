@@ -31,6 +31,18 @@ function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
                             epilogue)
+    run_kernel(matmul_singlestage, Val(1), Val(:slice), conf, a, b, c, d,
+               transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
+               transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
+               epilogue)
+end
+
+# the kernel, with C and D passed through shared memory whole (SLICES = 1) or directly between
+# the registers and global memory (SLICES = 0, see matmul_direct)
+@inline function run_kernel(::typeof(matmul_singlestage), ::Val{SLICES}, ::Val{COPIES}, conf::GemmKernels.Config, a, b, c, d,
+                            transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
+                            transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
+                            epilogue) where {SLICES, COPIES}
     # Calculate the number of fragments needed to fully cover a warp tile
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
@@ -44,6 +56,7 @@ function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
     gemm_sz = Tile(conf.matmul_shape)
     block_tile = Tile(conf.block_shape)
 
+    if SLICES == 1
     # (1) Cooperatively load a block_shape.M x block_shape.N tile of C from global to shared memory within one threadblock
     shmem_c = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_c_layout), Layout.physical_size(conf.shared_c_layout, block_tile.MN.size))
 
@@ -70,6 +83,11 @@ function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
     end
 
     sync_threads()
+    else
+        # (1, 2) C from global memory straight into registers (see matmul_direct)
+        c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
+                                @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
+    end
 
     # (3) Compute a block_shape.M x block_shape.N x block_shape.K matrix product within one threadblock
     shmem_a = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_a_layout), Layout.physical_size(conf.shared_a_layout, block_tile.MK.size))
@@ -129,6 +147,7 @@ function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
         sync_threads()
     end
 
+    if SLICES == 1
     # (4) Store the compute_warp.M x compute_warp.N tile of D from registers to shared memory
     shmem_d = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_d_layout), Layout.physical_size(conf.shared_d_layout, block_tile.MN.size))
 
@@ -145,6 +164,11 @@ function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
 
     # (5) Run the epilogue
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
+    else
+        # (4, 5) D from the registers straight to global memory (see matmul_direct)
+        store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j,
+                       @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
+    end
 
     return
 end
@@ -531,6 +555,10 @@ end
     end
 
     sync_threads()
+    elseif SLICES == 0
+        # (1, 2) C from global memory straight into registers (see matmul_direct)
+        c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
+                                @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -696,6 +724,10 @@ end
 
     # (5) Run the epilogue
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
+    elseif SLICES == 0
+        # (4, 5) D from the registers straight to global memory (see matmul_direct)
+        store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j,
+                       @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
         store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
@@ -776,6 +808,10 @@ end
     end
 
     sync_threads()
+    elseif SLICES == 0
+        # (1, 2) C from global memory straight into registers (see matmul_direct)
+        c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
+                                @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -951,6 +987,10 @@ end
 
     # (5) Run the epilogue
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
+    elseif SLICES == 0
+        # (4, 5) D from the registers straight to global memory (see matmul_direct)
+        store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j,
+                       @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
         store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
@@ -1076,6 +1116,10 @@ end
     end
 
     sync_threads()
+    elseif SLICES == 0
+        # (1, 2) C from global memory straight into registers (see matmul_direct)
+        c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
+                                @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -1204,6 +1248,10 @@ end
 
     # (5) Run the epilogue
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
+    elseif SLICES == 0
+        # (4, 5) D from the registers straight to global memory (see matmul_direct)
+        store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j,
+                       @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
         store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
@@ -1264,6 +1312,10 @@ end
     end
 
     sync_threads()
+    elseif SLICES == 0
+        # (1, 2) C from global memory straight into registers (see matmul_direct)
+        c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
+                                @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (1, 2) C, slice by slice (see matmul_sliced)
         warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -1441,6 +1493,10 @@ end
 
     # (5) Run the epilogue
     epilogue(conf, d, shmem_d, transf_sh2gl_d)
+    elseif SLICES == 0
+        # (4, 5) D from the registers straight to global memory (see matmul_direct)
+        store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j,
+                       @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block))
     else
         # (4, 5) D, slice by slice (see matmul_sliced)
         store_d_sliced(Val(SLICES), Val(COPIES), conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d,
@@ -1613,6 +1669,93 @@ function shmem_size(@nospecialize(conf::GemmKernels.Config), kernel::MatmulSlice
     size_d = sizeof(Layout.eltype(conf.shared_d_layout)) *
              prod(Layout.physical_size(conf.shared_d_layout, (; conf.block_shape.M, N = W)))
     max(size_c, ab_buffers(K.instance) * (size_a + size_b), size_d)
+end
+
+# --------------------------------------------------------------------
+# The kernels with C and D straight between registers and global memory
+# --------------------------------------------------------------------
+
+# The other kernels pass C and D through shared memory: all threads copy the block's tile of C
+# from global to shared memory, a barrier, each warp loads its fragments, a barrier; at the end
+# each warp stores its fragments, a barrier, and the epilogue copies the tile to global memory
+# in wide, coalesced accesses. matmul_direct(kernel) is the kernel with each thread loading the
+# elements of its fragments of C from global memory and storing those of D to global memory
+# itself, where they lie in the operator's fragments (Operator.load_c_direct and store_d_direct,
+# for operators with Operator.has_direct_cd: MMAOp, whose accumulator layout is known). It
+# needs no shared memory for C and D and none of those barriers, but its accesses are of single
+# elements, strided as the fragments are (a warp's store covers 8 rows × 8 columns of a
+# 16 × 8 fragment: 8 segments of 32 bytes if D is column-major, 8 of 32 bytes half used if
+# row-major). The main loop is the kernel's own. The transforms apply where the other kernels
+# apply them: transf_gl2sh_c and transf_sh2gl_d per element (with its 1 × 1 tile),
+# transf_sh2rf_c and transf_rf2sh_d per fragment. Requirements (checked by `check_kernel` and
+# plan_matmul): an operator with Operator.has_direct_cd, the default epilogue (which is what
+# the kernel does in its place), no split-K.
+struct MatmulDirect{Kernel} end
+
+function matmul_direct(kernel)
+    (kernel === matmul_singlestage || kernel === matmul_pipelined || kernel === matmul_pipelined_ng ||
+     kernel isa MatmulPipelinedAsync) ||
+        throw(ArgumentError("No direct variant of $kernel"))
+    return MatmulDirect{typeof(kernel)}()
+end
+
+base_kernel(::MatmulDirect{K}) where {K} = K.instance
+is_direct(::MatmulDirect) = true
+is_direct(kernel) = false
+
+(::MatmulDirect{K})(conf::GemmKernels.Config, a, b, c, d,
+                    transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
+                    transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
+                    epilogue) where {K} =
+    run_kernel(K.instance, Val(0), Val(:slice), conf, a, b, c, d,
+               transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
+               transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
+               epilogue)
+
+# (1, 2) each warp loads its fragments of C from global memory
+@inline function load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j, warp_tile)
+    num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
+    num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
+    c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
+
+    @loopinfo unroll for i = 1 : num_fragments_m
+        @loopinfo unroll for j = 1 : num_fragments_n
+            tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
+            frag = Operator.load_c_direct(conf.operator, conf.global_c_layout, c, tile, (M = block_i, N = block_j), transf_gl2sh_c)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(frag, tile), tile, epilogue)
+        end
+    end
+
+    return c_frags
+end
+
+# (4, 5) each warp stores its fragments of D to global memory
+@inline function store_d_direct(conf, d, c_frags, transf_rf2sh_d, transf_sh2gl_d, block_i, block_j, warp_tile)
+    num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
+    num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
+
+    @loopinfo unroll for i = 1 : num_fragments_m
+        @loopinfo unroll for j = 1 : num_fragments_n
+            tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
+            Operator.store_d_direct(conf.operator, conf.global_d_layout, d, transf_rf2sh_d(@inbounds(c_frags[i, j]), tile), tile,
+                                    (M = block_i, N = block_j), transf_sh2gl_d)
+        end
+    end
+
+    return
+end
+
+ab_buffers(::typeof(matmul_singlestage)) = 1
+
+# only A and B in shared memory
+function shmem_size(@nospecialize(conf::GemmKernels.Config), ::MatmulDirect{K}) where {K}
+    size_a = sizeof(Layout.eltype(conf.shared_a_layout)) *
+             prod(Layout.physical_size(conf.shared_a_layout,
+                  (; conf.block_shape.M, conf.block_shape.K)))
+    size_b = sizeof(Layout.eltype(conf.shared_b_layout)) *
+             prod(Layout.physical_size(conf.shared_b_layout,
+                  (; conf.block_shape.K, conf.block_shape.N)))
+    ab_buffers(K.instance) * (size_a + size_b)
 end
 
 end

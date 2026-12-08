@@ -422,6 +422,39 @@ end
 # Asynchronous global-to-shared memory copy
 # ----------------------------------------
 
+# vstore_if!(ptr, value, pred): store one element (a 1-tuple of VecElements) to global memory if
+# `pred`, as a predicated store (PTX `@p st.global`) rather than a branch around a store. LLVM
+# sinks the computation of a store's address into the branch around it, where it cannot share
+# it with other stores (or fold their constant differences into the instructions' offsets),
+# and every branch costs ptxas a convergence region (BSSY/BSYNC). (For Layout.store_element!.)
+@inline @generated function vstore_if!(ptr::Core.LLVMPtr{T, AS}, value::Tuple{VecElement}, pred::Bool) where {T, AS}
+    bits = 8 * sizeof(T)
+    if AS != CUDA.AS.Global || !(bits in (16, 32, 64))
+        return :(pred && vstorea!(Vec{1, T}, ptr, value); nothing)
+    end
+    UT = Symbol(:UInt, bits)
+    constraint = bits == 16 ? "h" : bits == 32 ? "r" : "l"
+    ir = """
+        define void @entry(i64 %p, i$bits %v, i32 %c) #0 {
+          call void asm sideeffect "{\\0A\\09.reg .pred %p;\\0A\\09setp.ne.b32 %p, \$2, 0;\\0A\\09@%p st.global.b$bits [\$0], \$1;\\0A\\09}", "l,$constraint,r"(i64 %p, i$bits %v, i32 %c)
+          ret void
+        }
+        attributes #0 = { alwaysinline }
+        """
+    return quote
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{UInt64, $UT, UInt32},
+                      Int(ptr) % UInt64, reinterpret($UT, convert(T, value[1].value)), UInt32(pred))
+        nothing
+    end
+end
+
+# store_element!(L, workspace, value, tile): store! of a single element (a 1 × 1 tile, `value` a
+# 1-tuple of VecElements), as the direct kernels store D from the registers (see
+# Kernel.matmul_direct and Operator.store_d_direct). The same as store! here; layouts that
+# store conditionally (the GETT layouts with partial edge tiles) compute the address before
+# the condition, so that a thread's elements share the parts of it they have in common.
+@inline Base.@propagate_inbounds store_element!(L, workspace, value, tile::Tile) = store!(L, workspace, value, tile)
+
 # On sm_80+, the kernels can copy A and B from global to shared memory asynchronously (the
 # AsyncCopy module wraps cp.async). A layout supports asynchronous copies if each thread's tile is
 # a contiguous, suitably aligned piece of memory: such layouts implement

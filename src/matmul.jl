@@ -64,6 +64,14 @@ function check_slices(@nospecialize(conf::Config), slices)
     return
 end
 
+# The direct kernels (Kernel.matmul_direct) load C and store D through the operator's own
+# accesses to global memory: the operator must have them, and the base kernel's requirements hold.
+function check_kernel(@nospecialize(conf::Config), kernel::Kernel.MatmulDirect, cap, transforms)
+    Operator.has_direct_cd(conf.operator) ||
+        throw(ConfigError("The direct kernels need an operator that loads C and stores D in global memory itself (Operator.has_direct_cd: MMAOp), not $(conf.operator)"))
+    check_kernel(conf, Kernel.base_kernel(kernel), cap, transforms)
+end
+
 # the operator's requirements of the device (see Operator.MMAOp: mma.sync m16n8k8 and ldmatrix)
 check_operator_device(@nospecialize(conf::Config), cap) =
     conf.operator <: Operator.MMAOp && cap < v"7.5" &&
@@ -103,6 +111,14 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     # The sliced kernels copy D themselves (in slices), so only with the default epilogue
     (kernel isa Kernel.MatmulSinglestageSliced || kernel isa Kernel.MatmulSliced) && !(epilogue isa Epilogue.Default) &&
         throw(ConfigError("The sliced kernels only support the default epilogue, not $(typeof(epilogue))"))
+    # The direct kernels store D themselves (from the registers), so only with the default
+    # epilogue, and the parts of split-K would need a reduction in global memory
+    if Kernel.is_direct(kernel)
+        epilogue isa Epilogue.Default ||
+            throw(ConfigError("The direct kernels only support the default epilogue, not $(typeof(epilogue))"))
+        split_k == 1 ||
+            throw(ConfigError("The direct kernels do not support split-K"))
+    end
 
     # Split-K: split_k thread blocks per output tile (blockIdx().z), each computing part of
     # the K dimension, reduced by the split-K epilogue (see Epilogue.SplitK).

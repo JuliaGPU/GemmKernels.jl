@@ -33,6 +33,7 @@ try
         include("sliced.jl")
         include("permute.jl")
         include("mma.jl")
+        include("direct.jl")
     end
 finally
     if myid() == 1

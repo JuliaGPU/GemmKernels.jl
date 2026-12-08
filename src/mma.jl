@@ -221,6 +221,20 @@ end
     return element(addr, stride, g, t << 1, L)
 end
 
+"""
+    MMA.accumulator_position(config) -> (row, col)
+    MMA.accumulator_offsets(config) -> ((row, col), ...)
+
+Where a thread's accumulator elements lie in the warp's 16 × 8 tile of C or D (0-based):
+element v at `accumulator_position(config) .+ accumulator_offsets(config)[v]`. The position
+depends on the lane (g, 2t with g = lane ÷ 4, t = lane % 4), the offsets are constants. For
+callers that access C or D element by element in a layout of their own, such as a kernel that
+stores D from the registers straight to global memory (Kernel.matmul_direct).
+"""
+@inline accumulator_position(::Type{Config{16, 8, K, T}}) where {K, T} =
+    (Int(lane() >> 2), Int((lane() & 0x3) << 1))
+@inline accumulator_offsets(::Type{Config{16, 8, K, T}}) where {K, T} = ((0, 0), (0, 1), (8, 0), (8, 1))
+
 # Whether two adjacent elements of a row, (g, 2t) and (g, 2t + 1), can be accessed as one
 # 8-byte vector: in a row-major matrix whose rows start at addresses aligned to `A` bytes
 # (`Val(A)`, given by the caller: GemmKernels' UnsafeAligned layouts guarantee 16), with an even

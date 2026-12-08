@@ -465,6 +465,53 @@ Base.@propagate_inbounds @inline function Layout.store!(
     return
 end
 
+# A single element (Layout.store_element!, as the direct kernels store D from the registers):
+# a predicated store (Layout.vstore_if!) instead of a branch around it. With store!, LLVM sinks
+# each element's address computation into the branch of its check, where it can't share it with
+# the thread's other elements: in the direct kernel for TCCG TC9 (M = 72, partial edge tiles),
+# 28 instructions per element of D, 1184 in the kernel instead of 512 with padding (sm_75).
+#
+# The address is that of tile_pointer, without the modulo of the last mode of each dimension (as
+# the lean layouts compute it): within the bounds it is redundant, and beyond them nothing is
+# stored. Then a thread's elements in a row (column) differ by constants along the dimension's
+# first mode (TC9's direct kernel with default indexing: 656 instead of 768 instructions, sm_75;
+# its 32 stores still each take an address register, 140 registers in all where the kernel
+# through shared memory has 106; with lean indexing 114).
+Base.@propagate_inbounds @inline function Layout.store_element!(
+        M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, workspace, value, tile::Tile
+    ) where {T, L, bound1, bound2}
+    Layout.vstore_if!(element_pointer(L, workspace, tile), value, in_bounds(M, tile))
+    return
+end
+
+@inline Base.@propagate_inbounds element_pointer(L, workspace, tile) = Layout.tile_pointer(L, workspace, tile)
+
+Base.@propagate_inbounds @inline function element_pointer(
+        ::Union{
+            Type{GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}},
+            Type{GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}}
+        },
+        workspace, tile::Tile
+    ) where {T, divT1, modT1, strides1, divT2, modT2, strides2, isLoadOrStoreStrided, strideOverExtent}
+
+    G1 = tile.base[1] + tile.offset[1]
+    G2 = tile.base[2] + tile.offset[2]
+
+    offset = 1
+
+    @loopinfo unroll for i in eachindex(divT1)
+        q = G1 ÷ divT1[i]
+        offset += (i == length(divT1) ? q : q % modT1[i]) * strides1[i]
+    end
+
+    @loopinfo unroll for i in eachindex(divT2)
+        q = G2 ÷ divT2[i]
+        offset += (i == length(divT2) ? q : q % modT2[i]) * strides2[i]
+    end
+
+    return pointer(workspace) + (offset - 1) * sizeof(T)
+end
+
 # the register fragments of the kernels that copy through registers
 @inline Layout.fragtype(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size::NamedTuple) where {T, L, bound1, bound2} =
     Layout.fragtype(L, tile_size)
