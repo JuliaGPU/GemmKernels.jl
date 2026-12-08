@@ -106,6 +106,22 @@ const PROBLEM_TIME_LIMIT = let v = strip(get(ENV, "GK_PROBLEM_TIME_LIMIT", ""))
     isempty(v) ? nothing : parse(Float64, v)
 end
 
+# GK_PATIENCE="WINDOW:PERCENT:MAX" (seconds, %, seconds), e.g. "60:2:900", if set, lets a
+# problem run past its time limit while it is still improving: it stops at the first moment
+# after the limit at which its best time has not improved by PERCENT% or more in the last
+# WINDOW seconds, and at MAX seconds at the latest (4 December 2026). In the full sweeps of 3-4
+# December (8 minutes per TC), 5 TCs on the RTX 2080 Ti and 7 on the RTX 4070 still improved by
+# 2% or more after 6 minutes, and the final best came after 6 minutes for 8 and 19 TCs. Unset,
+# every problem stops at its limit, as before.
+const PATIENCE = let v = strip(get(ENV, "GK_PATIENCE", ""))
+    if isempty(v)
+        nothing
+    else
+        w, pct, mx = parse.(Float64, split(v, ":"))
+        (; window = w, factor = 1 - pct / 100, max = mx)
+    end
+end
+
 # GK_SEED (an integer), if set, seeds the random order of every problem (and the model order's
 # random slots), so that runs are reproducible and repetitions with different seeds can be
 # compared; unset, every run draws a different random order, as before.
@@ -1316,20 +1332,62 @@ function main()
         Arrow.write("configs.arrow", df)
         mv(old_config_path, "$(old_config_path).old")
     end
-    ## results of earlier runs become stale when GemmKernels changes: e.g. a configuration
-    ## that failed because of a since-fixed bug would never be tried again. Remember the
-    ## code version (the module build id changes whenever GemmKernels or a dependency is
-    ## recompiled), and start a new sweep when it differs, unless GK_KEEP_CONFIGS=1.
+    ## A sweep either restarts or resumes (GK_SWEEP), when there are results already:
+    ##  - restart: from scratch, as if nothing had been swept: the earlier results (and the
+    ##    tc-times CSV and best-configs.bin that came from them) are moved aside, never deleted,
+    ##    and every problem gets its whole time limit;
+    ##  - resume: on the results already there. The time a problem already had (its latest
+    ##    found_after) counts against the time limit given now: with the same limit, an
+    ##    interrupted sweep continues (finished problems are skipped); with a larger one, every
+    ##    problem gets the difference on top. GK_RESUME_FROM=<configs.arrow> first copies an
+    ##    earlier sweep's results into the new file (GK_CONFIGS), which must not exist yet: an
+    ##    extended sweep next to the original.
+    ## Without results there is nothing to resume, and a sweep simply starts. With results but
+    ## without GK_SWEEP, the tuner stops (before 5 December 2026, it resumed, and every problem
+    ## got its whole time limit again). GK_PLOT_ONLY=1 resumes.
+    ## Results of earlier runs can be stale when GemmKernels changes: e.g. a configuration that
+    ## failed because of a since-fixed bug would never be tried again. The code version (the
+    ## module build id changes whenever GemmKernels or a dependency is recompiled) is
+    ## remembered, and resuming on results of another version needs GK_KEEP_CONFIGS=1 too.
     code_version = string(Base.module_build_id(GemmKernels))
     version_path = "$(config_path).version"
-    if isfile(config_path) && get(ENV, "GK_KEEP_CONFIGS", "0") != "1" &&
-       (!isfile(version_path) || readchomp(version_path) != code_version)
-        stale_path = "$(config_path).stale-$(Dates.format(now(), "yyyymmddHHMM"))"
-        @warn "$config_path was produced by another version of GemmKernels; moving it to $stale_path and starting a new sweep (set GK_KEEP_CONFIGS=1 to keep it)"
-        mv(config_path, stale_path)
-        # the best configurations benchmarked for the plots came from those results too
-        best_path = joinpath(@__DIR__, "best-configs.bin")
-        isfile(best_path) && mv(best_path, "$(best_path).stale-$(Dates.format(now(), "yyyymmddHHMM"))")
+    tc_times_path = replace(config_path, r"\.arrow$" => "") * "-tc-times.csv"
+    sweep_mode = lowercase(strip(get(ENV, "GK_SWEEP", "")))
+    get(ENV, "GK_PLOT_ONLY", "0") == "1" && isempty(sweep_mode) && (sweep_mode = "resume")
+    sweep_mode in ("", "restart", "resume") || error("GK_SWEEP must be restart or resume, not $sweep_mode")
+    resume_from = strip(get(ENV, "GK_RESUME_FROM", ""))
+    if !isempty(resume_from)
+        sweep_mode == "resume" || error("GK_RESUME_FROM needs GK_SWEEP=resume")
+        isfile(resume_from) || error("GK_RESUME_FROM: $resume_from not found")
+        isfile(config_path) && error("GK_RESUME_FROM copies $resume_from into $config_path, which exists already: " *
+                                     "choose another GK_CONFIGS")
+        stored = isfile("$(resume_from).version") ? readchomp("$(resume_from).version") : "unknown"
+        stored == code_version || get(ENV, "GK_KEEP_CONFIGS", "0") == "1" ||
+            error("$resume_from was produced by another version of GemmKernels ($stored, now $code_version): " *
+                  "set GK_KEEP_CONFIGS=1 to resume on it anyway")
+        cp(resume_from, config_path)
+        isfile("$(resume_from).version") ? cp("$(resume_from).version", version_path; force = true) :
+                                           rm(version_path; force = true)
+        println("Resuming on a copy of $resume_from")
+    end
+    if isfile(config_path)
+        if sweep_mode == "restart"
+            stamp = Dates.format(now(), "yyyymmddHHMMSS")
+            for f in (config_path, version_path, tc_times_path, joinpath(@__DIR__, "best-configs.bin"))
+                isfile(f) || continue
+                mv(f, "$f.before-restart-$stamp")
+                println("Restarting from scratch: moved $f to $f.before-restart-$stamp")
+            end
+        elseif sweep_mode == "resume"
+            stored = isfile(version_path) ? readchomp(version_path) : "unknown"
+            stored == code_version || get(ENV, "GK_KEEP_CONFIGS", "0") == "1" ||
+                error("$config_path was produced by another version of GemmKernels ($stored, now $code_version): " *
+                      "set GK_KEEP_CONFIGS=1 to resume on it anyway, or GK_SWEEP=restart")
+            println("Resuming on $config_path: every problem gets what is left of its time limit")
+        else
+            error("$config_path holds the results of an earlier sweep: set GK_SWEEP=restart to start from scratch " *
+                  "(it is moved aside), or GK_SWEEP=resume to build on it (each problem gets what is left of its time limit)")
+        end
     end
     write(version_path, code_version)
     ## load the new format
@@ -1414,6 +1472,45 @@ function main()
     deleteat!(all_configs, in.(all_configs.status,
                                Ref([["unknown_error_during_prepare", "unknown_error_during_measure", "pending", "promising"];
                                     RETRY_STATUSSES])))
+
+    # Warm start (GK_WARM_START: earlier results files of the same GPU, separated by commas):
+    # every problem starts with the best configurations those found for it (the best
+    # GK_WARM_START_TOP, default 5, of each file, plus each file's best per operator), measured
+    # again, on the problem's clock, before the rest of the search (whose refinement then builds
+    # on them). Only configurations within the current search space (its kernels and operator
+    # shapes) are taken; rows of older tuners with other columns are left out.
+    warm_tables = DataFrame[]
+    for path in filter(!isempty, strip.(split(get(ENV, "GK_WARM_START", ""), ',')))
+        isfile(path) || error("GK_WARM_START: $path not found")
+        t = DataFrame(Arrow.Table(path))
+        push!(warm_tables, t)
+        println("Warm start: $(nrow(t)) configurations in $path")
+    end
+    warm_top = parse(Int, get(ENV, "GK_WARM_START_TOP", "5"))
+    warm_value(x) = x isa AbstractVector && !(x isa AbstractString) ? collect(x) : x
+    warm_time(x) = x isa AbstractVector ? minimum(x; init = Inf) : Float64(x)
+    function warm_configs(problem, cols)
+        picked = NamedTuple[]
+        for t in warm_tables
+            all(c -> String(c) in names(t), cols) || continue
+            rows = t[(t.name .== problem.name) .& (t.status .== "success"), :]
+            nrow(rows) == 0 && continue
+            order = sortperm(warm_time.(rows.time))
+            chosen = order[1:min(warm_top, end)]
+            operators = Set{String}()
+            for i in order
+                op = (rows.OP_M[i], rows.OP_N[i]) == (16, 8) ? "mma$(rows.OP_K[i])" : "wmma"
+                op in operators && continue
+                push!(operators, op)
+                i in chosen || push!(chosen, i)
+            end
+            for i in chosen
+                (rows.OP_M[i], rows.OP_N[i], rows.OP_K[i]) in OP_SHAPES && rows.kernel_str[i] in KERNEL_STRINGS || continue
+                push!(picked, NamedTuple{Tuple(cols)}(Tuple(warm_value(rows[i, c]) for c in cols)))
+            end
+        end
+        return picked
+    end
 
     # Find the best times so far
     @info "Determining best times found so far for each problem..."
@@ -1548,7 +1645,6 @@ function main()
     # order; compare-orders.jl used to add it). The excluded times are logged, and written per
     # problem to <configs>-tc-times.csv, with the time to the first measurement and the time
     # it took to stop.
-    tc_times_path = replace(config_path, r"\.arrow$" => "") * "-tc-times.csv"
 
     # The compilation workers serve all problems (GK_KEEP_COMPILE_WORKERS=1, the default), as
     # the measurement worker does: before, every problem started its own, which took over a
@@ -1929,6 +2025,10 @@ function main()
             problem_cols = Symbol.(filter(!in(["status", "time", "found_after", "sm_clock"]), names(all_configs)))
             hash_config(config) = hash(((getproperty(config, col) for col in problem_cols)...,))
             seen_configs = Set(hash_config.(eachrow(configs)))
+            # the warm start's configurations (see warm_tables), those not seen before
+            warm = filter(c -> !(hash_config(c) in seen_configs), unique(hash_config, warm_configs(problem, problem_cols)))
+            warm_hashes = Set(hash_config.(warm))
+            isempty(warm) || println(" - warm start: $(length(warm)) configurations of earlier results first")
 
             # determine time limits and intervals
             println(" - time limit: $(prettytime(time_limits[problem]))")
@@ -1938,6 +2038,10 @@ function main()
 
             # Start the problem's clock (see the time accounting above)
             sweep_start = time()
+            # GK_PATIENCE: when the best last improved by the required factor, and that best
+            last_gain = Ref(sweep_start)
+            gain_reference = Ref(Inf)
+            extended = Ref(false)
             sweep_start_date = now()
             excluded_time = sweep_start - prep_t0
             println(" - starting the clock after $(prettytime(excluded_time)) of preparations, " *
@@ -2032,7 +2136,7 @@ function main()
                 job_submitter = errormonitor(@async begin
                     # the task's own random number generator draws the random order
                     SEED === nothing || Random.seed!(SEED)
-                    for config in config_iterator(problem)
+                    for config in Iterators.flatten((warm, config_iterator(problem)))
                         try
                             # only process new configurations
                             h = hash_config(config)
@@ -2431,6 +2535,10 @@ function main()
                                     n > 0 && @info "New best for $(problem.name): $n neighbours queued"
                                 end
                                 best_time = min(best_time, ranked_time(config))
+                                if PATIENCE !== nothing && best_time <= PATIENCE.factor * gain_reference[]
+                                    last_gain[] = time()
+                                    gain_reference[] = best_time
+                                end
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
                         end
@@ -2473,7 +2581,8 @@ function main()
 
                             push!(vals, ("problem", "$(problem) [$problem_idx/$(length(problems))]"))
                             push!(vals, ("sweep for problem started at", Dates.format(sweep_start_date, "yyyy-mm-dd HH:MM:SS")))
-                            push!(vals, ("sweep has been running for", "$((now() - sweep_start_date) / Second(1)) s"))
+                            push!(vals, ("sweep has been running for", "$((now() - sweep_start_date) / Second(1)) s" *
+                                         (time_spent_for_problem > 0 ? " on top of $(round(time_spent_for_problem; digits = 1)) s in earlier runs" : "")))
                             push!(vals, ("problem's clock", "$(round(tc_clock[]; digits = 1)) of $(time_limits[problem]) s, " *
                                          "with $(count(!isnothing, slot_worker)) of $nominal_compile_workers compilation workers"))
                             push!(vals, ("current coverage", "$current_count / $total_count ($(round(100 * current_count / total_count; sigdigits=4))%)"))
@@ -2613,11 +2722,13 @@ function main()
                         stop_reason = if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                             finish!(p)
                             "found a configuration that beats the baseline (GK_TARGET=$TARGET)"
-                        elseif time_up()
+                        elseif time_up() &&
+                               (PATIENCE === nothing || time() - last_gain[] > PATIENCE.window ||
+                                time() - sweep_start > PATIENCE.max)
                             # (not ProgressMeter's default "Aborted before all tasks were
                             # completed" in red: stopping at the time limit is the normal end)
                             cancel(p, "Time limit reached after $nfinished of $njobs configurations", :normal)
-                            "reached time limit"
+                            extended[] ? "stopped improving (GK_PATIENCE) after the time limit" : "reached time limit"
                         else
                             nothing
                         end
@@ -2649,6 +2760,11 @@ function main()
                             break
                         end
 
+                        # still improving past the time limit (GK_PATIENCE): note it once
+                        if !extended[] && time_up()
+                            extended[] = true
+                            println(" - still improving at the time limit: continuing (GK_PATIENCE)")
+                        end
                         # check the time limit again in 5 s, or right when it is reached
                         sleep(clamp(time_limits[problem] - tc_clock[], 1, 5))
                     end
@@ -2709,6 +2825,11 @@ function main()
                 empty!(compile_pool)
             end
 
+            # whether the best configuration came from the warm start
+            problem_rows = all_configs[(all_configs.name .== problem.name) .& (all_configs.status .== "success"), :]
+            warm_best = nrow(problem_rows) > 0 && !isempty(warm_hashes) &&
+                        hash_config(problem_rows[argmin(warm_time.(problem_rows.time)), :]) in warm_hashes
+
             # how much the measurement worker grew during the problem (see limit_heap)
             measurement_growth_mib = NaN
             if measurement_start_rss !== nothing && measurement_peak_rss[] > 0
@@ -2726,7 +2847,8 @@ function main()
                 "measurement_workers_started_before", "measurement_workers_started_during",
                 "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
                 "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
-                "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib"], ",")
+                "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib",
+                "warm_start_configs", "warm_start_best"], ",")
             # (resuming on the CSV of an older tuner, with other columns: that one is moved aside)
             if isfile(tc_times_path) && readline(tc_times_path) != tc_times_header
                 mv(tc_times_path, "$(tc_times_path).other-columns"; force = true)
@@ -2746,7 +2868,7 @@ function main()
                     compile_workers_stopped_for_memory[], rd(measurement_worker_rss),
                     rd(worker_rss() / 2^20), nominal_compile_workers, rd(tc_clock[] - time_spent_for_problem),
                     compile_workers_recycled[], compile_workers_recycled_in_place[], rd(own_memory() / 2^20),
-                    rd(measurement_growth_mib)], ","))
+                    rd(measurement_growth_mib), length(warm), Int(warm_best)], ","))
             end
             println(" - excluded from the problem's time: $(prettytime(excluded_time)); first measurement " *
                     "after $(prettytime(first_measured[])) of its time (see $(basename(tc_times_path)))")
