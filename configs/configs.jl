@@ -3,7 +3,7 @@
 module Configs
 
 export Configuration, get_configs, generate_inputs, run_gemm, run_baseline, verify,
-       @get_fpu_config, @get_tropical_config, @get_rounded_fpu_config,
+       @get_fpu_config, @get_tropical_config, @get_rounded_fpu_config, @get_rounded_wmma_config,
        @get_wmma_config, @get_wmma_bias_config,
        @get_wmma_diagonal_config, @get_wmma_complex_config, @get_wmma_dual_config,
        get_configs
@@ -311,6 +311,49 @@ macro get_rounded_fpu_config()
                       Epilogue.Default(),
                       $verify_rounded(ROUND_MODE),
                       Kernel.matmul_pipelined,
+                      nothing)
+    end end)
+end
+
+macro get_rounded_wmma_config()
+    esc(quote let
+        name = "Rounded WMMA GEMM [$(ROUND_MODE)] Float64 ($(M)×$(K)) · ($(K)×$(N)) ($( !transpose_a ? 'N' : 'T' )$( !transpose_b ? 'N' : 'T' )) Block ($BLOCK_M, $BLOCK_N, $BLOCK_K) Warps ($WARPS_M, $WARPS_N)"
+
+        a_layout = transpose_a ? Layout.UnsafeAlignedRowMajor{Float64} : Layout.UnsafeAlignedColMajor{Float64}
+        b_layout = transpose_b ? Layout.UnsafeAlignedRowMajor{Float64} : Layout.UnsafeAlignedColMajor{Float64}
+
+        conf = GemmKernels.get_config(
+                gemm_shape = (M = M, N = N, K = K),
+                block_shape = (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),
+                warps_per_block = WARPS_M * WARPS_N,
+                compute_warp = (M = BLOCK_M ÷ WARPS_M, N = BLOCK_N ÷ WARPS_N, K = 4),
+                operator = Operator.WMMAOpRounded{8, 8, 4, Float64, Float64, ROUND_MODE},
+                global_a_layout = a_layout,
+                global_b_layout = b_layout,
+                global_c_layout = Layout.UnsafeAlignedColMajor{Float64},
+                global_d_layout = Layout.UnsafeAlignedColMajor{Float64},
+                shared_a_layout = Layout.Padded{a_layout, 2},
+                shared_b_layout = Layout.Padded{b_layout, 2},
+                shared_c_layout = Layout.UnsafeAlignedColMajor{Float64},
+                shared_d_layout = Layout.UnsafeAlignedColMajor{Float64},
+                is_a_col_major = !transpose_a,
+                is_b_col_major = !transpose_b,
+        )
+
+        Configuration(name,
+                      conf,
+                      1.0,
+                      1.0,
+                      Float64,
+                      Float64,
+                      Float64,
+                      Float64,
+                      transpose_a,
+                      transpose_b,
+                      $rounded_mul!(ROUND_MODE),
+                      Epilogue.Default(),
+                      $verify_rounded(ROUND_MODE),
+                      kernel,
                       nothing)
     end end)
 end
@@ -661,6 +704,22 @@ function get_configs()
             catch err
                 isa(err, GemmKernels.ConfigError) || rethrow()
             end
+        end
+    end
+
+    # Directed-rounding WMMA GEMM (Float64 m8n8k4). Requires JuliaGPU/CUDA.jl#3143 and sm_80.
+    if GemmKernels.Operator.HAS_ROUNDED_WMMA && CUDA.capability(CUDA.device()) >= v"8.0"
+        for ROUND_MODE in [RoundNearest, RoundToZero, RoundDown, RoundUp],
+            transpose_a = [false, true],
+            transpose_b = [false, true],
+            (BLOCK_M, BLOCK_N, BLOCK_K) in [(64, 64, 32)],
+            (WARPS_M, WARPS_N) in [(4, 2)],
+            N in [128, 256],
+            kernel in [Kernel.matmul_pipelined]
+
+            M = K = N
+
+            push!(rv, @get_rounded_wmma_config)
         end
     end
 

@@ -9,10 +9,12 @@ using CUDA, GemmKernels
 # A*B in the matrix ball (mC, rC).
 #
 # Requires a CUDA.jl version that exposes the PTX directed-rounding scalar
-# intrinsics (CUDA.fma_rm / fma_rp / fma_rn / fma_rz).
+# intrinsics (CUDA.fma_rm / fma_rp / fma_rn / fma_rz). With a CUDA.jl that also has
+# rounded Float64 WMMA (JuliaGPU/CUDA.jl#3143) the same enclosure is computed a second
+# time with `Operator.WMMAOpRounded`.
 
 function rounded_gemm!(D::CuMatrix{T}, A::CuMatrix{T}, B::CuMatrix{T},
-                       R::RoundingMode) where {T<:Union{Float32,Float64}}
+                       R::RoundingMode; tensorcore::Bool = false) where {T<:Union{Float32,Float64}}
     M, K = size(A)
     K2, N = size(B)
     @assert K == K2 && size(D) == (M, N)
@@ -24,7 +26,9 @@ function rounded_gemm!(D::CuMatrix{T}, A::CuMatrix{T}, B::CuMatrix{T},
 
     conf = GemmKernels.get_config(;
         gemm_shape = (; M, N, K), block_shape,
-        operator = Operator.FPUOpRounded{8, 16, 2, 4, 8, 1, T, T, R},
+        # tensorcore: Float64 only, see Operator.WMMAOpRounded
+        operator = tensorcore ? Operator.WMMAOpRounded{8, 8, 4, T, T, R} :
+                                Operator.FPUOpRounded{8, 16, 2, 4, 8, 1, T, T, R},
 
         global_a_layout = Layout.UnsafeAlignedColMajor{T},
         global_b_layout = Layout.UnsafeAlignedColMajor{T},
@@ -45,12 +49,12 @@ end
 # MMul4 for AbstractMatrix × AbstractMatrix (no input radius). Mirrors
 # MMul4 from BallArithmetic.jl (no input radius): two rounded GEMMs
 # bracket the product, then mid/rad are formed in RoundUp.
-function mmul4_gpu(A::CuMatrix{T}, B::CuMatrix{T}) where {T<:Union{Float32,Float64}}
+function mmul4_gpu(A::CuMatrix{T}, B::CuMatrix{T}; tensorcore::Bool = false) where {T<:Union{Float32,Float64}}
     M = size(A, 1); N = size(B, 2)
     C1 = CuArray{T}(undef, M, N)
     C2 = CuArray{T}(undef, M, N)
-    rounded_gemm!(C2, A, B, RoundUp)
-    rounded_gemm!(C1, A, B, RoundDown)
+    rounded_gemm!(C2, A, B, RoundUp; tensorcore)
+    rounded_gemm!(C1, A, B, RoundDown; tensorcore)
 
     half = T(0.5)
     # Write the broadcasts in place: the allocating form fails GPU broadcast type inference.
@@ -61,11 +65,11 @@ function mmul4_gpu(A::CuMatrix{T}, B::CuMatrix{T}) where {T<:Union{Float32,Float
     return mC, rC
 end
 
-function main(N::Int = 128)
+function main(N::Int = 128; tensorcore::Bool = false)
     T = Float64
     A_cpu = rand(T, N, N)
     B_cpu = rand(T, N, N)
-    mC, rC = Array.(mmul4_gpu(CuArray(A_cpu), CuArray(B_cpu)))
+    mC, rC = Array.(mmul4_gpu(CuArray(A_cpu), CuArray(B_cpu); tensorcore))
     @assert all(rC .>= 0) "negative radius detected on GPU"
 
     # Check the enclosure against the exact product (BigFloat).
@@ -76,9 +80,14 @@ function main(N::Int = 128)
     hi = BigFloat.(mC) .+ BigFloat.(rC)
     @assert all(lo .<= exact .<= hi) "enclosure does not contain the exact product"
 
-    println("N = $N: enclosure contains the exact product; max radius = ",
+    println(tensorcore ? "WMMA" : "FPU", ", N = $N: enclosure contains the exact product; max radius = ",
             maximum(rC), ", mean radius = ", sum(rC) / length(rC))
     return nothing
 end
 
-isinteractive() || main()
+if !isinteractive()
+    main()
+    if GemmKernels.Operator.HAS_ROUNDED_WMMA && CUDA.capability(CUDA.device()) >= v"8.0"
+        main(tensorcore = true)
+    end
+end

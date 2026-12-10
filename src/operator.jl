@@ -267,6 +267,50 @@ function mma(::Type{WMMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, 
     return WMMA.mma(a_frag, b_frag, c_frag, conf)
 end
 
+# -------------------------------
+# Directed-rounding WMMA (Float64)
+# -------------------------------
+#
+# Float64 m8n8k4 is the only WMMA configuration with a hardware rounding mode. R is a
+# Base.RoundingMode. Needs a CUDA.jl whose WMMA.mma accepts a rounding mode
+# (JuliaGPU/CUDA.jl#3143) and a device with compute capability 8.0 or higher.
+struct WMMAOpRounded{M, N, K, CT, AT, R} end
+
+@inline shape(::Type{<:WMMAOpRounded{M, N, K}}) where {M, N, K} = (M = M, N = N, K = K)
+
+# whether this CUDA.jl has the five-argument form `mma(a, b, c, conf, rounding)`
+const HAS_ROUNDED_WMMA = any(m -> m.nargs == 6, methods(WMMA.mma))
+
+for (layout_type, wmma_layout_type) in [
+        (Layout.ColMajor, WMMA.ColMajor),
+        (Layout.UnsafeAlignedColMajor, WMMA.ColMajor),
+        (Layout.RowMajor, WMMA.RowMajor),
+        (Layout.UnsafeAlignedRowMajor, WMMA.RowMajor),
+    ]
+    @eval begin
+        # per thread: one element of A, one of B, two of the accumulator
+        @inline fragtype_a(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 1, Float64, $wmma_layout_type, WMMA.MatrixA}
+        @inline fragtype_b(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 1, Float64, $wmma_layout_type, WMMA.MatrixB}
+        @inline fragtype_accum(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 2, Float64, WMMA.Unspecified, WMMA.Accumulator}
+    end
+end
+
+# loading and storing do not depend on the rounding mode: reuse the WMMAOp methods
+for f in (:load_a, :load_b, :load_c)
+    @eval @inline $f(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, layout::Type, workspace, tile::Tile) where {M, N, K, CT, AT, R} =
+        $f(WMMAOp{M, N, K, CT, AT}, layout, workspace, tile)
+end
+@inline store_d(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, layout::Type, workspace, frag, tile::Tile) where {M, N, K, CT, AT, R} =
+    store_d(WMMAOp{M, N, K, CT, AT}, layout, workspace, frag, tile)
+
+@static if HAS_ROUNDED_WMMA
+    @inline mma(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT, R} =
+        WMMA.mma(a_frag, b_frag, c_frag, WMMA.Config{M, N, K, AT}, R)
+else
+    @inline mma(::Type{<:WMMAOpRounded}, a_frag, b_frag, c_frag) =
+        error("WMMAOpRounded requires a CUDA.jl whose WMMA.mma accepts a rounding mode (JuliaGPU/CUDA.jl#3143).")
+end
+
 # -----------
 # WMMAComplex
 # -----------
