@@ -295,13 +295,22 @@ for (layout_type, wmma_layout_type) in [
     end
 end
 
-# loading and storing do not depend on the rounding mode: reuse the WMMAOp methods
-for f in (:load_a, :load_b, :load_c)
-    @eval @inline $f(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, layout::Type, workspace, tile::Tile) where {M, N, K, CT, AT, R} =
-        $f(WMMAOp{M, N, K, CT, AT}, layout, workspace, tile)
+# Loading and storing do not depend on the rounding mode: reuse the WMMAOp methods. The
+# layouts are listed one by one, so as not to be ambiguous with the Padded fallbacks above.
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor),
+    f in (:load_a, :load_b, :load_c)
+
+    @eval @inline $f(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{$layout_type{T}}, workspace, tile::Tile) where {M, N, K, CT, AT, R, T} =
+        $f(WMMAOp{M, N, K, CT, AT}, $layout_type{T}, workspace, tile)
 end
-@inline store_d(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, layout::Type, workspace, frag, tile::Tile) where {M, N, K, CT, AT, R} =
-    store_d(WMMAOp{M, N, K, CT, AT}, layout, workspace, frag, tile)
+
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor)
+    @eval @inline store_d(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{$layout_type{T}}, workspace, frag, tile::Tile) where {M, N, K, CT, AT, R, T} =
+        store_d(WMMAOp{M, N, K, CT, AT}, $layout_type{T}, workspace, frag, tile)
+end
+
+@inline load_c(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{Layout.Zero{AT}}, workspace, tile::Tile) where {M, N, K, CT, AT, R} =
+    load_c(WMMAOp{M, N, K, CT, AT}, Layout.Zero{AT}, workspace, tile)
 
 @static if HAS_ROUNDED_WMMA
     @inline mma(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT, R} =
