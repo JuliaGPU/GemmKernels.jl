@@ -136,6 +136,29 @@ abstract type TropicalFPUOp{M, N, K, mb, nb, kb, CT, AT} <: GeneralFPUOp{M, N, K
     return max(a + b, c)
 end
 
+# ---------------------
+# Directed-rounding FPU
+# ---------------------
+#
+# Same memory and tiling machinery as GeneralFPUOp; only operator_fma differs.
+# The rounding mode is encoded as a Base.RoundingMode singleton type parameter R.
+# Element types are restricted to Float32/Float64 — the types for which CUDA.jl
+# exposes the PTX directed-rounding fma intrinsics (fma_rn/rz/rm/rp).
+abstract type FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, R} <: GeneralFPUOp{M, N, K, mb, nb, kb, CT, AT} end
+
+@static if isdefined(CUDA, :fma_rm) && isdefined(CUDA, :fma_rp) &&
+           isdefined(CUDA, :fma_rn) && isdefined(CUDA, :fma_rz)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundNearest}}, a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rn(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundToZero}},  a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rz(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundDown}},    a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rm(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundUp}},      a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rp(a, b, c)
+else
+    @inline function operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, R}}, a, b, c) where {M, N, K, mb, nb, kb, CT, AT, R}
+        error("FPUOpRounded requires directed-rounding scalar intrinsics " *
+              "(CUDA.fma_rm/rp/rn/rz). Update CUDA.jl to a version that exposes them.")
+    end
+end
+
 @inline function mma(operator_type::Type{<:GeneralFPUOp{M, N, K, mb, nb, kb, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, mb, nb, kb, CT, AT}
     a_frag = LocalArray{Tuple{M ÷ mb, K}, CT}(a_frag)
     b_frag = LocalArray{Tuple{K, N ÷ nb}, CT}(b_frag)
