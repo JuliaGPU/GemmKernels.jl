@@ -172,6 +172,14 @@ check_operator_config(operator::Type{<:Operator.WMMAOp}) = check_wmma_shape(oper
 check_operator_config(operator::Type{<:Operator.WMMAComplexOp}) = check_wmma_shape(operator)
 check_operator_config(operator::Type{<:Operator.WMMADualOp}) = check_wmma_shape(operator)
 
+function check_operator_config(operator::Type{<:Operator.WMMAOpRounded})
+    op_shape = Operator.shape(operator)
+
+    if op_shape != (M=8, N=8, K=4)
+        throw(ConfigError("Unsupported rounded WMMA Operator shape $(op_shape)! Only (8, 8, 4) has a rounding mode."))
+    end
+end
+
 require_tile_sized_global(layout) = true
 require_tile_sized_global(::Type{<:Layout.Zero{T}}) where {T} = false
 require_tile_sized_global(::Type{<:Layout.ColMajor{T}}) where {T} = false

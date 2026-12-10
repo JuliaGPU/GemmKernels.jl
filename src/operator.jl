@@ -136,6 +136,29 @@ abstract type TropicalFPUOp{M, N, K, mb, nb, kb, CT, AT} <: GeneralFPUOp{M, N, K
     return max(a + b, c)
 end
 
+# ---------------------
+# Directed-rounding FPU
+# ---------------------
+#
+# Same memory and tiling machinery as GeneralFPUOp; only operator_fma differs.
+# The rounding mode is encoded as a Base.RoundingMode singleton type parameter R.
+# Element types are restricted to Float32/Float64 — the types for which CUDA.jl
+# exposes the PTX directed-rounding fma intrinsics (fma_rn/rz/rm/rp).
+abstract type FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, R} <: GeneralFPUOp{M, N, K, mb, nb, kb, CT, AT} end
+
+@static if isdefined(CUDA, :fma_rm) && isdefined(CUDA, :fma_rp) &&
+           isdefined(CUDA, :fma_rn) && isdefined(CUDA, :fma_rz)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundNearest}}, a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rn(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundToZero}},  a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rz(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundDown}},    a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rm(a, b, c)
+    @inline operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, RoundUp}},      a::CT, b::CT, c::AT) where {M, N, K, mb, nb, kb, CT, AT} = CUDA.fma_rp(a, b, c)
+else
+    @inline function operator_fma(::Type{<:FPUOpRounded{M, N, K, mb, nb, kb, CT, AT, R}}, a, b, c) where {M, N, K, mb, nb, kb, CT, AT, R}
+        error("FPUOpRounded requires directed-rounding scalar intrinsics " *
+              "(CUDA.fma_rm/rp/rn/rz). Update CUDA.jl to a version that exposes them.")
+    end
+end
+
 @inline function mma(operator_type::Type{<:GeneralFPUOp{M, N, K, mb, nb, kb, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, mb, nb, kb, CT, AT}
     a_frag = LocalArray{Tuple{M ÷ mb, K}, CT}(a_frag)
     b_frag = LocalArray{Tuple{K, N ÷ nb}, CT}(b_frag)
@@ -242,6 +265,59 @@ end
 function mma(::Type{WMMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT}
     conf = WMMA.Config{M, N, K, AT}
     return WMMA.mma(a_frag, b_frag, c_frag, conf)
+end
+
+# -------------------------------
+# Directed-rounding WMMA (Float64)
+# -------------------------------
+#
+# Float64 m8n8k4 is the only WMMA configuration with a hardware rounding mode. R is a
+# Base.RoundingMode. Needs a CUDA.jl whose WMMA.mma accepts a rounding mode
+# (JuliaGPU/CUDA.jl#3143) and a device with compute capability 8.0 or higher.
+struct WMMAOpRounded{M, N, K, CT, AT, R} end
+
+@inline shape(::Type{<:WMMAOpRounded{M, N, K}}) where {M, N, K} = (M = M, N = N, K = K)
+
+# whether this CUDA.jl has the five-argument form `mma(a, b, c, conf, rounding)`
+const HAS_ROUNDED_WMMA = any(m -> m.nargs == 6, methods(WMMA.mma))
+
+for (layout_type, wmma_layout_type) in [
+        (Layout.ColMajor, WMMA.ColMajor),
+        (Layout.UnsafeAlignedColMajor, WMMA.ColMajor),
+        (Layout.RowMajor, WMMA.RowMajor),
+        (Layout.UnsafeAlignedRowMajor, WMMA.RowMajor),
+    ]
+    @eval begin
+        # per thread: one element of A, one of B, two of the accumulator
+        @inline fragtype_a(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 1, Float64, $wmma_layout_type, WMMA.MatrixA}
+        @inline fragtype_b(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 1, Float64, $wmma_layout_type, WMMA.MatrixB}
+        @inline fragtype_accum(::Type{WMMAOpRounded{8, 8, 4, Float64, Float64, R}}, ::Type{$layout_type{Float64}}) where {R} = WMMA.Fragment{8, 8, 4, 2, Float64, WMMA.Unspecified, WMMA.Accumulator}
+    end
+end
+
+# Loading and storing do not depend on the rounding mode: reuse the WMMAOp methods. The
+# layouts are listed one by one, so as not to be ambiguous with the Padded fallbacks above.
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor),
+    f in (:load_a, :load_b, :load_c)
+
+    @eval @inline $f(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{$layout_type{T}}, workspace, tile::Tile) where {M, N, K, CT, AT, R, T} =
+        $f(WMMAOp{M, N, K, CT, AT}, $layout_type{T}, workspace, tile)
+end
+
+for layout_type in (Layout.ColMajor, Layout.UnsafeAlignedColMajor, Layout.RowMajor, Layout.UnsafeAlignedRowMajor)
+    @eval @inline store_d(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{$layout_type{T}}, workspace, frag, tile::Tile) where {M, N, K, CT, AT, R, T} =
+        store_d(WMMAOp{M, N, K, CT, AT}, $layout_type{T}, workspace, frag, tile)
+end
+
+@inline load_c(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, ::Type{Layout.Zero{AT}}, workspace, tile::Tile) where {M, N, K, CT, AT, R} =
+    load_c(WMMAOp{M, N, K, CT, AT}, Layout.Zero{AT}, workspace, tile)
+
+@static if HAS_ROUNDED_WMMA
+    @inline mma(::Type{WMMAOpRounded{M, N, K, CT, AT, R}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT, R} =
+        WMMA.mma(a_frag, b_frag, c_frag, WMMA.Config{M, N, K, AT}, R)
+else
+    @inline mma(::Type{<:WMMAOpRounded}, a_frag, b_frag, c_frag) =
+        error("WMMAOpRounded requires a CUDA.jl whose WMMA.mma accepts a rounding mode (JuliaGPU/CUDA.jl#3143).")
 end
 
 # -----------

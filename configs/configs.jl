@@ -3,7 +3,8 @@
 module Configs
 
 export Configuration, get_configs, generate_inputs, run_gemm, run_baseline, verify,
-       @get_fpu_config, @get_tropical_config, @get_wmma_config, @get_wmma_bias_config,
+       @get_fpu_config, @get_tropical_config, @get_rounded_fpu_config, @get_rounded_wmma_config,
+       @get_wmma_config, @get_wmma_bias_config,
        @get_wmma_diagonal_config, @get_wmma_complex_config, @get_wmma_dual_config,
        get_configs
 
@@ -239,6 +240,120 @@ macro get_tropical_config()
                       Epilogue.Default(),
                       $verify_default,
                       Kernel.matmul_pipelined,
+                      nothing)
+    end end)
+end
+
+# Verification for directed-rounding GEMM. The reference is the correctly rounded
+# (in direction R) value of the exact result. The GPU rounds in direction R at every
+# fused multiply-add, so for RoundDown/RoundUp the result must lie on the correct side
+# of the reference, besides being close to it. (RoundToZero and RoundNearest are only
+# checked for closeness: intermediate sums may change sign, so no one-sided bound holds.)
+function verify_rounded(R::RoundingMode)
+    (c_ref, d, T) -> begin
+        all(compare.(c_ref, d, T)) || return false
+        R === RoundDown && return all(d .<= c_ref)
+        R === RoundUp && return all(d .>= c_ref)
+        return true
+    end
+end
+
+# CPU reference for directed-rounding GEMM. Uses BigFloat (256 bits) with the requested
+# rounding mode, so the reference is the correctly rounded exact result up to 2^-256.
+function rounded_mul!(R::RoundingMode)
+    (C, A, B, alpha, beta) -> begin
+        T = eltype(C)
+        Ah = Array(A); Bh = Array(B); Ch = Array(C)
+        Mm, Nn = size(C); Kk = size(A, 2)
+        setrounding(BigFloat, R) do
+            for i in 1:Mm, j in 1:Nn
+                res = BigFloat(beta) * BigFloat(Ch[i, j])
+                for k in 1:Kk
+                    res = BigFloat(alpha) * BigFloat(Ah[i, k]) * BigFloat(Bh[k, j]) + res
+                end
+                Ch[i, j] = T(res, R)
+            end
+        end
+        copyto!(C, Ch)
+    end
+end
+
+macro get_rounded_fpu_config()
+    esc(quote let
+        compute_type = promote_type(A_type, B_type)
+        name = "Rounded FPU GEMM [$(ROUND_MODE)] $(A_type)*$(B_type)=$(CD_type) ($(M)×$(K)) · ($(K)×$(N)) ($( !transpose_a ? 'N' : 'T' )$( !transpose_b ? 'N' : 'T' )) OP ($(OP_M), $(OP_N), $(OP_K)), base shape ($(OP_MB), $(OP_NB), $(OP_KB))"
+
+        conf = GemmKernels.get_config(
+                gemm_shape = (M = M, N = N, K = K),
+                block_shape = (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),
+                operator = Operator.FPUOpRounded{OP_M, OP_N, OP_K, OP_MB, OP_NB, OP_KB, compute_type, CD_type, ROUND_MODE},
+                global_a_layout = transpose_a ? Layout.UnsafeAlignedRowMajor{A_type} : Layout.UnsafeAlignedColMajor{A_type},
+                global_b_layout = transpose_b ? Layout.UnsafeAlignedRowMajor{B_type} : Layout.UnsafeAlignedColMajor{B_type},
+
+                global_c_layout = Layout.UnsafeAlignedColMajor{CD_type},
+                global_d_layout = Layout.UnsafeAlignedColMajor{CD_type},
+
+                is_a_col_major = !transpose_a,
+                is_b_col_major = !transpose_b,
+        )
+
+        Configuration(name,
+                      conf,
+                      convert(compute_type, 1),
+                      convert(compute_type, 1),
+                      A_type,
+                      B_type,
+                      CD_type,
+                      CD_type,
+                      transpose_a,
+                      transpose_b,
+                      $rounded_mul!(ROUND_MODE),
+                      Epilogue.Default(),
+                      $verify_rounded(ROUND_MODE),
+                      Kernel.matmul_pipelined,
+                      nothing)
+    end end)
+end
+
+macro get_rounded_wmma_config()
+    esc(quote let
+        name = "Rounded WMMA GEMM [$(ROUND_MODE)] Float64 ($(M)×$(K)) · ($(K)×$(N)) ($( !transpose_a ? 'N' : 'T' )$( !transpose_b ? 'N' : 'T' )) Block ($BLOCK_M, $BLOCK_N, $BLOCK_K) Warps ($WARPS_M, $WARPS_N)"
+
+        a_layout = transpose_a ? Layout.UnsafeAlignedRowMajor{Float64} : Layout.UnsafeAlignedColMajor{Float64}
+        b_layout = transpose_b ? Layout.UnsafeAlignedRowMajor{Float64} : Layout.UnsafeAlignedColMajor{Float64}
+
+        conf = GemmKernels.get_config(
+                gemm_shape = (M = M, N = N, K = K),
+                block_shape = (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),
+                warps_per_block = WARPS_M * WARPS_N,
+                compute_warp = (M = BLOCK_M ÷ WARPS_M, N = BLOCK_N ÷ WARPS_N, K = 4),
+                operator = Operator.WMMAOpRounded{8, 8, 4, Float64, Float64, ROUND_MODE},
+                global_a_layout = a_layout,
+                global_b_layout = b_layout,
+                global_c_layout = Layout.UnsafeAlignedColMajor{Float64},
+                global_d_layout = Layout.UnsafeAlignedColMajor{Float64},
+                shared_a_layout = Layout.Padded{a_layout, 2},
+                shared_b_layout = Layout.Padded{b_layout, 2},
+                shared_c_layout = Layout.UnsafeAlignedColMajor{Float64},
+                shared_d_layout = Layout.UnsafeAlignedColMajor{Float64},
+                is_a_col_major = !transpose_a,
+                is_b_col_major = !transpose_b,
+        )
+
+        Configuration(name,
+                      conf,
+                      1.0,
+                      1.0,
+                      Float64,
+                      Float64,
+                      Float64,
+                      Float64,
+                      transpose_a,
+                      transpose_b,
+                      $rounded_mul!(ROUND_MODE),
+                      Epilogue.Default(),
+                      $verify_rounded(ROUND_MODE),
+                      kernel,
                       nothing)
     end end)
 end
@@ -566,6 +681,45 @@ function get_configs()
             push!(rv, @get_tropical_config)
         catch err
             isa(err, GemmKernels.ConfigError) || rethrow()
+        end
+    end
+
+    # Directed-rounding FPU GEMM. Requires a CUDA.jl version that exposes the
+    # PTX directed-rounding scalar intrinsics (fma_rm/rp/rn/rz); skipped otherwise.
+    @static if isdefined(CUDA, :fma_rm)
+        for (A_type, B_type, CD_type) in [
+                (Float32, Float32, Float32),
+                (Float64, Float64, Float64)],
+            ROUND_MODE in [RoundNearest, RoundToZero, RoundDown, RoundUp],
+            transpose_a = [false, true],
+            transpose_b = [false, true],
+            (OP_M, OP_N, OP_K, OP_MB, OP_NB, OP_KB) in [(8, 16, 2, 4, 8, 1)],
+            (BLOCK_M, BLOCK_N, BLOCK_K) in [(64, 64, 32)],
+            N in [128, 256]
+
+            M = K = N
+
+            try
+                push!(rv, @get_rounded_fpu_config)
+            catch err
+                isa(err, GemmKernels.ConfigError) || rethrow()
+            end
+        end
+    end
+
+    # Directed-rounding WMMA GEMM (Float64 m8n8k4). Requires JuliaGPU/CUDA.jl#3143 and sm_80.
+    if GemmKernels.Operator.HAS_ROUNDED_WMMA && CUDA.capability(CUDA.device()) >= v"8.0"
+        for ROUND_MODE in [RoundNearest, RoundToZero, RoundDown, RoundUp],
+            transpose_a = [false, true],
+            transpose_b = [false, true],
+            (BLOCK_M, BLOCK_N, BLOCK_K) in [(64, 64, 32)],
+            (WARPS_M, WARPS_N) in [(4, 2)],
+            N in [128, 256],
+            kernel in [Kernel.matmul_pipelined]
+
+            M = K = N
+
+            push!(rv, @get_rounded_wmma_config)
         end
     end
 
