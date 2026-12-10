@@ -53,8 +53,11 @@ function mmul4_gpu(A::CuMatrix{T}, B::CuMatrix{T}) where {T<:Union{Float32,Float
     rounded_gemm!(C1, A, B, RoundDown)
 
     half = T(0.5)
-    mC = CUDA.mul_rp.(CUDA.add_rp.(C1, C2), half)
-    rC = CUDA.sub_rp.(mC, C1)
+    # Write the broadcasts in place: the allocating form fails GPU broadcast type inference.
+    mC = similar(C1)
+    rC = similar(C1)
+    mC .= CUDA.mul_rp.(CUDA.add_rp.(C1, C2), half)
+    rC .= CUDA.sub_rp.(mC, C1)
     return mC, rC
 end
 
