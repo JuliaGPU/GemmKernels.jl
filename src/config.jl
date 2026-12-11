@@ -171,6 +171,9 @@ function check_wmma_shape(operator::Type)
 end
 
 check_operator_config(operator::Type{<:Operator.WMMAOp}) = check_wmma_shape(operator)
+check_operator_config(::Type{Operator.MMAOp{M, N, K, CT, AT}}) where {M, N, K, CT, AT} =
+    (M, N, K) in ((16, 8, 16), (16, 8, 8)) && (CT, AT) == (Float16, Float32) ||
+        throw(ConfigError("MMAOp supports 16 x 8 x 16 and 16 x 8 x 8 with Float16 inputs and Float32 accumulators, not $M x $N x $K, $CT, $AT"))
 check_operator_config(operator::Type{<:Operator.WMMAComplexOp}) = check_wmma_shape(operator)
 check_operator_config(operator::Type{<:Operator.WMMADualOp}) = check_wmma_shape(operator)
 
@@ -204,6 +207,12 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
     if block_shape.M * block_shape.K < 128 || block_shape.K * block_shape.N < 128 || block_shape.K < 8
         throw(ConfigError("The block shape is too small. The dimensions of the block shape must adhere to the following constraints: BLOCK_M * BLOCK_K ≥ 128, BLOCK_K * BLOCK_N ≥ 128, BLOCK_K ≥ 8."))
+    end
+
+    # Block shapes with other dimensions silently give wrong results (e.g. BLOCK_M = 72 or 80
+    # in tensor contractions), so reject them until they are supported.
+    if !all(ispow2, Tuple(block_shape))
+        throw(ConfigError("Unsupported block shape $(block_shape): BLOCK_M, BLOCK_N and BLOCK_K must be powers of two."))
     end
 
     op_shape = Operator.shape(operator)
@@ -282,6 +291,7 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
     # CTA swizzling function.
     cta_swizzle = get(params, :cta_swizzle, CTASwizzle.Identity)
+    CTASwizzle.is_supported(cta_swizzle, block_shape, gemm_shape) || throw(ConfigError("The CTA swizzling function $(cta_swizzle) does not support a $(gemm_shape) GEMM with a $(block_shape) block shape."))
 
     return Config(
         #= Params =#
