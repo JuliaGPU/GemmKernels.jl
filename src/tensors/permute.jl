@@ -1,0 +1,500 @@
+using CUDA
+
+# 32-bit integer literals in the kernels (1I32 == Int32(1)), so that index arithmetic stays 32-bit
+struct Int32Literal end
+const I32 = Int32Literal()
+Base.:(*)(x::Integer, ::Int32Literal) = Int32(x)
+
+# Permuting dense column-major tensors on the GPU: dst = permutedims(src, perm), as the
+# transposition step of ALGO_TGETT (see contraction.jl). CUDA.jl's generic permutedims! reads
+# or writes with a stride and runs 3.5-38 times slower than a plain copy of the tensor on the
+# TCCG operands (RTX 2080 Ti and RTX 4070, 2 December 2026); these kernels read and write
+# contiguously:
+# - when the stride-1 mode stays first (perm[1] == 1), a warp copies whole rows of that mode, in
+#   both tensors contiguous;
+# - otherwise, a thread block transposes a tile of src's stride-1 mode and the mode that becomes
+#   dst's stride-1 mode through shared memory, as in a matrix transpose, for one combination
+#   of the other modes.
+# Modes that stay next to each other, in the same order, are merged first (fewer, longer modes).
+#
+# A first version computed every block's position with 64-bit divisions in every thread, and
+# copied one element per thread in the first case: 2-9 times slower than a copy on the RTX 2080
+# Ti, 2-3 times on the RTX 4070 (3 December 2026), where 64-bit division is emulated and slow.
+# Now the indices are 32-bit, the other modes' offsets are computed once per block (tiles) or
+# per warp and row (rows), and a thread copies 4-16 elements; and the tiles' blocks run in the
+# order of memory (see permute_tiled_kernel).
+
+const PERMUTE_ROWS = 8          # warps per block (threads: 32 x PERMUTE_ROWS)
+const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
+const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
+
+# the offsets in src and dst of the element whose indices in the modes `skip` does not mark are
+# given by `rest` (0-based, counted over those modes in src order). Unrolled at compile time, so
+# that the tuples are indexed by constants only: indexed by a value (a mode number), they were
+# kept in local memory, and the kernels loaded them from there in every block (3.9-5.2 million
+# local loads, 8-11% of the instructions, for TCCG TC14's and TC28's permutations on the RTX
+# 4070, 3 December 2026; cuTENSOR's permutations executed 4-14 times fewer instructions).
+# Inlined: as a call of its own (a generated function is not inlined by default), with its
+# tuples passed through the stack, it made the row kernel 1.3-2.4 times slower and the tiled
+# ones up to 2.2 times (p7, 3 December).
+@generated function permute_base_masked(rest::Int32, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                                        dstride::NTuple{N,Int32}, skip::NTuple{N,Bool}) where N
+    body = Expr(:block, Expr(:meta, :inline), :(src_off = Int32(0)), :(dst_off = Int32(0)))
+    for i in 1:N
+        push!(body.args, quote
+            if !(@inbounds skip[$i])
+                e = @inbounds ext[$i]
+                idx = rest % e
+                rest = rest ÷ e
+                src_off += idx * @inbounds sstride[$i]
+                dst_off += idx * @inbounds dstride[$i]
+            end
+        end)
+    end
+    push!(body.args, :(return src_off, dst_off))
+    return body
+end
+
+# the offset of index r (0-based) of the modes with extents `qext` and strides `qstride`, taken
+# together (the first fastest), unrolled at compile time and inlined (see permute_base_masked)
+@generated function permute_offset(r::Int32, qext::NTuple{K,Int32}, qstride::NTuple{K,Int32}) where K
+    body = Expr(:block, Expr(:meta, :inline), :(off = Int32(0)))
+    for k in 1:K
+        push!(body.args, quote
+            e = @inbounds qext[$k]
+            off += (r % e) * @inbounds qstride[$k]
+            r = r ÷ e
+        end)
+    end
+    push!(body.args, :(return off))
+    return body
+end
+
+# grid: one block per TX x TQ tile (TX along src's mode 1, TQ along mode q, dst's mode 1, of
+# extent `eq` and src stride `sq`; both multiples of 32), numbered with the tile along src's
+# mode 1 fastest, then the tile along mode q, then the combination of the other modes (those
+# `skip` does not mark), in src's order. So the blocks that run at the same time cover one
+# stretch of both tensors: numbered the other way round (the other modes fastest), each 32-byte sector of dst
+# was written in parts by blocks that ran far apart, and evicted from L2 in between, which
+# wrote 4.6 times the tensor to DRAM for TCCG TC28 on an RTX 2080 Ti (3 December 2026).
+# Visiting the other modes in dst's order instead made the permutations of TC14, TC20 and TC28
+# 1.2-1.8 times slower on both GPUs (3 December), so src's order it is.
+function permute_tiled_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                              dstride::NTuple{N,Int32}, eq::Int32, sq::Int32, skip::NTuple{N,Bool},
+                              tiles1::Int32, tilesq::Int32, ::Val{TX}, ::Val{TQ}) where {N, TX, TQ}
+    T = eltype(dst)
+    # pad the tile's columns by 4 bytes, so that reading a row of it is free of bank conflicts
+    tile = CuStaticSharedArray(T, (TX + max(1, 4 ÷ sizeof(T)), TQ))
+    b = blockIdx().x - 1I32
+    t1 = (b % tiles1) * Int32(TX)
+    b ÷= tiles1
+    tq = (b % tilesq) * Int32(TQ)
+    rest = b ÷ tilesq
+    src_base, dst_base = permute_base_masked(rest, ext, sstride, dstride, skip)
+    tx = threadIdx().x          # 1:32
+    ty = threadIdx().y          # 1:PERMUTE_ROWS
+    e1 = @inbounds ext[1]
+    d1 = @inbounds dstride[1]
+
+    # read: consecutive threads along src's stride-1 mode
+    for c in 0I32:Int32(TX ÷ 32 - 1)
+        x = c * 32I32 + tx                      # 1:TX
+        i1 = t1 + x
+        for k in 0I32:Int32(TQ ÷ PERMUTE_ROWS - 1)
+            y = k * Int32(PERMUTE_ROWS) + ty    # 1:TQ
+            iq = tq + y
+            if i1 <= e1 && iq <= eq
+                @inbounds tile[x, y] = src[src_base + i1 + (iq - 1I32) * sq]
+            end
+        end
+    end
+    sync_threads()
+
+    # write: consecutive threads along mode q, dst's stride-1 mode
+    for c in 0I32:Int32(TQ ÷ 32 - 1)
+        y = c * 32I32 + tx
+        iq = tq + y
+        for k in 0I32:Int32(TX ÷ PERMUTE_ROWS - 1)
+            x = k * Int32(PERMUTE_ROWS) + ty
+            i1 = t1 + x
+            if i1 <= e1 && iq <= eq
+                @inbounds dst[dst_base + iq + (i1 - 1I32) * d1] = tile[x, y]
+            end
+        end
+    end
+    return
+end
+
+# The tiled transpose with dst's leading modes, the modes before src's stride-1 mode in dst
+# (in dst order, more than one; their extents `qexts` and src strides `qstrides`), taken
+# together as one mode Q of extent `qext`, which
+# is contiguous in dst: a block writes whole runs of TQ elements of dst, and the blocks that
+# run at the same time write neighbouring runs. With Q only dst's stride-1 mode, as in
+# permute_tiled_kernel, TCCG TC28's A (e, a, f, b -> a, b, e, f; all extents 72) was written as
+# separate rows of 144 bytes, each sharing its first and last 32-byte sector with a row that a
+# block far apart wrote: 3.4 times the tensor went to DRAM on an RTX 2080 Ti, and the
+# permutation took 3.4-5.5 times as long as a copy (3 December 2026). Each block first works out
+# src's offsets of its TQ indices along Q (in shared memory); the other modes are as in
+# permute_tiled_kernel, in src order.
+function permute_tiled_q_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                                dstride::NTuple{N,Int32}, qexts::NTuple{QM,Int32},
+                                qstrides::NTuple{QM,Int32}, qext::Int32,
+                                skip::NTuple{N,Bool}, tiles1::Int32, tilesq::Int32,
+                                ::Val{TX}, ::Val{TQ}) where {N, QM, TX, TQ}
+    T = eltype(dst)
+    tile = CuStaticSharedArray(T, (TX + max(1, 4 ÷ sizeof(T)), TQ))
+    qoff = CuStaticSharedArray(Int32, TQ)
+    b = blockIdx().x - 1I32
+    t1 = (b % tiles1) * Int32(TX)
+    b ÷= tiles1
+    tq = (b % tilesq) * Int32(TQ)
+    rest = b ÷ tilesq
+    src_base, dst_base = permute_base_masked(rest, ext, sstride, dstride, skip)
+    tx = threadIdx().x          # 1:32
+    ty = threadIdx().y          # 1:PERMUTE_ROWS
+    e1 = @inbounds ext[1]
+    d1 = @inbounds dstride[1]
+
+    # src's offset of each of the tile's indices along Q
+    lid = tx + (ty - 1I32) * 32I32
+    if lid <= Int32(TQ)
+        r = tq + lid - 1I32
+        @inbounds qoff[lid] = r < qext ? permute_offset(r, qexts, qstrides) : 0I32
+    end
+    sync_threads()
+
+    # read: consecutive threads along src's stride-1 mode
+    for c in 0I32:Int32(TX ÷ 32 - 1)
+        x = c * 32I32 + tx
+        i1 = t1 + x
+        for k in 0I32:Int32(TQ ÷ PERMUTE_ROWS - 1)
+            y = k * Int32(PERMUTE_ROWS) + ty
+            if i1 <= e1 && tq + y <= qext
+                @inbounds tile[x, y] = src[src_base + i1 + qoff[y]]
+            end
+        end
+    end
+    sync_threads()
+
+    # write: consecutive threads along Q, contiguous in dst
+    for c in 0I32:Int32(TQ ÷ 32 - 1)
+        y = c * 32I32 + tx
+        iq = tq + y
+        for k in 0I32:Int32(TX ÷ PERMUTE_ROWS - 1)
+            x = k * Int32(PERMUTE_ROWS) + ty
+            i1 = t1 + x
+            if i1 <= e1 && iq <= qext
+                @inbounds dst[dst_base + iq + (i1 - 1I32) * d1] = tile[x, y]
+            end
+        end
+    end
+    return
+end
+
+# The tiled transpose (as permute_tiled_q_kernel, any number of Q modes) for 2-byte elements,
+# two per thread: 4-byte loads along src's stride-1 mode and 4-byte stores along Q, through
+# `srcp` and `dstp`, the tensors' pointers as 32-bit words. Needs both extents even and both
+# tensors 4-byte aligned (permute_pairs_eligible). On the RTX 2080 Ti, the kernels with one
+# 2-byte element per thread took twice as long as a copy even where the tiles fit (TCCG TC14,
+# extents 312; on the RTX 4070, as long as a copy; 3 December 2026), so this is one of the
+# variants choose_permute_variant! measures (PERMUTE_VARIANT).
+function permute_tiled_pairs_kernel(srcp::Core.LLVMPtr{UInt32}, dstp::Core.LLVMPtr{UInt32}, ::Type{T},
+                                    ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                                    dstride::NTuple{N,Int32}, qexts::NTuple{QM,Int32},
+                                    qstrides::NTuple{QM,Int32}, qext::Int32,
+                                    skip::NTuple{N,Bool}, tiles1::Int32, tilesq::Int32,
+                                    ::Val{TX}, ::Val{TQ}) where {T, N, QM, TX, TQ}
+    # padded by one element: TX + 1 is odd, so the 4-byte steps of the reads along Q below
+    # land in different banks
+    tile = CuStaticSharedArray(T, (TX + 1, TQ))
+    qoff = CuStaticSharedArray(Int32, TQ)
+    b = blockIdx().x - 1I32
+    t1 = (b % tiles1) * Int32(TX)
+    b ÷= tiles1
+    tq = (b % tilesq) * Int32(TQ)
+    rest = b ÷ tilesq
+    src_base, dst_base = permute_base_masked(rest, ext, sstride, dstride, skip)
+    tx = threadIdx().x          # 1:32
+    ty = threadIdx().y          # 1:PERMUTE_ROWS
+    e1 = @inbounds ext[1]
+    d1 = @inbounds dstride[1]
+
+    lid = tx + (ty - 1I32) * 32I32
+    if lid <= Int32(TQ)
+        r = tq + lid - 1I32
+        @inbounds qoff[lid] = r < qext ? permute_offset(r, qexts, qstrides) : 0I32
+    end
+    sync_threads()
+
+    # read: a pair of elements along src's stride-1 mode per thread (x odd; all offsets even,
+    # as e1 is: src's other strides are multiples of it)
+    for c in 0I32:Int32(cld(TX, 64) - 1)
+        x = (c * 32I32 + tx - 1I32) * 2I32 + 1I32
+        i1 = t1 + x
+        x < Int32(TX) || continue
+        for k in 0I32:Int32(TQ ÷ PERMUTE_ROWS - 1)
+            y = k * Int32(PERMUTE_ROWS) + ty
+            if i1 < e1 && tq + y <= qext
+                o = src_base + i1 - 1I32 + @inbounds qoff[y]
+                v = unsafe_load(srcp, o ÷ 2I32 + 1I32, Val(4))
+                @inbounds tile[x, y] = reinterpret(T, v % UInt16)
+                @inbounds tile[x + 1I32, y] = reinterpret(T, (v >> 16) % UInt16)
+            end
+        end
+    end
+    sync_threads()
+
+    # write: a pair along Q per thread (contiguous in dst; qext even, and so dst's strides)
+    for c in 0I32:Int32(cld(TQ, 64) - 1)
+        y = (c * 32I32 + tx - 1I32) * 2I32 + 1I32
+        iq = tq + y
+        y < Int32(TQ) || continue
+        for k in 0I32:Int32(TX ÷ PERMUTE_ROWS - 1)
+            x = k * Int32(PERMUTE_ROWS) + ty
+            i1 = t1 + x
+            if i1 <= e1 && iq < qext
+                lo = reinterpret(UInt16, @inbounds tile[x, y])
+                hi = reinterpret(UInt16, @inbounds tile[x, y + 1I32])
+                o = dst_base + iq - 1I32 + (i1 - 1I32) * d1
+                unsafe_store!(dstp, UInt32(lo) | (UInt32(hi) << 16), o ÷ 2I32 + 1I32, Val(4))
+            end
+        end
+    end
+    return
+end
+
+# grid: x groups of PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP rows (combinations of modes 2:N), y
+# segments of PERMUTE_SEGMENT elements of mode 1; a warp copies PERMUTE_ROWS_PER_WARP rows
+function permute_rows_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,Int32},
+                             dstride::NTuple{N,Int32}, rows::Int32) where N
+    lane = threadIdx().x        # 1:32
+    warp = threadIdx().y - 1I32
+    e1 = @inbounds ext[1]
+    e2 = @inbounds ext[2]
+    d2 = @inbounds dstride[2]
+    first_i = (blockIdx().y - 1I32) * Int32(PERMUTE_SEGMENT)
+    last_i = min(e1, first_i + Int32(PERMUTE_SEGMENT))
+    r = ((blockIdx().x - 1I32) * Int32(PERMUTE_ROWS) + warp) * Int32(PERMUTE_ROWS_PER_WARP)
+    r < rows || return
+    # rows are consecutive in src (mode 1 first, then modes 2:N in order): row r starts at r * e1
+    src_off = r * e1
+    skip1 = ntuple(i -> i == 1, Val(N))
+    _, dst_off = permute_base_masked(r, ext, sstride, dstride, skip1)
+    i2 = r % e2                 # the row's index in mode 2, to step to the next row
+    for _ in 1:PERMUTE_ROWS_PER_WARP
+        i = first_i + lane
+        while i <= last_i
+            @inbounds dst[dst_off + i] = src[src_off + i]
+            i += 32I32
+        end
+        r += 1I32
+        r < rows || break
+        src_off += e1
+        i2 += 1I32
+        if i2 < e2
+            dst_off += d2
+        else
+            # a carry into the next modes: recompute
+            i2 = 0I32
+            _, dst_off = permute_base_masked(r, ext, sstride, dstride, skip1)
+        end
+    end
+    return
+end
+
+# the permutation with modes merged that stay next to each other, in the same order, in dst:
+# the merged extents in src order, and the merged permutation
+function merge_permuted_modes(ext::NTuple{N,Int}, perm::NTuple{N,Int}) where N
+    groups = Vector{Vector{Int}}()          # runs of consecutive src modes, in dst order
+    for p in perm
+        if !isempty(groups) && last(groups[end]) + 1 == p
+            push!(groups[end], p)
+        else
+            push!(groups, [p])
+        end
+    end
+    order = sortperm(first.(groups))        # the groups in src order
+    mext = [prod(ext[g]; init = 1) for g in groups[order]]
+    mperm = invperm(order)                  # dst's merged modes, as positions in src order
+    return mext, mperm
+end
+
+# The tile shape (TX along src's stride-1 mode, TQ along dst's) for extents e1 and eq of the
+# :cost rule (see PERMUTE_VARIANT): of 32, 64, 96 and 128 each, the one with the fewest thread
+# slots over the whole tensor, counting 1024 more per block for what every block does besides
+# copying (working out its offsets, the barriers). With square tiles of 32 or 64, an extent of
+# 72 (TCCG TC20 and TC28, unpadded) left 44-68% of the threads idle and made the blocks small:
+# their permutations took 2.2-5.5 times as long as a copy (3 December 2026). Its large tiles
+# also leave few blocks per SM, which made other permutations slower (see PERMUTE_VARIANT).
+# The tile, padded, and the Q offsets stay within the 48 KiB of static shared memory a block
+# can have.
+function permute_tile_shape(e1, eq, elsize)
+    best = (32, 32); cost = typemax(Int)
+    for tx in (64, 32, 96, 128), tq in (64, 32, 96, 128)
+        (tx + max(1, 4 ÷ elsize)) * tq * elsize + 4 * tq <= 48 * 1024 || continue
+        c = cld(e1, tx) * cld(eq, tq) * (tx * tq + 1024)
+        c < cost && ((best, cost) = ((tx, tq), c))
+    end
+    best
+end
+
+# The variant of the tiled transpose per permutation (element type, permutation as given to
+# permute_tensor!, and src's size), as choose_permute_variant! measured fastest: whether to take dst's leading
+# modes together (qmerge, permute_tiled_q_kernel), the rule for the tile shape (:square, 64 x 64
+# unless 32 x 32 wastes clearly fewer threads; :cost, permute_tile_shape), and whether to copy two
+# elements per thread (pairs, permute_tiled_pairs_kernel). A permutation not in it gets the
+# variant of a44d2c9 (no merging, square tiles, one element per thread). In the sweep of 3
+# December 2026, with every permutation merged and tiled by permute_tile_shape, the tuner's
+# permutations of TC28's A became faster, but TC14's A (padded, 384 x 512: 128 x 128 tiles, one
+# block per SM) took 1.4 times as long on both GPUs, and TC20's and TC30's B 1.1-1.2 times: no
+# one variant is best everywhere. Per process: the tuner's measurement worker chooses before
+# it times a problem's permutations (tuning/wmma-contraction.jl).
+# Per size too: the tuner chose on its padded data (TCCG TC14's B 320 x 320 x 512 instead of
+# 312 x 312 x 296, 411 instead of 252 μs on the RTX 2080 Ti), and a configuration permutes the
+# tensor at its own padding (none for EDGE = partial), for which another variant can be
+# fastest (TC28's A: 465 μs with square tiles, 319 μs with cost-chosen ones; p8, 3 December
+# 2026). With PERMUTE_CHOOSE[] (off by default; the tuner turns it on), permute_tensor! chooses
+# the first time it permutes a size without a variant (choose_permute_variant!: about 10
+# permutations, so not in a timed run: the tuner warms up every configuration first).
+const PERMUTE_VARIANT_DEFAULT = (qmerge = false, shape = :square, pairs = false)
+const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple, Tuple}, typeof(PERMUTE_VARIANT_DEFAULT)}()
+const PERMUTE_CHOOSE = Ref(false)
+
+# the square tiles' rule (64 x 64, unless 32 x 32 ones waste clearly fewer threads on partial
+# tiles: extents such as 72, 56% of a 32 x 32 tile's threads busy, 32% of a 64 x 64 one's)
+function permute_square_tile(e1, eq)
+    used(t) = e1 / (cld(e1, t) * t) * eq / (cld(eq, t) * t)
+    t = used(64) >= used(32) - 0.05 ? 64 : 32
+    (t, t)
+end
+
+# where permute_tiled_pairs_kernel applies: 2-byte elements, the extents of src's and dst's
+# stride-1 modes (Q merged or not) even, both tensors 4-byte aligned
+function permute_pairs_eligible(dst, src, e1, qext)
+    sizeof(eltype(src)) == 2 && iseven(e1) && iseven(qext) || return false
+    try
+        reinterpret(UInt, pointer(src)) % 4 == 0 && reinterpret(UInt, pointer(dst)) % 4 == 0
+    catch
+        false
+    end
+end
+
+export choose_permute_variant!
+"""
+    choose_permute_variant!(dst, src, perm; runs = 5)
+
+Times `permute_tensor!(dst, src, perm)` with each variant of the tiled transpose that applies
+(dst's leading modes merged or not, square or cost-chosen tiles, one or two elements per
+thread), and keeps the fastest for this element type, permutation and size of `src`
+(PERMUTE_VARIANT), which permute_tensor! then uses by default. Leaves `dst` permuted. Returns the variants and their times in seconds, fastest
+first (only the default for permutations without the tiled transpose).
+"""
+function choose_permute_variant!(dst::AbstractArray{T}, src::AbstractArray{T}, perm; runs = 5) where T
+    key = (T, Tuple(Int.(perm)), size(src))
+    timed = Tuple{typeof(PERMUTE_VARIANT_DEFAULT), Float64}[]
+    seen = Set{Any}()
+    for qmerge in (false, true), shape in (:square, :cost), pairs in (false, true)
+        v = (; qmerge, shape, pairs)
+        # what the variant launches (nothing: no tiled transpose); variants that launch the
+        # same kernel with the same tiles are timed once
+        launch = permute_tensor!(dst, src, perm; variant = v, dry = true)
+        launch === nothing && v != PERMUTE_VARIANT_DEFAULT && continue
+        launch in seen && continue
+        push!(seen, launch)
+        permute_tensor!(dst, src, perm; variant = v)
+        CUDA.synchronize()
+        push!(timed, (v, minimum(CUDA.@elapsed(permute_tensor!(dst, src, perm; variant = v)) for _ in 1:runs)))
+    end
+    sort!(timed; by = last)
+    PERMUTE_VARIANT[key] = first(first(timed))
+    return timed
+end
+
+export permute_tensor!
+"""
+    permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm)
+
+`dst = permutedims(src, perm)` for dense column-major arrays on the GPU (CuArrays, or contiguous
+views and reshapes of them), reading and writing contiguously (see above). `perm` is a
+permutation of `1:N`, as for `permutedims`. `variant`: of the tiled transpose (see
+PERMUTE_VARIANT; by default, as choose_permute_variant! chose for this element type,
+permutation and size, and with PERMUTE_CHOOSE[], chosen now if it has not been). With `dry = true`, launches nothing and returns what it would launch for the
+tiled transpose (kernel, tile shape), or `nothing`.
+"""
+function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
+                         variant = nothing, dry::Bool = false) where {T,N}
+    perm = Tuple(Int.(perm))
+    if variant === nothing
+        key = (T, perm, size(src))
+        if !dry && PERMUTE_CHOOSE[] && !haskey(PERMUTE_VARIANT, key) && size(dst) == ntuple(i -> size(src, perm[i]), N)
+            choose_permute_variant!(dst, src, perm)   # leaves dst permuted
+            return dst
+        end
+        variant = get(PERMUTE_VARIANT, key, PERMUTE_VARIANT_DEFAULT)
+    end
+    length(perm) == N && isperm(perm) || throw(ArgumentError("$perm is not a permutation of 1:$N"))
+    size(dst) == ntuple(i -> size(src, perm[i]), N) ||
+        throw(DimensionMismatch("dst has size $(size(dst)), not $(ntuple(i -> size(src, perm[i]), N)) = permutedims(src, $perm)"))
+    isempty(src) && return dry ? nothing : dst
+    mext, mperm = merge_permuted_modes(size(src), perm)
+    M = length(mext)
+    # one mode left: the permutation keeps the order, a copy
+    M == 1 && return dry ? nothing : copyto!(dst, src)
+    # 32-bit indices (and the grid's y and z dimensions) suffice for the TCCG operands; larger
+    # tensors use CUDA.jl's permutedims!
+    length(src) < typemax(Int32) || return dry ? nothing : permutedims!(dst, src, perm)
+    sstride = ntuple(i -> prod(mext[1:i-1]; init = 1), M)
+    dext = mext[mperm]
+    dstride_dst = ntuple(j -> prod(dext[1:j-1]; init = 1), M)
+    # dst's stride of every merged mode, in src's order of the modes
+    imperm = invperm(mperm)
+    dstride = ntuple(i -> dstride_dst[imperm[i]], M)
+    ext32 = ntuple(i -> Int32(mext[i]), M)
+    sstride32 = ntuple(i -> Int32(sstride[i]), M)
+    dstride32 = ntuple(i -> Int32(dstride[i]), M)
+    q = mperm[1]
+    if q == 1
+        dry && return nothing
+        rows = prod(mext[2:end]; init = 1)
+        per_block = PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP
+        segments = cld(mext[1], PERMUTE_SEGMENT)
+        segments <= 65535 || return permutedims!(dst, src, perm)
+        @cuda threads = (32, PERMUTE_ROWS) blocks = (cld(rows, per_block), segments) permute_rows_kernel(
+            dst, src, ext32, sstride32, dstride32, Int32(rows))
+    else
+        # dst's modes before src's stride-1 mode, taken together (permute_tiled_q_kernel), or
+        # only dst's stride-1 mode
+        qmodes = variant.qmerge ? Tuple(mperm[1:findfirst(==(1), mperm) - 1]) : (q,)
+        qext = prod(mext[m] for m in qmodes)
+        rest = prod(mext[i] for i in 1:M if i != 1 && !(i in qmodes); init = 1)
+        tx, tq = variant.shape == :square ? permute_square_tile(mext[1], qext) :
+                                            permute_tile_shape(mext[1], qext, sizeof(T))
+        tiles1 = cld(mext[1], tx)
+        tilesq = cld(qext, tq)
+        blocks = tiles1 * tilesq * rest
+        blocks < typemax(Int32) || return dry ? nothing : permutedims!(dst, src, perm)
+        two = variant.pairs && permute_pairs_eligible(dst, src, mext[1], qext)
+        kernel = two ? :pairs : length(qmodes) == 1 ? :tiled : :q
+        dry && return (kernel, qmodes, tx, tq)
+        # the modes the blocks enumerate (rest) are those `skip` does not mark; Q's extents and
+        # src strides as tuples of their own (see permute_base_masked)
+        skip = ntuple(i -> i == 1 || i in qmodes, M)
+        qexts = ntuple(k -> Int32(mext[qmodes[k]]), length(qmodes))
+        qstrides = ntuple(k -> Int32(sstride[qmodes[k]]), length(qmodes))
+        if kernel == :pairs
+            @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_pairs_kernel(
+                reinterpret(CuPtr{UInt32}, pointer(src)), reinterpret(CuPtr{UInt32}, pointer(dst)), T,
+                ext32, sstride32, dstride32, qexts, qstrides, Int32(qext), skip,
+                Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
+        elseif kernel == :tiled
+            @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_kernel(
+                dst, src, ext32, sstride32, dstride32, Int32(mext[q]), Int32(sstride[q]), skip,
+                Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
+        else
+            @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_tiled_q_kernel(
+                dst, src, ext32, sstride32, dstride32, qexts, qstrides, Int32(qext), skip,
+                Int32(tiles1), Int32(tilesq), Val(tx), Val(tq))
+        end
+    end
+    return dst
+end
