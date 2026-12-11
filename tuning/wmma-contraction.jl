@@ -363,6 +363,11 @@ function measure_permutations(problem)
 end
 
 function model_order(problem)
+    # only the current problem's order is kept (10 December 2026): kept for every problem, the
+    # orders (up to 200,000 configurations each, about 100 MB) made up most of the tuner's own
+    # memory late in a sweep (p50: 7.4 GB on hydor, 11.4 GB on ripper after about 35 TCs),
+    # which left fewer compilation workers within GK_MEMORY_LIMIT
+    filter!(kv -> first(kv) == problem.name, MODEL_ORDERS)
     get!(MODEL_ORDERS, problem.name) do
         gpu = model_gpu()
         t = @elapsed candidates = ModelOrder.ordered_candidates(
