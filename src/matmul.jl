@@ -1,5 +1,6 @@
 using GemmKernels: CTASwizzle
 using Serialization, Scratch
+import LLVM
 
 # The folder plan_matmul caches compiled kernels in: by default the "matmul_cache" scratch
 # folder of GemmKernels (shared by all its users, and never cleaned up). The tuner sets a
@@ -186,17 +187,103 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path
 
-        # compile the kernel
-        if isfile(path)
-            deserialize(path)
+        # compile the kernel (or load it, unless it lacks its launch bounds: see
+        # compile_with_bounds; such kernels may be in caches written before)
+        cached = isfile(path) ? deserialize(path) : nothing
+        if cached !== nothing && has_bounds(cached, threads, maxregs)
+            cached
         else
-            compiled = CUDA.compile(job)
+            compiled = compile_with_bounds(job, threads, maxregs)
             serialize(path, compiled)
             compiled
         end
     end
 
     return MatmulPlan(conf, job, compiled, nothing, threads, blocks, shmem, kernel, args, nothing)
+end
+
+# Launch bounds that LLVM 20 drops (9 December 2026). The kernel's maximum number of threads
+# (and, with `maxregs`, its register limit) reach ptxas as `.maxntid` (`.maxnreg`) directives,
+# which the NVPTX back end of LLVM 20 takes from the module's `nvvm.annotations` through a cache
+# keyed by the address of the LLVM module. Entries of modules that were freed stay in that cache,
+# so a kernel module that is allocated at the address of an earlier module can see that module's
+# (usually empty) entry instead of its own annotations: its PTX then has no `.maxntid`, and ptxas
+# allocates registers without the bound. In a process that compiles many kernels, as the tuner's
+# workers do, this hit some kernels and not others: TCCG TC21's best configuration on the RTX
+# 4070 came out with 134 registers in one run (one block per SM, 6145 μs) and 128 in another
+# (5059 μs), and a 1024-thread kernel needed more registers than such a block can have, so it
+# could not be launched ("at most 896 threads"). (LLVM 21 reads the bounds from function
+# attributes instead.)
+#
+# So each compiled kernel is checked for its bounds in the machine code (the EIATTR_MAX_THREADS
+# and EIATTR_MAXREG_COUNT attributes), and compiled again if they are missing or wrong, after
+# taking a few freed module-sized blocks of memory out of circulation (LLVM modules that are kept
+# alive), so that the new module is allocated elsewhere.
+const LAUNCH_BOUNDS_ATTEMPTS = 5
+const PINNED_LLVM_MODULES = Ptr{Cvoid}[]
+# how many kernels were compiled again for their launch bounds in this process
+const LAUNCH_BOUNDS_RETRIES = Ref(0)
+
+# The attributes of the kernel in a cubin (ELF), from its `.nv.info.<kernel>` section: the
+# maximum number of threads (EIATTR_MAX_THREADS, 0x05: x, y, z) and the register limit
+# (EIATTR_MAXREG_COUNT, 0x1b). `nothing` where the attribute is absent.
+function cubin_bounds(image::Vector{UInt8})
+    max_threads = nothing; maxreg = nothing
+    length(image) > 0x40 && image[1:4] == UInt8[0x7f, 0x45, 0x4c, 0x46] || return (; max_threads, maxreg)
+    u16(o) = Int(image[o + 1]) | Int(image[o + 2]) << 8
+    u32(o) = u16(o) | u16(o + 2) << 16
+    u64(o) = u32(o) | u32(o + 4) << 32
+    shoff = u64(0x28); shentsize = u16(0x3a); shnum = u16(0x3c); shstrndx = u16(0x3e)
+    section(i) = (name = u32(shoff + i * shentsize), offset = u64(shoff + i * shentsize + 0x18),
+                  size = u64(shoff + i * shentsize + 0x20))
+    strtab = section(shstrndx).offset
+    function name(n)
+        stop = findnext(==(0x00), image, strtab + n + 1)
+        String(image[strtab + n + 1 : stop - 1])
+    end
+    for i in 0 : shnum - 1
+        sec = section(i)
+        startswith(name(sec.name), ".nv.info.") || continue
+        o, stop = sec.offset, sec.offset + sec.size
+        while o < stop
+            fmt, attr = image[o + 1], image[o + 2]
+            if fmt == 0x04                      # EIFMT_SVAL: a 16-bit size, then the value
+                size = u16(o + 2)
+                attr == 0x05 && size >= 12 && (max_threads = (u32(o + 4), u32(o + 8), u32(o + 12)))
+                o += 4 + size
+            elseif fmt == 0x03                  # EIFMT_HVAL: a 16-bit value
+                attr == 0x1b && (maxreg = u16(o + 2))
+                o += 4
+            elseif fmt == 0x01 || fmt == 0x02   # EIFMT_NVAL, EIFMT_BVAL
+                o += 4
+            else
+                break
+            end
+        end
+    end
+    return (; max_threads, maxreg)
+end
+
+has_bounds(compiled, threads, maxregs) =
+    let b = cubin_bounds(compiled.image)
+        b.max_threads == (threads, 1, 1) && (maxregs === nothing || b.maxreg == maxregs)
+    end
+
+function compile_with_bounds(job, threads, maxregs)
+    compiled = CUDA.compile(job)
+    for attempt in 2 : LAUNCH_BOUNDS_ATTEMPTS
+        has_bounds(compiled, threads, maxregs) && return compiled
+        LAUNCH_BOUNDS_RETRIES[] += 1
+        @info "Kernel compiled without its launch bounds ($(cubin_bounds(compiled.image))): compiling it again (attempt $attempt)"
+        ctx = LLVM.API.LLVMContextCreate()
+        for _ in 1:32
+            push!(PINNED_LLVM_MODULES, LLVM.API.LLVMModuleCreateWithNameInContext("pinned", ctx))
+        end
+        compiled = CUDA.compile(job)
+    end
+    has_bounds(compiled, threads, maxregs) ||
+        @warn "Kernel compiled without its launch bounds after $LAUNCH_BOUNDS_ATTEMPTS attempts: $(cubin_bounds(compiled.image)), expected $threads threads$(maxregs === nothing ? "" : " and $maxregs registers")"
+    return compiled
 end
 
 function matmul(plan::MatmulPlan, a, b, c, d)
