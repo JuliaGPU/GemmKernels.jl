@@ -1,4 +1,5 @@
-# Sustained throughput under the GPU's power limit, against cuTENSOR.
+# Sustained throughput under the GPU's power limit, against cuTENSOR (tuning/p35-sustained.sh runs
+# it on a GPU machine).
 #
 # The tuner measures peak speed: locked clocks, a pause before every run, runs only while the GPU
 # does not throttle (wait_if_throttling), and the minimum of several runs. Under a long load the

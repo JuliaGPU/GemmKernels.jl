@@ -23,7 +23,9 @@
 # strings as in the tuner, e.g. pipelined,pipelined_async_3) profiles the configuration with
 # each of those kernels instead of its own, in the same combinations. GK_PROFILE_PADDING (e.g.
 # default,auto) profiles it with each padding of the shared tiles of A and B
-# (Tensors.SHARED_PADDING), in ranges "TC<n> ours ... auto" etc.
+# (Tensors.SHARED_PADDING), in ranges "TC<n> ours ... auto" etc. GK_PROFILE_OPERATORS (wmma, mma)
+# profiles it with the WMMA operator as tuned and with mma.sync (Operator.MMAOp, 16 x 8 x 16), in
+# ranges "TC<n> ours ... wmma" and "... mma".
 #
 # Nsight Compute locks the clocks to the base clock by default (--clock-control base), so
 # the kernel durations it reports are not those of the tuner.
@@ -50,6 +52,7 @@ const INDEXINGS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_IND
 const EDGES = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_EDGE", ""), ','))))
 const KERNELS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_KERNELS", ""), ','))))
 const PADDINGS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_PADDING", ""), ','))))
+const OPERATORS = filter(!isempty, String.(strip.(split(get(ENV, "GK_PROFILE_OPERATORS", ""), ','))))
 
 function profile_tc(tc, problem, config)
     data = allocate_data(problem)
@@ -68,8 +71,10 @@ function profile_tc(tc, problem, config)
     for indexing in (isempty(INDEXINGS) ? [nothing] : INDEXINGS),
         edge in (isempty(EDGES) ? [nothing] : EDGES),
         kernel in (isempty(KERNELS) ? [nothing] : KERNELS),
-        padding in (isempty(PADDINGS) ? [nothing] : PADDINGS)
+        padding in (isempty(PADDINGS) ? [nothing] : PADDINGS),
+        operator in (isempty(OPERATORS) ? [nothing] : OPERATORS)
         variant = config
+        operator == "mma" && (variant = merge(variant, (; OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 16)))
         kernel === nothing || (variant = merge(variant, (; kernel_str = kernel)))
         indexing === nothing || (variant = merge(variant, (; INDEXING = indexing)))
         edge === nothing || (variant = merge(variant, (; EDGE = edge)))
@@ -84,7 +89,7 @@ function profile_tc(tc, problem, config)
         initialize_data(problem, data...; params...)
         valid &= verify(problem, reference, adapt(Array, execute(problem, data...; args...)))
         synchronize()
-        label = join(filter(!isnothing, ["TC$tc ours", kernel, indexing, edge, padding]), ' ')
+        label = join(filter(!isnothing, ["TC$tc ours", kernel, indexing, edge, padding, operator]), ' ')
         CUDA.@profile external=true NVTX.@range label execute(problem, data...; args...)
     end
     CUDA.@profile external=true NVTX.@range "TC$tc cutensor" execute_baseline(problem, data...; baseline_args...)

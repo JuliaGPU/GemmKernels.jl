@@ -1,5 +1,5 @@
 # Tests of the kernels' flexibility with element-wise operations, and with another semiring,
-# against cuTENSOR:
+# against cuTENSOR (tuning/p34-elementwise.sh runs them on a GPU machine):
 #
 #   A. Fusion: every TCCG contraction with the best configuration of a sweep, without an
 #      operation, with ReLU and with Leaky ReLU on A, B and D. Our kernels apply them as they go;
