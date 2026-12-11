@@ -492,6 +492,11 @@ const BENCHMARK_SAMPLES = 5
 const PHASE3_LOG = get(ENV, "GK_PHASE3_LOG", "")
 # see benchmark_problem
 const PHASE3_DROP = parse(Float64, get(ENV, "GK_PHASE3_DROP", "2"))
+# see benchmark_problem: rounds, the profile (as GK_MACHINE_PROFILE names one), the log
+const PHASE3_CONFIRM = parse(Int, get(ENV, "GK_PHASE3_CONFIRM", "0"))
+const PHASE3_CONFIRM_PROFILE = PHASE3_CONFIRM > 0 ? machine_profile(get(ENV, "GK_PHASE3_CONFIRM_PROFILE", "none")) :
+                                                     Dict{String, String}()
+const PHASE3_CONFIRM_LOG = get(ENV, "GK_PHASE3_CONFIRM_LOG", "")
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
@@ -1177,8 +1182,9 @@ function phase3_direct(config)
     indexing == "lean32" || return [own]
     return [own, own == "on" ? "off" : "on"]
 end
-# With GK_MAXREGS_TUNE, also with each of its register limits (12 December 2026): the
-# configuration's own (its MAXREGS, or none: "") and those limits that let more of its thread
+# With GK_MAXREGS_TUNE, also with each of its register limits (12 December 2026), for the
+# kernels GK_MAXREGS_KERNELS names (all by default): the configuration's own (its MAXREGS, or
+# none: "") and those limits that let more of its thread
 # blocks share an SM than 255 registers would, as registers alone decide (64K per SM; of the
 # limits that allow as many blocks, the largest). benchmark_problem drops a limited variant
 # whose kernel without the limit uses no more registers; phase 3 keeps the fastest (MAXREGS).
@@ -1186,6 +1192,7 @@ function phase3_maxregs(config)
     own = maxregs_of(config)
     own_str = own === nothing ? "" : string(own)
     isempty(MAXREGS_TUNE) && return [own_str]
+    isempty(MAXREGS_KERNELS) || any(k -> startswith(config.kernel_str, k), MAXREGS_KERNELS) || return [own_str]
     threads = 32 * config.WARPS_M * config.WARPS_N
     # (registers are allocated 8 at a time; the thread count alone limits them to 64K/threads)
     blocks(r) = 65536 ÷ (cld(min(r, 65536 ÷ threads ÷ 8 * 8), 8) * 8 * threads)
@@ -1429,6 +1436,51 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         end
     end
     isempty(dropped) || println("Phase 3: $(length(dropped)) variants more than $(PHASE3_DROP) times as slow as the fastest timed once")
+
+    # GK_PHASE3_CONFIRM=N (11 December 2026; default 0, none): the fastest of our variants, the
+    # fastest without any of the options (SHARED default, DIRECT off, no register limit) and,
+    # with GK_PHASE3_CONFIRM_PROFILE=auto or a file, the fastest a machine profile allows, timed
+    # again, N rounds interleaved: what the options gain without picking the fastest of many
+    # noisy times (each a minimum of a few). Into GK_PHASE3_CONFIRM_LOG (a CSV), one row each.
+    if PHASE3_CONFIRM > 0
+        ours = [v for v in variants if v.kind == :ours && !isempty(v.times)]
+        fastest_of = vs -> isempty(vs) ? nothing : vs[argmin([minimum(v.times) for v in vs])]
+        is_plain = v -> effective_shared(v.config) == "default" && effective_direct(v.config) == "off" &&
+                      maxregs_of(v.config) === nothing
+        picks = Any[("all", fastest_of(ours)), ("plain", fastest_of(filter(is_plain, ours)))]
+        isempty(PHASE3_CONFIRM_PROFILE) ||
+            push!(picks, ("profile", fastest_of(filter(v -> profile_allows(PHASE3_CONFIRM_PROFILE, v.config), ours))))
+        distinct = []
+        for (_, v) in picks
+            v === nothing || any(x -> x === v, distinct) || push!(distinct, v)
+        end
+        fresh = [Float64[] for _ in distinct]
+        for r in 1:PHASE3_CONFIRM, j in 0:length(distinct)-1
+            k = mod1(r + j, length(distinct))
+            pause = benchmark_pause(fresh[k])
+            pause > 0 && sleep(pause)
+            wait_if_throttling()
+            prof = CUDA.@profile concurrent=false distinct[k].run()
+            push!(fresh[k], device_time(prof))
+        end
+        if !isempty(PHASE3_CONFIRM_LOG)
+            open(PHASE3_CONFIRM_LOG, "a") do io
+                filesize(PHASE3_CONFIRM_LOG) == 0 &&
+                    println(io, "problem_idx,name,pick,variant,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SHARED,DIRECT,MAXREGS,ALPHA,COPIES,",
+                                "phase3_min_us,confirm_min_us,confirm_median_us,samples")
+                for (pick, v) in picks
+                    v === nothing && continue
+                    k = findfirst(x -> x === v, distinct)
+                    c = v.config
+                    us = t -> round(1e6 * t; digits = 2)
+                    println(io, join((problem_idx, problem.name, pick, k, c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K,
+                                      c.WARPS_M, c.WARPS_N, effective_shared(c), effective_direct(c),
+                                      something(maxregs_of(c), ""), v.alpha, v.copies, us(minimum(v.times)),
+                                      us(minimum(fresh[k])), us(median(fresh[k])), length(fresh[k])), ","))
+                end
+            end
+        end
+    end
 
     # GK_PHASE3_LOG=<file.csv>: every variant phase 3 timed, with its best time (10 December
     # 2026: with GK_TILE_LOOPS=tunable, both forms of the tile loops of every candidate)
