@@ -24,7 +24,8 @@ end
 
 export createGETTContractionPlan
 function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol=:default,
-                                   edge::Symbol=:pad, fuseModes::Bool=GETTLayout.FUSE_MODES[])
+                                   edge::Symbol=:pad, fuseModes::Bool=GETTLayout.FUSE_MODES[],
+                                   directPointers::Bool=Layout.direct_pointers())
     # Get the modes from the contraction descriptor.
     modeA, modeB, modeC, modeD = desc.modeA, desc.modeB, desc.modeC, desc.modeD
 
@@ -301,17 +302,19 @@ function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
                                     isColMajorA, isLoadStridedA, strideOverA; indexing,
-                                    bounds = boundsA, kmask = kmaskA, fuse = fuseModes)
+                                    bounds = boundsA, kmask = kmaskA, fuse = fuseModes,
+                                    direct = directPointers)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
                                     isColMajorB, isLoadStridedB, strideOverB; indexing,
-                                    bounds = boundsB, kmask = kmaskB, fuse = fuseModes)
+                                    bounds = boundsB, kmask = kmaskB, fuse = fuseModes,
+                                    direct = directPointers)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
                                     isColMajorD, isStoreStridedD, strideOverD; indexing,
-                                    bounds = boundsD, fuse = fuseModes)
+                                    bounds = boundsD, fuse = fuseModes, direct = directPointers)
 
     return (
         gemmShape,
@@ -394,7 +397,8 @@ end
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
                          α, β; indexing::Symbol=:default, edge::Symbol=:pad,
-                         sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
+                         sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[],
+                         directPointers::Bool=Layout.direct_pointers())
     check_gett_support(desc, β)
 
     (
@@ -403,7 +407,7 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         TensorLayoutB, isColMajorB,
         TensorLayoutC,
         TensorLayoutD, isColMajorD
-    ) = createGETTContractionPlan(desc; indexing, edge, fuseModes)
+    ) = createGETTContractionPlan(desc; indexing, edge, fuseModes, directPointers)
 
     SharedLayoutA = shared_layout(isColMajorA ? Layout.UnsafeAlignedColMajor : Layout.UnsafeAlignedRowMajor,
                                   blockShape, isColMajorA ? :M : :K, desc.descA.dataType, sharedPadding, operator)

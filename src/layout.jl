@@ -66,6 +66,20 @@ Base.@propagate_inbounds @inline @generated function vstorea!(::Type{Vec{N, T}},
     return ex
 end
 
+# Direct pointers for the GETT layouts' vector accesses (11 December 2026). vloada and
+# vstorea! take a 1-based element index i and load vector (i - 1) ÷ N + 1 in signed Int
+# arithmetic; where LLVM cannot prove i >= 1 (as for the lean GETT layouts' offsets, computed in
+# UInt32), that division takes a sign correction and the address 64-bit arithmetic (in TCCG
+# TC27's best kernel on an RTX 4070, IADD3 with carry, IMAD.X, LEA.HI and SHF.L.U64.HI for one of
+# its two global loads per K-step). With direct pointers, the lean GETT layouts pass the
+# address itself (their 0-based offset in UInt32, times the element size) instead. A parameter of
+# those layouts (createGETTLayout's `direct`, ContractionPlan's `directPointers`, so per plan and
+# part of the kernel cache's key through the layout types); direct_pointers() is its default,
+# set with set_direct_pointers! (12 December 2026: was a global switch of the device code).
+const DIRECT_POINTERS = Ref(false)
+direct_pointers() = DIRECT_POINTERS[]
+set_direct_pointers!(on::Bool) = (DIRECT_POINTERS[] = on)
+
 # -----------
 # Layout base
 # -----------
@@ -105,6 +119,7 @@ end
 # (also without the logical size, as the epilogues and the copies of C call load: a padded C or D)
 @inline Base.@propagate_inbounds load(::Type{<:Padded{L, P}}, workspace, tile::Tile) where {L, P} = load(L, workspace, tile)
 @inline Base.@propagate_inbounds store!(::Type{<:Padded{L, P}}, workspace, value, tile::Tile) where {L, P} = store!(L, workspace, value, tile::Tile)
+
 
 # --------
 # ColMajor

@@ -329,29 +329,36 @@ end
 # stay the default, as the generated code is sensitive to such changes: on an RTX 6000 Ada,
 # these made 8 of 9 TCCG contractions 2-27% faster but one 7% slower, so the tuner chooses.
 # (Unsigned 64-bit arithmetic was tried too: it was erratic, up to 25x slower.)
+# `direct`: whether loads, stores and tile pointers use lean_pointer (Layout.direct_pointers).
 abstract type GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                     isLoadOrStoreStrided, strideOverExtent
+                                     isLoadOrStoreStrided, strideOverExtent, direct
                                     } <: Layout.UnsafeAlignedColMajor{T} end
 
 abstract type GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                     isLoadOrStoreStrided, strideOverExtent
+                                     isLoadOrStoreStrided, strideOverExtent, direct
                                     } <: Layout.UnsafeAlignedRowMajor{T} end
 
 const GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
                      isLoadOrStoreStrided, strideOverExtent} = Union{
-    Type{GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                isLoadOrStoreStrided, strideOverExtent}},
-    Type{GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                isLoadOrStoreStrided, strideOverExtent}}}
+    Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                  isLoadOrStoreStrided, strideOverExtent}},
+    Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
+                                  isLoadOrStoreStrided, strideOverExtent}}}
 
-# The 1-based element offset of logical position (G1, G2), as straight-line code in IT.
+lean_direct(::Type{<:GETTLayoutLeanColMajor{T, IT, d1, m1, s1, d2, m2, s2, st, soe, direct}}) where
+    {T, IT, d1, m1, s1, d2, m2, s2, st, soe, direct} = direct
+lean_direct(::Type{<:GETTLayoutLeanRowMajor{T, IT, d1, m1, s1, d2, m2, s2, st, soe, direct}}) where
+    {T, IT, d1, m1, s1, d2, m2, s2, st, soe, direct} = direct
+
+# The 1-based element offset of logical position (G1, G2), as straight-line code in IT (with
+# `base` zero: the 0-based offset, in IT).
 @generated function lean_offset(::Type{IT}, G1, G2, ::Val{divT1}, ::Val{modT1}, ::Val{strides1},
-                                ::Val{divT2}, ::Val{modT2}, ::Val{strides2}) where
-                                {IT, divT1, modT1, strides1, divT2, modT2, strides2}
+                                ::Val{divT2}, ::Val{modT2}, ::Val{strides2}, ::Val{base} = Val(1)) where
+                                {IT, divT1, modT1, strides1, divT2, modT2, strides2, base}
     ex = quote
         g1 = G1 % $IT
         g2 = G2 % $IT
-        offset = one($IT)
+        offset = $(IT(base))
     end
     for (g, divT, modT, strides) in ((:g1, divT1, modT1, strides1), (:g2, divT2, modT2, strides2))
         n = length(divT)
@@ -362,7 +369,7 @@ const GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
             push!(ex.args, :(offset += $term))
         end
     end
-    push!(ex.args, :(return Int(offset)))
+    push!(ex.args, base == 1 ? :(return Int(offset)) : :(return offset))
     return ex
 end
 
@@ -371,6 +378,48 @@ end
     lean_offset(IT, tile.index[1], tile.index[2],
                 Val(divT1), Val(modT1), Val(strides1), Val(divT2), Val(modT2), Val(strides2))
 
+# The address of logical position (G1, G2) (Layout.direct_pointers): the workspace's plus, per
+# dimension, its offset in bytes, added to the 64-bit address on its own. A dimension with one
+# mode adds G times the stride, in Int: LLVM then turns the address of each K-step into an
+# increment of the previous one. A dimension with several modes adds its offset as lean_offset
+# computes it, in IT (non-negative), widened once and times the element size. Offline, for
+# sm_89 (TCCG TC20's best configuration on an RTX 4070 and TC20-30's layouts with it), the main
+# loops became 13-24% shorter; adding the whole offset in IT at once instead left a plain GEMM's
+# K-steps widened each time (its main loop 8-17% longer), and adding each mode's term to the
+# 64-bit address on its own made the TCs' loops 6-12% longer than this, with more spills.
+@generated function lean_pointer(::Type{IT}, ::Type{T}, ptr, G1, G2, ::Val{divT1}, ::Val{modT1}, ::Val{strides1},
+                                 ::Val{divT2}, ::Val{modT2}, ::Val{strides2}) where
+                                 {IT, T, divT1, modT1, strides1, divT2, modT2, strides2}
+    ex = quote
+        $(Expr(:meta, :inline))
+        p = ptr
+    end
+    for (G, divT, modT, strides) in ((:G1, divT1, modT1, strides1), (:G2, divT2, modT2, strides2))
+        n = length(divT)
+        if n == 1 && divT[1] == 1
+            push!(ex.args, :(p += $G * $(strides[1] * sizeof(T))))
+            continue
+        end
+        g, o = gensym(:g), gensym(:o)
+        push!(ex.args, :($g = $G % $IT))
+        push!(ex.args, :($o = zero($IT)))
+        for i in 1:n
+            q = divT[i] == 1 ? g : :(div($g, $(IT(divT[i]))))
+            t = i == n ? q : :(rem($q, $(IT(modT[i]))))
+            term = strides[i] == 1 ? t : :($t * $(IT(strides[i])))
+            push!(ex.args, :($o += $term))
+        end
+        push!(ex.args, :(p += Int($o) * $(sizeof(T))))
+    end
+    push!(ex.args, :(return p))
+    return ex
+end
+
+@inline lean_pointer(::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2},
+                     workspace, tile) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    lean_pointer(IT, T, pointer(workspace), tile.index[1], tile.index[2],
+                 Val(divT1), Val(modT1), Val(strides1), Val(divT2), Val(modT2), Val(strides2))
+
 Base.@propagate_inbounds @inline function Layout.load(
         L::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
                           isLoadOrStoreStrided, strideOverExtent},
@@ -378,6 +427,9 @@ Base.@propagate_inbounds @inline function Layout.load(
     ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
              isLoadOrStoreStrided, strideOverExtent, size}
     NUMEL = size[1] * size[2]
+    if isLoadOrStoreStrided == false && lean_direct(L)
+        return Layout.vloada(Layout.Vec{NUMEL, T}, lean_pointer(L, workspace, tile))
+    end
     offset = lean_offset(L, tile)
     if (isLoadOrStoreStrided == false)
         return Layout.vloada(Layout.Vec{NUMEL, T}, pointer(workspace), offset)
@@ -393,6 +445,9 @@ Base.@propagate_inbounds @inline function Layout.store!(
     ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
              isLoadOrStoreStrided, strideOverExtent, size}
     NUMEL = size[1] * size[2]
+    if isLoadOrStoreStrided == false && lean_direct(L)
+        return Layout.vstorea!(Layout.Vec{NUMEL, T}, lean_pointer(L, workspace, tile), value)
+    end
     offset = lean_offset(L, tile)
     if (isLoadOrStoreStrided == false)
         return Layout.vstorea!(Layout.Vec{NUMEL, T}, pointer(workspace), value, offset)
@@ -414,7 +469,8 @@ Base.@propagate_inbounds @inline Layout.tile_pointer(
         workspace, tile::Tile
     ) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2,
              isLoadOrStoreStrided, strideOverExtent} =
-    pointer(workspace) + (lean_offset(L, tile) - 1) * sizeof(T)
+    lean_direct(L) ? lean_pointer(L, workspace, tile) :
+                               pointer(workspace) + (lean_offset(L, tile) - 1) * sizeof(T)
 
 # Partial edge tiles (opt-in, see `createGETTLayout`'s `bounds`). The layouts above require
 # the GEMM dimensions to be multiples of the block shape, so the tensors are padded: whole
@@ -623,6 +679,7 @@ function createGETTLayout(
     bounds::Tuple{Int, Int} = (0, 0),
     kmask::Tuple{Int, Int} = (0, 0),     # (dimension of K, 1 or 2; K), or (0, 0): see GETTLayoutKMasked
     fuse::Bool = FUSE_MODES[],           # fuse consecutive modes (see fused_runs)
+    direct::Bool = Layout.direct_pointers(),  # lean layouts: direct pointers (see lean_pointer)
 )
     (
         divT1, divT2,
@@ -645,10 +702,10 @@ function createGETTLayout(
         IT = UInt32
         if (isColMajor == true)
             GETTLayoutLeanColMajor{DT, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                   isLoadOrStoreStrided, strideOverExtent}
+                                   isLoadOrStoreStrided, strideOverExtent, direct}
         else
             GETTLayoutLeanRowMajor{DT, IT, divT1, modT1, strides1, divT2, modT2, strides2,
-                                   isLoadOrStoreStrided, strideOverExtent}
+                                   isLoadOrStoreStrided, strideOverExtent, direct}
         end
     end
 

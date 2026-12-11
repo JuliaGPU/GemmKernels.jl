@@ -85,7 +85,8 @@ mutable struct ContractionPlan
                              kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
                              edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
                              alphaPlacement::Symbol=ALPHA_PLACEMENT[],
-                             sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
+                             sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[],
+                             directPointers::Bool=Layout.direct_pointers())
         alphaPlacement in (:fragments, :accumulators) ||
             throw(ArgumentError("alphaPlacement must be :fragments or :accumulators, not :$alphaPlacement"))
         permA, permB = nothing, nothing
@@ -100,7 +101,7 @@ mutable struct ContractionPlan
         if algo == ALGO_GETT || algo == ALGO_TGETT
             algorithmPlan =
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
-                                indexing, edge, sharedPadding, fuseModes)
+                                indexing, edge, sharedPadding, fuseModes, directPointers)
 
             unaryOpA = desc.descA.unaryOp
             unaryOpB = desc.descB.unaryOp
@@ -166,7 +167,8 @@ mutable struct ContractionPlan
         permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
         alphaPlacement::Symbol=ALPHA_PLACEMENT[],
         sharedPadding::Symbol=SHARED_PADDING[],
-        fuseModes::Bool=GETTLayout.FUSE_MODES[]
+        fuseModes::Bool=GETTLayout.FUSE_MODES[],
+        directPointers::Bool=Layout.direct_pointers()
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -178,7 +180,7 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               permute, alphaPlacement, sharedPadding, fuseModes)
+                               permute, alphaPlacement, sharedPadding, fuseModes, directPointers)
     end
 end
 

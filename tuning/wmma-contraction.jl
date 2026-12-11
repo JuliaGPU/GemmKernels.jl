@@ -964,9 +964,14 @@ function create_params(row)
     # or by a script that compares paddings)
     SHARED = SHARED_PADDING_MODE === :tunable ? shared_of(row) : nothing
 
+    # direct pointers (see DIRECT_POINTERS_MODE), per configuration only when tunable: the
+    # DIRECT column where there is one (phase 3), else the sweep's; otherwise nothing, i.e.
+    # Layout.direct_pointers() (as set below)
+    DIRECT = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : nothing
+
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED)
+       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED, DIRECT)
 end
 
 # Counted tile loops (10 December 2026; see GemmKernels.Tiling.tile_loop_mode). GK_TILE_LOOPS:
@@ -1006,6 +1011,29 @@ const SHARED_PADDING_TUNE = let v = String.(split(get(ENV, "GK_SHARED_PADDING_TU
     v
 end
 GemmKernels.Tensors.SHARED_PADDING[] = SHARED_PADDING_MODE === :tunable ? Symbol(SHARED_PADDING_SWEEP) : SHARED_PADDING_MODE
+# Direct pointers for the lean GETT layouts' vector accesses (11 December 2026; see
+# GemmKernels.Layout.direct_pointers): GK_DIRECT_POINTERS off (or 0, the default), on (or 1), or
+# tunable (12 December 2026): as each configuration says (its DIRECT); the sweep's configurations
+# GK_DIRECT_POINTERS_SWEEP's (default off), and phase 3 times every candidate with lean32
+# indexing both ways and keeps the faster (DIRECT; tune.jl's phase3_direct). On p50's best
+# configurations (p57), on was 0.1% slower in geomean on an RTX 2080 Ti and 2.7% slower on an
+# RTX 4070 (TC22-27 crossed 128 registers), the faster of both per TC 0.3% faster than off on
+# both. Every process that compiles kernels sets the default when it loads this file.
+const DIRECT_POINTERS_MODE = let v = get(ENV, "GK_DIRECT_POINTERS", "off")
+    v = v == "1" ? "on" : v == "0" ? "off" : v
+    v in ("off", "on", "tunable") || error("GK_DIRECT_POINTERS must be off, on or tunable, not $v")
+    Symbol(v)
+end
+const DIRECT_POINTERS_SWEEP = let v = get(ENV, "GK_DIRECT_POINTERS_SWEEP", "off")
+    v in ("off", "on") || error("GK_DIRECT_POINTERS_SWEEP must be off or on, not $v")
+    v
+end
+GemmKernels.Layout.set_direct_pointers!(DIRECT_POINTERS_MODE === :tunable ? DIRECT_POINTERS_SWEEP == "on" :
+                                        DIRECT_POINTERS_MODE === :on)
+# a configuration's direct pointers: its DIRECT column where there is one, else the sweep's
+direct_of(row) = hasproperty(row, :DIRECT) && !ismissing(row.DIRECT) && !isempty(row.DIRECT) ? String(row.DIRECT) : DIRECT_POINTERS_SWEEP
+# the direct pointers a configuration's kernels get (only the lean layouts have them)
+effective_direct(row) = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : string(DIRECT_POINTERS_MODE)
 # a configuration's shared layout: its SHARED column where there is one, else the sweep's
 shared_of(row) = hasproperty(row, :SHARED) && !ismissing(row.SHARED) && !isempty(row.SHARED) ? String(row.SHARED) : SHARED_PADDING_SWEEP
 # the shared layout a configuration's kernels get
@@ -1218,7 +1246,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS, :SHARED]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS, :SHARED, :DIRECT]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl
