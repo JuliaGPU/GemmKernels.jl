@@ -30,7 +30,7 @@
 # Nsight Compute locks the clocks to the base clock by default (--clock-control base), so
 # the kernel durations it reports are not those of the tuner.
 
-using CUDA, GemmKernels, DataFrames, Adapt
+using CUDA, GemmKernels, DataFrames, Adapt, JSON
 import Arrow
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
@@ -79,13 +79,19 @@ function profile_tc(tc, problem, config)
         indexing === nothing || (variant = merge(variant, (; INDEXING = indexing)))
         edge === nothing || (variant = merge(variant, (; EDGE = edge)))
         params = create_params(variant)
-        GemmKernels.Tensors.SHARED_PADDING[] = padding === nothing ? :default : Symbol(padding)
+        GemmKernels.Tensors.SHARED_PADDING[] = padding === nothing ? SHARED_PADDING_MODE : Symbol(padding)
         args = try
             prepare(problem, data...; params...)
+        catch err
+            # (11 December 2026) a kernel of GK_PROFILE_KERNELS may not fit the configuration
+            err isa GemmKernels.ConfigError || rethrow()
+            println("TC$tc $(join(filter(!isnothing, [kernel, indexing, edge, padding, operator]), ' ')): rejected: $(sprint(showerror, err))")
+            nothing
         finally
             GemmKernels.Tensors.OVERRIDE_do_override = false
-            GemmKernels.Tensors.SHARED_PADDING[] = :default
+            GemmKernels.Tensors.SHARED_PADDING[] = SHARED_PADDING_MODE   # (GK_SHARED_PADDING)
         end
+        args === nothing && continue
         initialize_data(problem, data...; params...)
         valid &= verify(problem, reference, adapt(Array, execute(problem, data...; args...)))
         synchronize()
@@ -99,10 +105,22 @@ function profile_tc(tc, problem, config)
     return valid
 end
 
+# (11 December 2026) A contraction beyond the TCCG ones in GK_SUITE (e.g. tuning/layout-suite.jl's)
+# may name a "source" TCCG contraction, whose best configuration it takes, with the overrides of
+# its "layout" (PERM_M, PERM_N, PERM_K, is_A_col_major, is_B_col_major, PERMUTE), as
+# try-variants.jl's set bk does.
+const SUITE = haskey(ENV, "GK_SUITE") ? JSON.parsefile(ENV["GK_SUITE"]) : nothing
+source_entry(tc) = (SUITE !== nothing && tc <= length(SUITE) && haskey(SUITE[tc], "source")) ? SUITE[tc] : nothing
+
 manifest = []
-for (tc, problem) in enumerate(generate_problems())
+const PROBLEMS = generate_problems()
+for (tc, problem) in enumerate(PROBLEMS)
     tc in selected || continue
-    config = best_config(configs, problem.name)
+    entry = source_entry(tc)
+    config = best_config(configs, entry === nothing ? problem.name : PROBLEMS[entry["source"]].name)
+    if config !== nothing && entry !== nothing
+        config = merge(config, (; (Symbol(k) => (v isa AbstractVector ? Int.(v) : v) for (k, v) in entry["layout"])...))
+    end
     if config === nothing
         @warn "TC$tc ($(problem.name)): no configuration in $(ARGS[1]); skipped"
         continue
