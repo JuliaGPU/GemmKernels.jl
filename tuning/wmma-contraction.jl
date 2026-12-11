@@ -958,9 +958,15 @@ function create_params(row)
     # (see TILE_LOOPS): the LOOPS column where there is one (phase 3), else TILE_LOOPS_SWEEP
     LOOPS = loops_of(row)
 
+    # the shared layout of A and B, per configuration only when GK_SHARED_PADDING=tunable (see
+    # SHARED_PADDING_MODE): the SHARED column where there is one (phase 3), else the sweep's
+    # (GK_SHARED_PADDING_SWEEP); otherwise nothing, i.e. Tensors.SHARED_PADDING[] (as set below,
+    # or by a script that compares paddings)
+    SHARED = SHARED_PADDING_MODE === :tunable ? shared_of(row) : nothing
+
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS)
+       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED)
 end
 
 # Counted tile loops (10 December 2026; see GemmKernels.Tiling.tile_loop_mode). GK_TILE_LOOPS:
@@ -975,6 +981,35 @@ const TILE_LOOPS = let v = get(ENV, "GK_TILE_LOOPS", get(ENV, "GK_COUNTED_TILE_L
     Symbol(v)
 end
 GemmKernels.Tiling.set_tile_loop_mode!(TILE_LOOPS)
+# The shared layout of A and B (11 December 2026; Tensors.SHARED_PADDING): GK_SHARED_PADDING
+# default (16 bytes of padding per column), auto (none for columns of 16, 32 or 64 bytes),
+# swizzle (the tiles contiguous along K unpadded, their 16-byte chunks permuted within 128-byte
+# lines: no bank conflicts; the others padded) or swizzle_all (all of them swizzled); the
+# swizzles with the mma operator only, the default padding otherwise. Or tunable: as each
+# configuration says (its SHARED); the sweep's configurations GK_SHARED_PADDING_SWEEP's (default
+# default), and phase 3 times every candidate with each of GK_SHARED_PADDING_TUNE's (default
+# default,swizzle) and keeps the fastest (SHARED). On p50's best configurations (p55), swizzle
+# was 0.3% faster in geomean on an RTX 2080 Ti (5 TCs 2-5% faster, none 2% slower) and 0.3%
+# slower on an RTX 4070; the faster of default and swizzle per TC 0.5% and 0.1% faster than
+# default. Every process that compiles kernels sets it when it loads this file.
+const SHARED_PADDING_VALUES = ("default", "auto", "swizzle", "swizzle_all")
+const SHARED_PADDING_MODE = let v = get(ENV, "GK_SHARED_PADDING", "default")
+    v in (SHARED_PADDING_VALUES..., "tunable") || error("GK_SHARED_PADDING must be default, auto, swizzle, swizzle_all or tunable, not $v")
+    Symbol(v)
+end
+const SHARED_PADDING_SWEEP = let v = get(ENV, "GK_SHARED_PADDING_SWEEP", "default")
+    v in SHARED_PADDING_VALUES || error("GK_SHARED_PADDING_SWEEP must be one of $(join(SHARED_PADDING_VALUES, ", ")), not $v")
+    v
+end
+const SHARED_PADDING_TUNE = let v = String.(split(get(ENV, "GK_SHARED_PADDING_TUNE", "default,swizzle"), ','))
+    all(in(SHARED_PADDING_VALUES), v) || error("GK_SHARED_PADDING_TUNE must list values of $(join(SHARED_PADDING_VALUES, ", ")), not $(join(v, ','))")
+    v
+end
+GemmKernels.Tensors.SHARED_PADDING[] = SHARED_PADDING_MODE === :tunable ? Symbol(SHARED_PADDING_SWEEP) : SHARED_PADDING_MODE
+# a configuration's shared layout: its SHARED column where there is one, else the sweep's
+shared_of(row) = hasproperty(row, :SHARED) && !ismissing(row.SHARED) && !isempty(row.SHARED) ? String(row.SHARED) : SHARED_PADDING_SWEEP
+# the shared layout a configuration's kernels get
+effective_shared(row) = SHARED_PADDING_MODE === :tunable ? shared_of(row) : string(SHARED_PADDING_MODE)
 # With GK_TILE_LOOPS=tunable, the loops of configurations without a LOOPS column, i.e. of the
 # sweep's (GK_TILE_LOOPS_SWEEP, default counted: p50's sweep with counted loops found the
 # better configurations); phase 3 then times each candidate with both and keeps the faster
@@ -1183,7 +1218,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS, :SHARED]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl

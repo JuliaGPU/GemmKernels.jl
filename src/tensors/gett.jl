@@ -357,13 +357,38 @@ export setUpGETTKernel
 # 2026). :auto leaves such columns unpadded, packing them into 128-byte lines, and pads the others
 # as :default does; without a given block shape, :default. setUpGETTKernel's (and ContractionPlan's)
 # sharedPadding chooses; SHARED_PADDING[] is its default.
+#
+# :swizzle (11 December 2026) leaves the tiles of A and B that are contiguous along K (A
+# row-major, B column-major) unpadded and permutes the 16-byte chunks of each 128-byte line
+# instead (Layout.Swizzled), so that neither the copies into them nor the ldmatrix loads from
+# them conflict on banks; the other tiles are padded as :default pads them, which does not
+# conflict for their long columns. With BLOCK_K = 16 halves along K, the padded 48-byte columns
+# conflicted (p52, RTX 2080 Ti: 20 million store conflicts instead of 2.6 million); swizzled,
+# the fragments' offsets along K are constants, so their addresses cost no registers (p53).
+# :swizzle_all swizzles the tiles contiguous along M or N too: their fragments' offsets along M
+# or N include the warp's, so each fragment's swizzled address is a register (p53, RTX 4070:
+# TCCG TC20's best kernel 128 -> 150 registers, 27% slower; yet the async kernels 2-12% faster).
+# Both only with Operator.MMAOp and columns of a power of two of 16-byte chunks; otherwise the
+# :default padding.
 const SHARED_PADDING = Ref(:default)
+const SHARED_PADDINGS = (:default, :auto, :swizzle, :swizzle_all)
 function shared_padding(blockShape, dim::Symbol, T, mode::Symbol = SHARED_PADDING[])
-    mode in (:default, :auto) || throw(ArgumentError("sharedPadding must be :default or :auto, not :$mode"))
+    mode in SHARED_PADDINGS || throw(ArgumentError("sharedPadding must be :default, :auto, :swizzle or :swizzle_all, not :$mode"))
+    mode in (:swizzle, :swizzle_all) && (mode = :default)
     default = 16 ÷ sizeof(T)
     (mode == :auto && blockShape !== nothing) || return default
     bytes = getproperty(blockShape, dim) * sizeof(T)
     return (bytes <= 64 && 128 % bytes == 0) ? 0 : default
+end
+
+# The shared layout of A or B: `L` (UnsafeAlignedColMajor or UnsafeAlignedRowMajor) with the
+# contiguous dimension `dim` of the block shape, padded or swizzled as `mode` asks (see above)
+function shared_layout(L, blockShape, dim::Symbol, T, mode::Symbol, operator)
+    if (mode == :swizzle_all || (mode == :swizzle && dim == :K)) && blockShape !== nothing && operator <: Operator.MMAOp &&
+       GemmKernels.MMA.swizzle_ok(T, getproperty(blockShape, dim))
+        return Layout.Swizzled{L{T}}
+    end
+    return Layout.Padded{L{T}, shared_padding(blockShape, dim, T, mode)}
 end
 
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
@@ -380,21 +405,10 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         TensorLayoutD, isColMajorD
     ) = createGETTContractionPlan(desc; indexing, edge, fuseModes)
 
-    if (isColMajorA)
-        SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},
-                                      shared_padding(blockShape, :M, desc.descA.dataType, sharedPadding)}
-    else
-        SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descA.dataType},
-                                      shared_padding(blockShape, :K, desc.descA.dataType, sharedPadding)}
-    end
-
-    if (isColMajorB)
-        SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descB.dataType},
-                                      shared_padding(blockShape, :K, desc.descB.dataType, sharedPadding)}
-    else
-        SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descB.dataType},
-                                      shared_padding(blockShape, :N, desc.descB.dataType, sharedPadding)}
-    end
+    SharedLayoutA = shared_layout(isColMajorA ? Layout.UnsafeAlignedColMajor : Layout.UnsafeAlignedRowMajor,
+                                  blockShape, isColMajorA ? :M : :K, desc.descA.dataType, sharedPadding, operator)
+    SharedLayoutB = shared_layout(isColMajorB ? Layout.UnsafeAlignedColMajor : Layout.UnsafeAlignedRowMajor,
+                                  blockShape, isColMajorB ? :K : :N, desc.descB.dataType, sharedPadding, operator)
 
     if (operator == Operator.WMMAOp)
         operator = Operator.WMMAOp{16, 16, 16, desc.computeType, desc.accumulateType}

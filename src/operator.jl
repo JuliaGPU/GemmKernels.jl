@@ -291,6 +291,28 @@ for (layout_type, mma_layout_type, convert_index_func, align) in [
     end
 end
 
+# A and B in swizzled shared tiles (Layout.Swizzled, 11 December 2026): each lane's ldmatrix
+# address through MMA.SwizzledAddr, from the fragment's (0-based) coordinates in its workspace
+for (layout_type, mma_layout_type, convert_index_func) in [
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                       ]
+    @eval begin
+        @inline fragtype_a(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{Layout.Swizzled{$layout_type{CT}}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixA, NTuple{2, VecElement{CT}}, K ÷ 4}
+        @inline fragtype_b(::Type{MMAOp{16, 8, K, CT, AT}}, ::Type{Layout.Swizzled{$layout_type{CT}}}) where {K, CT, AT} = MMA.Fragment{MMA.MatrixB, NTuple{2, VecElement{CT}}, K ÷ 8}
+    end
+    for f in (:load_a, :load_b)
+        @eval @inline function $f(::Type{MMAOp{M, N, K, CT, AT}}, ::Type{Layout.Swizzled{$layout_type{CT}}}, workspace, tile::Tile) where {M, N, K, CT, AT}
+            # (contiguous, strided) coordinates of the fragment; its strided offset is a multiple of 8
+            b = $convert_index_func(tile.base)
+            o = $convert_index_func(tile.offset)
+            ld = size(workspace, 1)
+            addr = MMA.SwizzledAddr{CT}(pointer(workspace, (b[2] + o[2]) * ld + 1), (b[1] + o[1]) % UInt32, ld)
+            return MMA.$f(addr, ld, $mma_layout_type, MMA.Config{M, N, K, AT})
+        end
+    end
+end
+
 # The padding (in elements) that the operator's accesses to C and D in shared memory want: none
 # for WMMA (the kernels' default, unpadded). MMAOp's threads each access (g, 2t), (g, 2t + 1),
 # (g + 8, 2t) and (g + 8, 2t + 1) (g = lane ÷ 4, t = lane % 4). Row-major, as two 8-byte accesses

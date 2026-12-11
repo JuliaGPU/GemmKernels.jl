@@ -4,7 +4,7 @@ module Layout
 using CUDA
 using LLVMLoopInfo: @loopinfo
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable, AsyncCopy
+using GemmKernels: LocalArray, @immutable, AsyncCopy, MMA
 using Base.Cartesian: @ntuple
 
 # ---------------------
@@ -510,5 +510,75 @@ Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
     src = tile_pointer(global_layout, global_workspace, global_tile)
     AsyncCopy.copy!(dst, src, Val(Bytes))
 end
+
+
+# ----------------
+# Swizzled layouts
+# ----------------
+
+# Swizzled{L}: the shared tiles of A and B unpadded, with the 16-byte chunks of each 128-byte line
+# permuted (11 December 2026). L is UnsafeAlignedColMajor or UnsafeAlignedRowMajor; a column (row,
+# if row-major) of the tile is R chunks of 16 bytes (R a power of two). Chunk c of column j moves
+# to chunk c ⊻ g(j) of the same column, g(j) < min(R, 8), so that
+#   - the 8 lanes of an ldmatrix, which address chunk c of 8 consecutive columns, and
+#   - 8 threads that store 8 consecutive chunks (a 128-byte line) with 16-byte stores
+# fall on 8 different groups of 4 banks: g(j) = j & 7 for R >= 8, and (j >> log2(8 ÷ R)) & (R - 1)
+# for R < 8 (the line of a chunk, as 8 ÷ R columns share one). Padding cannot do both for short
+# columns: with BLOCK_K = 16 halves along K, the 48-byte rows of the default padding make a
+# column's two 16-byte stores conflict with those 3 columns further (2-way; on the RTX 2080 Ti in
+# p52, 20 million store conflicts instead of 2.6 million in TCCG TC27's layout, TC20's 48.7% of the
+# tensor pipe down to 47%), the unpadded 32-byte rows of :auto padding make the ldmatrix rows j and
+# j + 4 conflict. In linear chunk indices ℓ = R j + c of the tile: ℓ ⊻ ((ℓ >> max(3, log2 R)) &
+# (min(R, 8) - 1)). The permutation stays within a column, and every access of 16 bytes or less
+# at a 16-byte-aligned offset (copies, cp.async, ldmatrix rows) stays contiguous: the kernels only
+# access the tiles that way (Operator.MMAOp's loads; WMMA's loads take a stride and cannot follow
+# it, so the GETT setup chooses these layouts only with MMAOp: Tensors.shared_layout). The index
+# is relative to the workspace (the tile or its stage), as linearise gives it.
+abstract type Swizzled{L} end
+
+@inline eltype(::Type{<:Swizzled{L}}) where {L} = eltype(L)
+@inline physical_size(::Type{<:Swizzled{L}}, logical_size::NamedTuple) where {L} = physical_size(L, logical_size)
+contiguous_tiles(::Type{<:Swizzled{L}}) where {L} = contiguous_tiles(L)
+
+# (MMA.swizzle_index: the swizzled 0-based element index; MMA.swizzle_ok: whether a column
+# length can be swizzled)
+const swizzle_index = MMA.swizzle_index
+const swizzle_ok = MMA.swizzle_ok
+
+@inline swizzled_coords(::Type{<:UnsafeAlignedColMajor}, x) = Tuple(x)
+@inline swizzled_coords(::Type{<:UnsafeAlignedRowMajor}, x) = reverse(Tuple(x))
+
+# the swizzled 1-based linear index of the first element of `tile` (whose elements, at most 16
+# bytes, are contiguous in the unswizzled layout and stay so)
+@inline function swizzled_index(::Type{<:Swizzled{L}}, workspace, tile::Tile) where {L}
+    linear_base = linearise(swizzled_coords(L, tile.base), Base.size(workspace))
+    linear_offset = linearise(swizzled_coords(L, tile.offset), Base.size(workspace))
+    e = (linear_base + linear_offset - 2) % UInt32
+    return Int(swizzle_index(Base.eltype(workspace), Base.size(workspace, 1), e)) + 1
+end
+
+@inline Base.@propagate_inbounds function load(::Type{<:Swizzled{L}}, workspace, tile::Tile{size}) where {L, size}
+    T = eltype(L)
+    N = size[1] * size[2]
+    N * sizeof(T) <= 16 || throw(ArgumentError("a Swizzled layout's tiles are at most 16 bytes"))
+    linear_idx = swizzled_index(Swizzled{L}, workspace, tile)
+    @boundscheck checkbounds(workspace, linear_idx:(linear_idx+N-1))
+    return vloada(Vec{N, T}, pointer(workspace, linear_idx))
+end
+@inline Base.@propagate_inbounds load(::Type{<:Swizzled{L}}, workspace, tile::Tile, logical_size::NamedTuple) where {L} =
+    load(Swizzled{L}, workspace, tile)
+
+@inline Base.@propagate_inbounds function store!(::Type{<:Swizzled{L}}, workspace, values, tile::Tile{size}) where {L, size}
+    T = eltype(L)
+    N = size[1] * size[2]
+    N * sizeof(T) <= 16 || throw(ArgumentError("a Swizzled layout's tiles are at most 16 bytes"))
+    linear_idx = swizzled_index(Swizzled{L}, workspace, tile)
+    @boundscheck checkbounds(workspace, linear_idx:(linear_idx+length(values)-1))
+    vstorea!(Vec{N, T}, pointer(workspace, linear_idx), values)
+    return
+end
+
+@inline Base.@propagate_inbounds tile_pointer(::Type{<:Swizzled{L}}, workspace, tile::Tile) where {L} =
+    pointer(workspace, swizzled_index(Swizzled{L}, workspace, tile))
 
 end
