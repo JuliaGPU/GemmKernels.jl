@@ -24,6 +24,8 @@ device_time(prof) = (events = DataFrame(prof.device); sum(events.stop .- events.
 
 if myid() == 1
     using Plots
+    # plot_relative: the chart against cuTENSOR's own choice (plot_best_configs)
+    include(joinpath(@__DIR__, "plot-relative.jl"))
 end
 
 if "GK_PEEK_DURATION" ∈ keys(ENV)

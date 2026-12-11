@@ -268,7 +268,7 @@ end
 # 1.2-3% for the model's order and 4-10% for refinement, throughout the 8 minutes of a TC)
 const RANDOM_EVERY = parse(Int, get(ENV, "GK_RANDOM_EVERY", "10"))
 # where the iterator's last configuration came from (the results' source column): model,
-# random or refine; tune.jl's own warm start (GK_WARM_START) is "warm"
+# random, refine, or seed (GK_SEED_CONFIGS); tune.jl's own warm start (GK_WARM_START) is "warm"
 const CONFIG_SOURCE = Ref("random")
 const MODEL_FILTER = ModelOrder.REVISION >= 3 ? parse(Float64, get(ENV, "GK_MODEL_FILTER", "3")) : Inf
 
@@ -405,6 +405,7 @@ const NEIGHBOUR_OPS = OP_SHAPES
 # warps and the operator shape, all of them, as before.
 const REFINE_WIDE = get(ENV, "GK_REFINE_WIDE", "1") == "1"
 const REFINE_MAX = parse(Int, get(ENV, "GK_REFINE_MAX", "40"))
+const REFINE_SEED_HASHES = Dict{String, Set{UInt}}()
 function refine!(problem, row)
     REFINE || return 0
     keys = Tuple(Symbol.(names(create_configs())))
@@ -451,22 +452,77 @@ function refine!(problem, row)
     return length(queue) - n
 end
 
+# A warm start (GK_SEED_CONFIGS, 4 December 2026): the GK_SEED_COUNT (default 5) fastest
+# configurations of each TC in earlier sweeps' configs.arrow files (comma-separated paths) are
+# measured first, before the model's order. In p10's 5-minute sweeps, three TCs came out 3-6
+# points worse than p5's sweep of the same TCs only because the search did not reach
+# configurations p5 had found (TC20 on the RTX 2080 Ti, TC30 and TC9 on the RTX 4070). Only
+# with GK_STRATEGY=model; a file whose columns do not match today's configurations is skipped.
+const SEED_FILES = filter(!isempty, strip.(split(get(ENV, "GK_SEED_CONFIGS", ""), ",")))
+const SEED_COUNT = parse(Int, get(ENV, "GK_SEED_COUNT", "5"))
+const SEED_TABLES = Dict{String, Any}()
+function seed_configs(problem)
+    isempty(SEED_FILES) && return Any[]
+    keys = Tuple(Symbol.(names(create_configs())))
+    seeds = Any[]
+    for file in SEED_FILES
+        df = get!(SEED_TABLES, file) do
+            try
+                DataFrame(Main.Arrow.Table(file))
+            catch err
+                @warn "GK_SEED_CONFIGS: cannot read $file" exception = err
+                nothing
+            end
+        end
+        df === nothing && continue
+        missing_columns = [k for k in keys if !(String(k) in names(df))]
+        if !isempty(missing_columns)
+            @warn "GK_SEED_CONFIGS: $file lacks the columns $(join(missing_columns, ", ")): skipped"
+            continue
+        end
+        rows = df[(df.name .== problem.name) .& (df.status .== "success") .& isfinite.(df.time), :]
+        sort!(rows, :time)
+        for row in eachrow(first(rows, SEED_COUNT))
+            push!(seeds, NamedTuple{keys}(Tuple(k in (:extents, :PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) : row[k]
+                                                for k in keys)))
+        end
+    end
+    return unique(seeds)
+end
+
 function Base.iterate(it::ModelOrderIterator, state = nothing)
     # refinement first (see refine!); the model's order keeps its place
     if state !== nothing
         queue = get(REFINE_QUEUE, it.problem.name, nothing)
         if queue !== nothing && !isempty(queue)
-            CONFIG_SOURCE[] = "refine"
-            return popfirst!(queue), state
+            c = popfirst!(queue)
+            CONFIG_SOURCE[] = hash(c) in get(REFINE_SEED_HASHES, it.problem.name, ()) ? "seed" : "refine"
+            return c, state
         end
     end
     if state === nothing
+        # the warm start's configurations (GK_SEED_CONFIGS) go first, ahead of any refinement
+        seeds = seed_configs(it.problem)
+        if !isempty(seeds)
+            queue = get!(Vector{Any}, REFINE_QUEUE, it.problem.name)
+            seen = get!(Set{UInt}, REFINE_SEEN, it.problem.name)
+            foreach(c -> push!(seen, hash(c)), seeds)
+            REFINE_SEED_HASHES[it.problem.name] = Set(hash.(seeds))
+            prepend!(queue, seeds)
+            @info "Warm start for $(it.problem.name): $(length(seeds)) configurations of earlier sweeps first"
+        end
         candidates, _ = model_order(it.problem)
         p = ModelOrder.Problem(it.problem.name, collect(it.problem.extents))
         # the best estimate (the first candidate's: the order starts with the lowest estimate)
         best = isempty(candidates) ? Inf : ModelOrder.score(first(candidates); gpu = model_gpu(), problem = p)
         # random phase 1: filtered by the model; phase 2: the rest, in a new random order
         state = (candidates, 1, 0, (1, it.random, nothing), (p, best))
+        queue = get(REFINE_QUEUE, it.problem.name, nothing)
+        if queue !== nothing && !isempty(queue)
+            c = popfirst!(queue)
+            CONFIG_SOURCE[] = hash(c) in get(REFINE_SEED_HASHES, it.problem.name, ()) ? "seed" : "refine"
+            return c, state
+        end
     end
     candidates, i, n, (phase, random, rstate), (p, best) = state
     n += 1
@@ -970,6 +1026,20 @@ function plot_best_configs(all_configs, best_configs)
 
     plot!(size=(600, 325)) # default (600, 400)
     savefig(p, joinpath(@__DIR__, "$(name(device())).pdf"))
+
+    # the same chart against cuTENSOR's own choice of algorithm (since 4 December 2026)
+    if own && isdefined(Main, :plot_relative)
+        pick(col) = [let bc = select_configs(best_configs, problem)
+                         isempty(bc) ? Float64[] : Float64.(bc[1, col])
+                     end for problem in problems]
+        try
+            Main.plot_relative(labels, pick(:gemmkernels_times), pick(:baseline_own_times);
+                               ylabel = "Performance relative to cuTENSOR (own choice) [%]",
+                               path = joinpath(@__DIR__, "$(name(device())) vs own.pdf"))
+        catch err
+            @warn "The chart against cuTENSOR's own choice failed" exception = err
+        end
+    end
 
     write_best_configs_csv(best_configs, joinpath(@__DIR__, "$(name(device())).csv"))
 end
