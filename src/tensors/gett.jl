@@ -10,13 +10,21 @@ OVERRIDE_perm_M = nothing
 OVERRIDE_perm_N = nothing
 OVERRIDE_perm_K = nothing
 OVERRIDE_cta_swizzle = nothing
+# counted tile loops (GemmKernels.Config's counted_tile_loops, which Tiling.@tileloop follows
+# when Tiling.tile_loop_mode() is :tunable)
+OVERRIDE_counted_tile_loops = false
+
+# the masked layouts handle dimensions that are not multiples of the block shape
+GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutMasked}) = false
+GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutKMasked}) = false
 
 struct GETTPlan <: AbstractAlgorithmPlan
     gemmConf
 end
 
 export createGETTContractionPlan
-function createGETTContractionPlan(desc::ContractionDescriptor)
+function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol=:default,
+                                   edge::Symbol=:pad, fuseModes::Bool=GETTLayout.FUSE_MODES[])
     # Get the modes from the contraction descriptor.
     modeA, modeB, modeC, modeD = desc.modeA, desc.modeB, desc.modeC, desc.modeD
 
@@ -270,18 +278,40 @@ function createGETTContractionPlan(desc::ContractionDescriptor)
         K = prod(desc.descA.extent[dimensionsAK]),
     )
 
+    # Partial edge tiles (edge = :partial): the M and N dimensions need not be multiples of the
+    # block shape; the layouts skip the stores of the tiles beyond them, and clamp their loads
+    # (see GETTLayout.GETTLayoutMasked).
+    # Partial K tiles too (edge = :partialk): K need not be a multiple of BLOCK_K; A and B load
+    # zeros beyond it (see GETTLayout.GETTLayoutKMasked).
+    edge in (:pad, :partial, :partialk) ||
+        throw(ArgumentError("edge must be :pad, :partial or :partialk, but is :$edge"))
+    boundsA, boundsB, boundsD = edge in (:partial, :partialk) ?
+        ((gemmShape.M, 0), (0, gemmShape.N), (gemmShape.M, gemmShape.N)) : ((0, 0), (0, 0), (0, 0))
+    kmaskA, kmaskB = edge == :partialk ? ((2, gemmShape.K), (1, gemmShape.K)) : ((0, 0), (0, 0))
+
+    # 32-bit address arithmetic only works if every offset fits
+    if indexing == :lean32
+        for (name, tdesc) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
+            prod(tdesc.extent) <= typemax(Int32) ||
+                throw(GemmKernels.ConfigError("indexing = :lean32 needs tensors with fewer than 2^31 elements, but $name has $(prod(tdesc.extent))"))
+        end
+    end
+
     TensorLayoutA =
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
-                                    isColMajorA, isLoadStridedA, strideOverA)
+                                    isColMajorA, isLoadStridedA, strideOverA; indexing,
+                                    bounds = boundsA, kmask = kmaskA, fuse = fuseModes)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
-                                    isColMajorB, isLoadStridedB, strideOverB)
+                                    isColMajorB, isLoadStridedB, strideOverB; indexing,
+                                    bounds = boundsB, kmask = kmaskB, fuse = fuseModes)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
-                                    isColMajorD, isStoreStridedD, strideOverD)
+                                    isColMajorD, isStoreStridedD, strideOverD; indexing,
+                                    bounds = boundsD, fuse = fuseModes)
 
     return (
         gemmShape,
@@ -292,33 +322,93 @@ function createGETTContractionPlan(desc::ContractionDescriptor)
     )
 end
 
+is_packed_colmajor(desc::TensorDescriptor) =
+    desc.stride == cumprod([1; desc.extent[1:end-1]])
+
+# Reject contractions the GETT kernels would silently compute incorrectly.
+function check_gett_support(desc::ContractionDescriptor, β)
+    # The GETT layouts compute addresses from the extents only, assuming a dense
+    # column-major tensor.
+    for (name, tdesc) in (("A", desc.descA), ("B", desc.descB), ("C", desc.descC), ("D", desc.descD))
+        is_packed_colmajor(tdesc) ||
+            throw(ArgumentError("GETT contractions only support dense column-major tensors, but $name has extents $(tdesc.extent) and strides $(tdesc.stride)."))
+    end
+
+    # C is loaded using the layout of D (as in cuTENSOR, C and D must have identical
+    # modes, extents and data types).
+    if !iszero(β)
+        desc.modeC == desc.modeD ||
+            throw(ArgumentError("The modes of C ($(desc.modeC)) and D ($(desc.modeD)) must be identical."))
+        desc.descC.extent == desc.descD.extent ||
+            throw(ArgumentError("The extents of C ($(desc.descC.extent)) and D ($(desc.descD.extent)) must be identical."))
+        desc.descC.dataType == desc.descD.dataType ||
+            throw(ArgumentError("The data types of C ($(desc.descC.dataType)) and D ($(desc.descD.dataType)) must be identical."))
+    end
+end
+
 export setUpGETTKernel
+# The padding of the shared tiles of A and B, per column of their contiguous dimension (`dim`
+# of the block shape). With SHARED_PADDING[] = :default, 16 bytes, as get_config pads: then a
+# column of 128 bytes or a multiple of them does not start in the same bank as the next one.
+# But a column of 16, 32 or 64 bytes (e.g. BLOCK_K = 16 or 32 along K in Float16) then makes the
+# next columns start in the middle of a 128-byte line, and the copies into the tile and the
+# WMMA loads from it conflict on banks (8.1 times as many store conflicts as cuBLAS on TCCG TC20
+# on an RTX 2080 Ti, with B (16 x 64, K contiguous) padded to 48 bytes per column; 3 December
+# 2026). :auto leaves such columns unpadded, packing them into 128-byte lines, and pads the others
+# as :default does; without a given block shape, :default. setUpGETTKernel's (and ContractionPlan's)
+# sharedPadding chooses; SHARED_PADDING[] is its default.
+#
+# :swizzle (11 December 2026) leaves the tiles of A and B that are contiguous along K (A
+# row-major, B column-major) unpadded and permutes the 16-byte chunks of each 128-byte line
+# instead (Layout.Swizzled), so that neither the copies into them nor the ldmatrix loads from
+# them conflict on banks; the other tiles are padded as :default pads them, which does not
+# conflict for their long columns. With BLOCK_K = 16 halves along K, the padded 48-byte columns
+# conflicted (p52, RTX 2080 Ti: 20 million store conflicts instead of 2.6 million); swizzled,
+# the fragments' offsets along K are constants, so their addresses cost no registers (p53).
+# :swizzle_all swizzles the tiles contiguous along M or N too: their fragments' offsets along M
+# or N include the warp's, so each fragment's swizzled address is a register (p53, RTX 4070:
+# TCCG TC20's best kernel 128 -> 150 registers, 27% slower; yet the async kernels 2-12% faster).
+# Both only with Operator.MMAOp and columns of a power of two of 16-byte chunks; otherwise the
+# :default padding.
+const SHARED_PADDING = Ref(:default)
+const SHARED_PADDINGS = (:default, :auto, :swizzle, :swizzle_all)
+function shared_padding(blockShape, dim::Symbol, T, mode::Symbol = SHARED_PADDING[])
+    mode in SHARED_PADDINGS || throw(ArgumentError("sharedPadding must be :default, :auto, :swizzle or :swizzle_all, not :$mode"))
+    mode in (:swizzle, :swizzle_all) && (mode = :default)
+    default = 16 ÷ sizeof(T)
+    (mode == :auto && blockShape !== nothing) || return default
+    bytes = getproperty(blockShape, dim) * sizeof(T)
+    return (bytes <= 64 && 128 % bytes == 0) ? 0 : default
+end
+
+# The shared layout of A or B: `L` (UnsafeAlignedColMajor or UnsafeAlignedRowMajor) with the
+# contiguous dimension `dim` of the block shape, padded or swizzled as `mode` asks (see above)
+function shared_layout(L, blockShape, dim::Symbol, T, mode::Symbol, operator)
+    if (mode == :swizzle_all || (mode == :swizzle && dim == :K)) && blockShape !== nothing && operator <: Operator.MMAOp &&
+       GemmKernels.MMA.swizzle_ok(T, getproperty(blockShape, dim))
+        return Layout.Swizzled{L{T}}
+    end
+    return Layout.Padded{L{T}, shared_padding(blockShape, dim, T, mode)}
+end
+
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
-                         α, β)
+                         α, β; indexing::Symbol=:default, edge::Symbol=:pad,
+                         sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
+    check_gett_support(desc, β)
+
     (
         gemmShape,
         TensorLayoutA, isColMajorA,
         TensorLayoutB, isColMajorB,
         TensorLayoutC,
         TensorLayoutD, isColMajorD
-    ) = createGETTContractionPlan(desc)
+    ) = createGETTContractionPlan(desc; indexing, edge, fuseModes)
 
-    if (isColMajorA)
-        SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},
-                                      16 ÷ sizeof(desc.descA.dataType)}
-    else
-        SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descA.dataType},
-                                      16 ÷ sizeof(desc.descA.dataType)}
-    end
-
-    if (isColMajorB)
-        SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descB.dataType},
-                                      16 ÷ sizeof(desc.descB.dataType)}
-    else
-        SharedLayoutB = Layout.Padded{Layout.UnsafeAlignedRowMajor{desc.descB.dataType},
-                                      16 ÷ sizeof(desc.descB.dataType)}
-    end
+    SharedLayoutA = shared_layout(isColMajorA ? Layout.UnsafeAlignedColMajor : Layout.UnsafeAlignedRowMajor,
+                                  blockShape, isColMajorA ? :M : :K, desc.descA.dataType, sharedPadding, operator)
+    SharedLayoutB = shared_layout(isColMajorB ? Layout.UnsafeAlignedColMajor : Layout.UnsafeAlignedRowMajor,
+                                  blockShape, isColMajorB ? :K : :N, desc.descB.dataType, sharedPadding, operator)
 
     if (operator == Operator.WMMAOp)
         operator = Operator.WMMAOp{16, 16, 16, desc.computeType, desc.accumulateType}
@@ -332,21 +422,24 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
                         TensorLayoutC
                     end
 
-    shared_c_layout = if iszero(β)
-                            Layout.Zero{desc.accumulateType}
-                        elseif isColMajorD
-                            Layout.UnsafeAlignedColMajor{desc.accumulateType}
-                        else
-                            Layout.UnsafeAlignedRowMajor{desc.accumulateType}
-                        end
+    # C and D in shared memory, padded as the operator's accesses want (Operator.shared_cd_padding:
+    # none for WMMA)
+    cd_padding = Operator.shared_cd_padding(operator, isColMajorD)
+    padded_cd(L) = cd_padding == 0 ? L : Layout.Padded{L, cd_padding}
+    shared_d_layout = padded_cd(isColMajorD ? Layout.UnsafeAlignedColMajor{desc.accumulateType} :
+                                              Layout.UnsafeAlignedRowMajor{desc.accumulateType})
+    shared_c_layout = iszero(β) ? Layout.Zero{desc.accumulateType} : shared_d_layout
 
-    # TODO: conditionally use blockShape and other things.
-    gemmConf = GemmKernels.get_config(
+    # Only pass the parameters the user specified, so that get_config() falls back to its
+    # heuristics for the others (passing `nothing` would override those defaults).
+    user_params = (; block_shape = blockShape, warps_per_block = warpsPerBlock,
+                     compute_warp = computeWarp)
+    user_params = NamedTuple(k => v for (k, v) in pairs(user_params) if v !== nothing)
+
+    gemmConf = GemmKernels.get_config(;
+        user_params...,
+
         gemm_shape = gemmShape,
-        block_shape = blockShape,
-        warps_per_block = warpsPerBlock,
-
-        compute_warp = computeWarp,
 
         operator = operator,
 
@@ -358,14 +451,47 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         shared_a_layout = SharedLayoutA,
         shared_b_layout = SharedLayoutB,
         shared_c_layout = shared_c_layout,
-        shared_d_layout = isColMajorD ? Layout.UnsafeAlignedColMajor{desc.accumulateType} : Layout.UnsafeAlignedRowMajor{desc.accumulateType},
+        shared_d_layout = shared_d_layout,
 
         is_a_col_major = isColMajorA,
         is_b_col_major = isColMajorB,
         is_cd_col_major = isColMajorD,
 
-        cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity
+        cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity,
+
+        counted_tile_loops = OVERRIDE_do_override ? OVERRIDE_counted_tile_loops : false
     )
+
+    # Partial edge tiles: get_config does not check the masked layouts' dimensions. With
+    # edge = :partial, K must still be a multiple of the block shape; with :partialk it need not
+    # (the kernels run cld(K, BLOCK_K) K-tiles). No thread's copy tile may straddle the edge of
+    # M or N, or with :partialk of K (the layouts mask whole tiles).
+    if edge in (:partial, :partialk)
+        (; M, N, K) = gemmConf.matmul_shape
+        if edge == :partial
+            K % gemmConf.block_shape.K == 0 ||
+                throw(GemmKernels.ConfigError("With edge = :partial, K ($K) must still be a multiple of BLOCK_K ($(gemmConf.block_shape.K))"))
+        else
+            (K % gemmConf.mem_a_thread.K == 0 && K % gemmConf.mem_b_thread.K == 0) ||
+                throw(GemmKernels.ConfigError("With edge = :partialk, K ($K) must be a multiple of the copy tiles along K ($(gemmConf.mem_a_thread), $(gemmConf.mem_b_thread))"))
+        end
+        (M % gemmConf.mem_a_thread.M == 0 && M % gemmConf.mem_cd_thread.M == 0 &&
+         N % gemmConf.mem_b_thread.N == 0 && N % gemmConf.mem_cd_thread.N == 0) ||
+            throw(GemmKernels.ConfigError("With edge = :partial, M ($M) and N ($N) must be multiples of the copy tiles ($(gemmConf.mem_a_thread), $(gemmConf.mem_b_thread), $(gemmConf.mem_cd_thread))"))
+    end
+
+    # The copies of the GETT layouts must not cross from one tensor mode into the next (see
+    # GETTLayout.copy_tile_crossing): reject such configurations instead of computing wrong
+    # results.
+    for (name, layout, tile) in (("A", gemmConf.global_a_layout, gemmConf.mem_a_thread),
+                                 ("B", gemmConf.global_b_layout, gemmConf.mem_b_thread),
+                                 ("C", gemmConf.global_c_layout, gemmConf.mem_cd_thread),
+                                 ("D", gemmConf.global_d_layout, gemmConf.mem_cd_thread))
+        crossing = GETTLayout.copy_tile_crossing(layout, tile)
+        crossing === nothing && continue
+        d, n, run = crossing
+        throw(GemmKernels.ConfigError("The copies of $name ($n consecutive elements along $(keys(tile)[d])) would cross a tensor mode boundary: the leading mode(s) of $(keys(tile)[d]) in $name span $run elements, which is not a multiple of $n."))
+    end
 
     return GETTPlan(gemmConf)
 end

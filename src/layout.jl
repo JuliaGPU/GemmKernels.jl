@@ -4,7 +4,7 @@ module Layout
 using CUDA
 using LLVMLoopInfo: @loopinfo
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable
+using GemmKernels: LocalArray, @immutable, AsyncCopy, MMA
 using Base.Cartesian: @ntuple
 
 # ---------------------
@@ -102,6 +102,8 @@ end
 @inline eltype(::Type{<:Padded{L, P}}) where {L, P} = eltype(L)
 @inline physical_size(::Type{<:Padded{L, P}}, logical_size::NamedTuple) where {L, P} = physical_size(L, pad_logical_coord(Padded{L, P}, logical_size))
 @inline Base.@propagate_inbounds load(::Type{<:Padded{L, P}}, workspace, tile::Tile, logical_size::NamedTuple) where {L, P} = load(L, workspace, tile)
+# (also without the logical size, as the epilogues and the copies of C call load: a padded C or D)
+@inline Base.@propagate_inbounds load(::Type{<:Padded{L, P}}, workspace, tile::Tile) where {L, P} = load(L, workspace, tile)
 @inline Base.@propagate_inbounds store!(::Type{<:Padded{L, P}}, workspace, value, tile::Tile) where {L, P} = store!(L, workspace, value, tile::Tile)
 
 # --------
@@ -242,6 +244,12 @@ end
 # assumes that memory is aligned, and that tiles exactly cover the workspace
 
 abstract type UnsafeAlignedRowMajor{T} <: LayoutBase{T} end
+
+# load, store! and tile_pointer address the workspace with reversed (N, M) coordinates, so
+# its first physical dimension is N. Without this method, the LayoutBase fallback returns
+# (M, N), and a row-major shared array with M > N is addressed past its end (and rows
+# overlap when M < N).
+@inline physical_size(::Type{<:UnsafeAlignedRowMajor{T}}, logical_size::NamedTuple) where {T} = (logical_size[2], logical_size[1])
 
 @inline physical_size(::Type{<:Padded{UnsafeAlignedRowMajor{T}, P}}, logical_size::NamedTuple) where {T, P} = (logical_size[2] + P, logical_size[1])
 
@@ -409,5 +417,168 @@ end
         end
     end
 end
+
+# ----------------------------------------
+# Asynchronous global-to-shared memory copy
+# ----------------------------------------
+
+# vstore_if!(ptr, value, pred): store one element (a 1-tuple of VecElements) to global memory if
+# `pred`, as a predicated store (PTX `@p st.global`) rather than a branch around a store. LLVM
+# sinks the computation of a store's address into the branch around it, where it cannot share
+# it with other stores (or fold their constant differences into the instructions' offsets),
+# and every branch costs ptxas a convergence region (BSSY/BSYNC). (For Layout.store_element!.)
+@inline @generated function vstore_if!(ptr::Core.LLVMPtr{T, AS}, value::Tuple{VecElement}, pred::Bool) where {T, AS}
+    bits = 8 * sizeof(T)
+    if AS != CUDA.AS.Global || !(bits in (16, 32, 64))
+        return :(pred && vstorea!(Vec{1, T}, ptr, value); nothing)
+    end
+    UT = Symbol(:UInt, bits)
+    constraint = bits == 16 ? "h" : bits == 32 ? "r" : "l"
+    ir = """
+        define void @entry(i64 %p, i$bits %v, i32 %c) #0 {
+          call void asm sideeffect "{\\0A\\09.reg .pred %p;\\0A\\09setp.ne.b32 %p, \$2, 0;\\0A\\09@%p st.global.b$bits [\$0], \$1;\\0A\\09}", "l,$constraint,r"(i64 %p, i$bits %v, i32 %c)
+          ret void
+        }
+        attributes #0 = { alwaysinline }
+        """
+    return quote
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{UInt64, $UT, UInt32},
+                      Int(ptr) % UInt64, reinterpret($UT, convert(T, value[1].value)), UInt32(pred))
+        nothing
+    end
+end
+
+# store_element!(L, workspace, value, tile): store! of a single element (a 1 × 1 tile, `value` a
+# 1-tuple of VecElements), as the direct kernels store D from the registers (see
+# Kernel.matmul_direct and Operator.store_d_direct). The same as store! here; layouts that
+# store conditionally (the GETT layouts with partial edge tiles) compute the address before
+# the condition, so that a thread's elements share the parts of it they have in common.
+@inline Base.@propagate_inbounds store_element!(L, workspace, value, tile::Tile) = store!(L, workspace, value, tile)
+
+# On sm_80+, the kernels can copy A and B from global to shared memory asynchronously (the
+# AsyncCopy module wraps cp.async). A layout supports asynchronous copies if each thread's tile is
+# a contiguous, suitably aligned piece of memory: such layouts implement
+# `contiguous_tiles(L) = true` and `tile_pointer(L, workspace, tile)`, which returns a pointer to
+# the first element of the tile, using the same address computation as their `load`/`store!`.
+
+contiguous_tiles(::Type) = false
+contiguous_tiles(::Type{<:Padded{L, P}}) where {L, P} = contiguous_tiles(L)
+contiguous_tiles(::Type{<:UnsafeAlignedColMajor}) = true
+contiguous_tiles(::Type{<:UnsafeAlignedRowMajor}) = true
+
+@inline Base.@propagate_inbounds tile_pointer(::Type{<:Padded{L, P}}, workspace, tile::Tile) where {L, P} =
+    tile_pointer(L, workspace, tile)
+
+@inline Base.@propagate_inbounds function tile_pointer(::Type{<:UnsafeAlignedColMajor{T}}, workspace, tile::Tile) where {T}
+    linear_base = linearise(tile.base, Base.size(workspace))
+    linear_offset = linearise(tile.offset, Base.size(workspace))
+    return pointer(workspace, linear_base + linear_offset - 1)
+end
+
+@inline Base.@propagate_inbounds function tile_pointer(::Type{<:UnsafeAlignedRowMajor{T}}, workspace, tile::Tile) where {T}
+    linear_base = linearise(reverse(Tuple(tile.base)), Base.size(workspace))
+    linear_offset = linearise(reverse(Tuple(tile.offset)), Base.size(workspace))
+    return pointer(workspace, linear_base + linear_offset - 1)
+end
+
+"""
+    can_copy_async(global_layout, shared_layout, thread_tile_size)
+
+Whether a tile of `thread_tile_size` elements can be copied from `global_layout` to
+`shared_layout` using `copy_async!`. Evaluated on the host when planning a kernel.
+"""
+function can_copy_async(global_layout, shared_layout, thread_tile_size)
+    eltype(global_layout) == eltype(shared_layout) || return false
+    contiguous_tiles(global_layout) && contiguous_tiles(shared_layout) || return false
+    return sizeof(eltype(global_layout)) * prod(Tuple(thread_tile_size)) in (4, 8, 16)
+end
+
+"""
+    copy_async!(global_layout, shared_layout, shared_workspace, global_workspace,
+                shared_tile, global_tile)
+
+Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
+`shared_workspace`. Requires `can_copy_async(...)` to hold, and a later
+`AsyncCopy.wait`/`AsyncCopy.wait_all` and a barrier before the data is read.
+"""
+@inline Base.@propagate_inbounds function copy_async!(global_layout, shared_layout,
+                                                      shared_workspace, global_workspace,
+                                                      shared_tile::Tile{size}, global_tile::Tile) where {size}
+    T = eltype(global_layout)
+    Bytes = sizeof(T) * size[1] * size[2]
+    dst = tile_pointer(shared_layout, shared_workspace, shared_tile)
+    src = tile_pointer(global_layout, global_workspace, global_tile)
+    AsyncCopy.copy!(dst, src, Val(Bytes))
+end
+
+
+# ----------------
+# Swizzled layouts
+# ----------------
+
+# Swizzled{L}: the shared tiles of A and B unpadded, with the 16-byte chunks of each 128-byte line
+# permuted (11 December 2026). L is UnsafeAlignedColMajor or UnsafeAlignedRowMajor; a column (row,
+# if row-major) of the tile is R chunks of 16 bytes (R a power of two). Chunk c of column j moves
+# to chunk c ⊻ g(j) of the same column, g(j) < min(R, 8), so that
+#   - the 8 lanes of an ldmatrix, which address chunk c of 8 consecutive columns, and
+#   - 8 threads that store 8 consecutive chunks (a 128-byte line) with 16-byte stores
+# fall on 8 different groups of 4 banks: g(j) = j & 7 for R >= 8, and (j >> log2(8 ÷ R)) & (R - 1)
+# for R < 8 (the line of a chunk, as 8 ÷ R columns share one). Padding cannot do both for short
+# columns: with BLOCK_K = 16 halves along K, the 48-byte rows of the default padding make a
+# column's two 16-byte stores conflict with those 3 columns further (2-way; on the RTX 2080 Ti in
+# p52, 20 million store conflicts instead of 2.6 million in TCCG TC27's layout, TC20's 48.7% of the
+# tensor pipe down to 47%), the unpadded 32-byte rows of :auto padding make the ldmatrix rows j and
+# j + 4 conflict. In linear chunk indices ℓ = R j + c of the tile: ℓ ⊻ ((ℓ >> max(3, log2 R)) &
+# (min(R, 8) - 1)). The permutation stays within a column, and every access of 16 bytes or less
+# at a 16-byte-aligned offset (copies, cp.async, ldmatrix rows) stays contiguous: the kernels only
+# access the tiles that way (Operator.MMAOp's loads; WMMA's loads take a stride and cannot follow
+# it, so the GETT setup chooses these layouts only with MMAOp: Tensors.shared_layout). The index
+# is relative to the workspace (the tile or its stage), as linearise gives it.
+abstract type Swizzled{L} end
+
+@inline eltype(::Type{<:Swizzled{L}}) where {L} = eltype(L)
+@inline physical_size(::Type{<:Swizzled{L}}, logical_size::NamedTuple) where {L} = physical_size(L, logical_size)
+contiguous_tiles(::Type{<:Swizzled{L}}) where {L} = contiguous_tiles(L)
+
+# (MMA.swizzle_index: the swizzled 0-based element index; MMA.swizzle_ok: whether a column
+# length can be swizzled)
+const swizzle_index = MMA.swizzle_index
+const swizzle_ok = MMA.swizzle_ok
+
+@inline swizzled_coords(::Type{<:UnsafeAlignedColMajor}, x) = Tuple(x)
+@inline swizzled_coords(::Type{<:UnsafeAlignedRowMajor}, x) = reverse(Tuple(x))
+
+# the swizzled 1-based linear index of the first element of `tile` (whose elements, at most 16
+# bytes, are contiguous in the unswizzled layout and stay so)
+@inline function swizzled_index(::Type{<:Swizzled{L}}, workspace, tile::Tile) where {L}
+    linear_base = linearise(swizzled_coords(L, tile.base), Base.size(workspace))
+    linear_offset = linearise(swizzled_coords(L, tile.offset), Base.size(workspace))
+    e = (linear_base + linear_offset - 2) % UInt32
+    return Int(swizzle_index(Base.eltype(workspace), Base.size(workspace, 1), e)) + 1
+end
+
+@inline Base.@propagate_inbounds function load(::Type{<:Swizzled{L}}, workspace, tile::Tile{size}) where {L, size}
+    T = eltype(L)
+    N = size[1] * size[2]
+    N * sizeof(T) <= 16 || throw(ArgumentError("a Swizzled layout's tiles are at most 16 bytes"))
+    linear_idx = swizzled_index(Swizzled{L}, workspace, tile)
+    @boundscheck checkbounds(workspace, linear_idx:(linear_idx+N-1))
+    return vloada(Vec{N, T}, pointer(workspace, linear_idx))
+end
+@inline Base.@propagate_inbounds load(::Type{<:Swizzled{L}}, workspace, tile::Tile, logical_size::NamedTuple) where {L} =
+    load(Swizzled{L}, workspace, tile)
+
+@inline Base.@propagate_inbounds function store!(::Type{<:Swizzled{L}}, workspace, values, tile::Tile{size}) where {L, size}
+    T = eltype(L)
+    N = size[1] * size[2]
+    N * sizeof(T) <= 16 || throw(ArgumentError("a Swizzled layout's tiles are at most 16 bytes"))
+    linear_idx = swizzled_index(Swizzled{L}, workspace, tile)
+    @boundscheck checkbounds(workspace, linear_idx:(linear_idx+length(values)-1))
+    vstorea!(Vec{N, T}, pointer(workspace, linear_idx), values)
+    return
+end
+
+@inline Base.@propagate_inbounds tile_pointer(::Type{<:Swizzled{L}}, workspace, tile::Tile) where {L} =
+    pointer(workspace, swizzled_index(Swizzled{L}, workspace, tile))
 
 end

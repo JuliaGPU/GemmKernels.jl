@@ -305,11 +305,31 @@ function execute_baseline(gemm::MatrixMultiplication{WMMA}, a, b, c, d)
                    gemm.alpha, a, b, gemm.beta, d)
 end
 
-function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, zero_c, kernel)
+# The tensor-core operator of a configuration: OPERATOR = "wmma" (Operator.WMMAOp, OP_M x OP_N x
+# OP_K) or "mma" (Operator.MMAOp, mma.sync, 16 x 8 x 16 only).
+function operator_type(OPERATOR, OP_M, OP_N, OP_K, CT, AT)
+    if OPERATOR == "wmma"
+        return Operator.WMMAOp{OP_M, OP_N, OP_K, CT, AT}
+    elseif OPERATOR == "mma"
+        (OP_M, OP_N, OP_K) in ((16, 8, 16), (16, 8, 8)) ||
+            throw(GemmKernels.ConfigError("OPERATOR = \"mma\" is 16 x 8 x 16 or 16 x 8 x 8, not $OP_M x $OP_N x $OP_K"))
+        return Operator.MMAOp{16, 8, OP_K, CT, AT}
+    else
+        throw(ArgumentError("OPERATOR must be \"wmma\" or \"mma\", not $(repr(OPERATOR))"))
+    end
+end
+
+function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, zero_c, kernel,
+                 OPERATOR = "wmma")
     @assert gemm.a_type == gemm.b_type
     ab_type = gemm.a_type
     @assert gemm.c_type == gemm.d_type
     cd_type = gemm.c_type
+    operator = operator_type(OPERATOR, OP_M, OP_N, OP_K, ab_type, cd_type)
+    # C and D in shared memory, padded as the operator's accesses want (none for WMMA)
+    cd_padding = Operator.shared_cd_padding(operator, true)
+    shared_cd = cd_padding == 0 ? Layout.UnsafeAlignedColMajor{gemm.d_type} :
+                                  Layout.Padded{Layout.UnsafeAlignedColMajor{gemm.d_type}, cd_padding}
 
     config = GemmKernels.get_config(
         gemm_shape = gemm.shape,
@@ -325,10 +345,10 @@ function prepare(gemm::MatrixMultiplication{WMMA}; BLOCK_M, BLOCK_N, BLOCK_K, WA
 
         shared_a_layout = Layout.Padded{gemm.transpose_a ? Layout.UnsafeAlignedRowMajor{gemm.a_type} : Layout.UnsafeAlignedColMajor{gemm.a_type}, 16 ÷ sizeof(gemm.a_type)},
         shared_b_layout = Layout.Padded{gemm.transpose_b ? Layout.UnsafeAlignedRowMajor{gemm.b_type} : Layout.UnsafeAlignedColMajor{gemm.b_type}, 16 ÷ sizeof(gemm.b_type)},
-        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : Layout.UnsafeAlignedColMajor{gemm.c_type},
-        shared_d_layout = Layout.UnsafeAlignedColMajor{gemm.d_type},
+        shared_c_layout = zero_c ? Layout.Zero{gemm.c_type} : shared_cd,
+        shared_d_layout = shared_cd,
 
-        operator = Operator.WMMAOp{OP_M, OP_N, OP_K, ab_type, cd_type},
+        operator = operator,
 
         is_a_col_major = !gemm.transpose_a,
         is_b_col_major = !gemm.transpose_b,
@@ -687,6 +707,12 @@ function find_minimal_padding(extents, multiple)
     res[idx]
 end
 
+# The multiples to pad the M, N and K dimensions to: the block shape, or with partial edge
+# tiles (EDGE = "partial") only K, and with partial K tiles too (EDGE = "partialk") none.
+padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE) =
+    EDGE == "partialk" ? (M = 1, N = 1, K = 1) :
+    EDGE == "partial" ? (M = 1, N = 1, K = BLOCK_K) : (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K)
+
 function pad_extents(extents, modes, multiples=(M=512,N=512,K=128))
     padded_extents = [extents...]
 
@@ -775,7 +801,9 @@ function initialize_data(tc::TensorContraction, a, b, c, d; kwargs...)
     else
         # use the params to get appropriately padded tensors
         padding_multiple = max(kwargs[:BLOCK_M], kwargs[:BLOCK_N], kwargs[:BLOCK_K])
-        padded_extents = pad_extents(tc.extents, tc.modes, (M = kwargs[:BLOCK_M], N = kwargs[:BLOCK_N], K = kwargs[:BLOCK_K]))
+        padded_extents = pad_extents(tc.extents, tc.modes,
+                                     padding_multiples(kwargs[:BLOCK_M], kwargs[:BLOCK_N], kwargs[:BLOCK_K],
+                                                       get(kwargs, :EDGE, "pad")))
         padded_a = padded_view(a, padded_extents[tc.modes[2]])
         padded_b = padded_view(b, padded_extents[tc.modes[3]])
         padded_c = padded_view(c, padded_extents[tc.modes[1]])
@@ -831,7 +859,11 @@ function calculate_reference(tc::TensorContraction, a, b, c, d)
     end
 end
 
-function prepare_baseline(tc::TensorContraction, a, b, c, d)
+# algo: :gett forces cuTENSOR's GETT algorithm (the baseline of the paper); :default lets
+# cuTENSOR choose with its own heuristic (CUTENSOR_ALGO_DEFAULT), which may also pick TTGT
+# (transpose, GEMM, transpose). The plan allocates any workspace the algorithm needs.
+function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :gett)
+    algo in (:gett, :default) || throw(ArgumentError("algo must be :gett or :default, not :$algo"))
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
         b = padded_view(b, tc.extents[tc.modes[3]]),
@@ -845,12 +877,39 @@ function prepare_baseline(tc::TensorContraction, a, b, c, d)
             b, tc.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
             d, tc.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY,
             cuTENSOR.CUTENSOR_OP_IDENTITY,
-            algo=cuTENSOR.CUTENSOR_ALGO_GETT,
+            algo = algo == :gett ? cuTENSOR.CUTENSOR_ALGO_GETT : cuTENSOR.CUTENSOR_ALGO_DEFAULT,
             compute_type=tc.accumulate_type
         )
 
         (; plan)
     end
+end
+
+# Element-wise operations fused into our kernels (prepare's elementwise_op): "none"; "supported",
+# ReLU on A, B, C and D (cuTENSOR's API takes ReLU operators for a contraction, see
+# execute_baseline, but cuTENSOR 2 refuses them with CUTENSOR_STATUS_NOT_SUPPORTED: its unary
+# operators are for element-wise operations only);
+# "unsupported", Leaky ReLU on A, B, C and D (cuTENSOR cannot); or "<operation>@<operands>", an
+# operation of ELEMENTWISE_OPS on some of A, B and D, e.g. "silu@A", "gelu@D", "relu6@ABD"
+# (tuning/elementwise-tests.jl). The operations compute in Float32 where Float16 is too coarse.
+ew_relu(x) = x > zero(x) ? x : zero(x)
+ew_leaky_relu(x) = x > zero(x) ? x : oftype(x, 0.01) * x
+ew_relu6(x) = min(max(x, zero(x)), oftype(x, 6))
+ew_silu(x) = (y = Float32(x); oftype(x, y / (1f0 + exp(-y))))
+ew_gelu(x) = (y = Float32(x); oftype(x, 0.5f0 * y * (1f0 + tanh(0.7978846f0 * (y + 0.044715f0 * y * y * y)))))
+const ELEMENTWISE_OPS = Dict("identity" => identity, "relu" => ew_relu, "leaky_relu" => ew_leaky_relu,
+                             "relu6" => ew_relu6, "silu" => ew_silu, "gelu" => ew_gelu)
+# the operations on A, B, C and D
+function elementwise_functions(spec::AbstractString)
+    spec == "none" && return (identity, identity, identity, identity)
+    spec == "supported" && return (ew_relu, ew_relu, ew_relu, ew_relu)
+    spec == "unsupported" && return (ew_leaky_relu, ew_leaky_relu, ew_leaky_relu, ew_leaky_relu)
+    parts = split(spec, '@')
+    (length(parts) == 2 && haskey(ELEMENTWISE_OPS, parts[1]) && all(in("ABD"), parts[2])) ||
+        error("Unknown element-wise operation $spec: none, supported, unsupported or <operation>@<operands> " *
+              "(operations: $(join(sort(collect(keys(ELEMENTWISE_OPS))), ", ")); operands: some of A, B, D)")
+    f = ELEMENTWISE_OPS[parts[1]]
+    return ('A' in parts[2] ? f : identity, 'B' in parts[2] ? f : identity, identity, 'D' in parts[2] ? f : identity)
 end
 
 function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_op="none")
@@ -887,8 +946,10 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_o
             # Leaky ReLU
             leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
 
-            a = leaky_relu.(a)
-            b = leaky_relu.(b)
+            # Apply the unfused elementwise operations in-place (assuming the inputs
+            # may be overwritten), and to the output buffer itself.
+            a .= leaky_relu.(a)
+            b .= leaky_relu.(b)
 
             cuTENSOR.contract!(
                 tc.alpha,
@@ -901,7 +962,7 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_o
                 plan
             )
 
-            d = leaky_relu.(d)
+            d .= leaky_relu.(d)
         else
             @error "Unknown elementwise operation for cuTENSOR baseline."
         end
@@ -1061,12 +1122,15 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         OP_M, OP_N, OP_K,
                                         kernel,
                                         is_A_col_major, is_B_col_major, is_D_col_major,
-                                        PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none")
+                                        PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
+                                        SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
+                                        ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing)
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
-    # get padded tensors
-    padded_extents = pad_extents(tc.extents, tc.modes, (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K))
+    # get padded tensors (with partial edge tiles, EDGE = "partial", only K is padded; with
+    # partial K tiles too, EDGE = "partialk", none)
+    padded_extents = pad_extents(tc.extents, tc.modes, padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE))
     padded_a = padded_view(a, padded_extents[tc.modes[2]])
     padded_b = padded_view(b, padded_extents[tc.modes[3]])
     padded_c = padded_view(c, padded_extents[tc.modes[1]])
@@ -1085,30 +1149,23 @@ function prepare(tc::TensorContraction, a, b, c, d;
     # get underlying output data to return to the caller
     data_d = view(padded_d, ntuple(i->1:tc.extents[tc.modes[1]][i], ndims(d))...)
 
-    relu(x) = (x > 0) ? x : zero(x)
-    leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
-
-    op_function = if elementwise_op == "none"
-        identity
-    elseif elementwise_op == "supported"
-        relu
-    elseif elementwise_op == "unsupported"
-        leaky_relu
-    else
-        @error "Unknown elementwise operation for baseline."
-    end
+    # the element-wise operations on A, B, C and D (see elementwise_functions)
+    op_a, op_b, op_c, op_d = elementwise_functions(elementwise_op)
 
     a_extent = padded_extents[tc.modes[2]]
     a_desc = Tensors.TensorDescriptor(
-        length(a_extent), collect(Int, a_extent), collect(Int, cumprod((1, a_extent...))[1:end-1]), data_type, op_function
+        length(a_extent), collect(Int, a_extent), collect(Int, cumprod((1, a_extent...))[1:end-1]), data_type, op_a
     )
     b_extent = padded_extents[tc.modes[3]]
     b_desc = Tensors.TensorDescriptor(
-        length(b_extent), collect(Int, b_extent), collect(Int, cumprod((1, b_extent...))[1:end-1]), data_type, op_function
+        length(b_extent), collect(Int, b_extent), collect(Int, cumprod((1, b_extent...))[1:end-1]), data_type, op_b
     )
     c_extent = padded_extents[tc.modes[1]]
     c_desc = Tensors.TensorDescriptor(
-        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_function
+        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_c
+    )
+    d_desc = Tensors.TensorDescriptor(
+        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_d
     )
 
     GemmKernels.Tensors.OVERRIDE_do_override = true
@@ -1119,22 +1176,42 @@ function prepare(tc::TensorContraction, a, b, c, d;
     GemmKernels.Tensors.OVERRIDE_perm_N = PERM_N
     GemmKernels.Tensors.OVERRIDE_perm_K = PERM_K
     GemmKernels.Tensors.OVERRIDE_cta_swizzle = cta_swizzle
+    # rolled or counted tile loops (what the kernels do when Tiling.tile_loop_mode() is :tunable)
+    LOOPS in ("rolled", "counted") || throw(ArgumentError("LOOPS must be rolled or counted, not $LOOPS"))
+    GemmKernels.Tensors.OVERRIDE_counted_tile_loops = LOOPS == "counted"
 
-    plan = Tensors.ContractionPlan(
-        tc.alpha,
-        padded_a, a_desc, tc.modes[2],
-        padded_b, b_desc, tc.modes[3],
-        tc.beta,
-        padded_c, c_desc, tc.modes[1],
-        padded_d, c_desc, tc.modes[1];
-        operator=Operator.WMMAOp{OP_M, OP_N, OP_K, tc.compute_type, tc.accumulate_type},
-        computeType=tc.compute_type,
-        accumulateType=tc.accumulate_type,
-        blockShape=(M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),
-        warpsPerBlock=WARPS_M * WARPS_N,
-        computeWarp=(M = BLOCK_M ÷ WARPS_M, N = BLOCK_N ÷ WARPS_N, K = OP_K),
-        kernel = kernel
-    )
+    # The overrides are global state: reset them, so that they do not leak into
+    # contraction plans created later in this process (e.g. by other tests).
+    plan = try
+        Tensors.ContractionPlan(
+            tc.alpha,
+            padded_a, a_desc, tc.modes[2],
+            padded_b, b_desc, tc.modes[3],
+            tc.beta,
+            padded_c, c_desc, tc.modes[1],
+            padded_d, d_desc, tc.modes[1];
+            operator=operator_type(OPERATOR, OP_M, OP_N, OP_K, tc.compute_type, tc.accumulate_type),
+            computeType=tc.compute_type,
+            accumulateType=tc.accumulate_type,
+            blockShape=(M = BLOCK_M, N = BLOCK_N, K = BLOCK_K),
+            warpsPerBlock=WARPS_M * WARPS_N,
+            computeWarp=(M = BLOCK_M ÷ WARPS_M, N = BLOCK_N ÷ WARPS_N, K = OP_K),
+            kernel = kernel,
+            splitK = SPLIT_K,
+            indexing = Symbol(INDEXING),
+            edge = Symbol(EDGE),
+            # PERMUTE: A, B or both first permuted into GEMM order (ALGO_TGETT), or "none"
+            algo = PERMUTE == "none" ? Tensors.ALGO_GETT : Tensors.ALGO_TGETT,
+            permute = Symbol(PERMUTE),
+            # where α is applied (see Tensors.ContractionPlan); nothing: the default
+            alphaPlacement = ALPHA === nothing ? Tensors.ALPHA_PLACEMENT[] : Symbol(ALPHA),
+            # the shared layout of A and B (Tensors.SHARED_PADDINGS: default, auto, swizzle,
+            # swizzle_all); nothing: Tensors.SHARED_PADDING[]
+            sharedPadding = SHARED === nothing ? Tensors.SHARED_PADDING[] : Symbol(SHARED)
+        )
+    finally
+        GemmKernels.Tensors.OVERRIDE_do_override = false
+    end
 
     (; plan, padded_a, padded_b, padded_c, padded_d, data_d)
 end
