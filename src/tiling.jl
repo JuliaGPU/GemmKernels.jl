@@ -272,6 +272,11 @@ end
         return nothing
     end
 
+    return (tile_at_state(it, state), state + idxs)
+end
+
+# The tile of the calling entity at iterator state `state` (1, 1 + idxs, 1 + 2idxs, ...).
+@inline function tile_at_state(it::TileIterator{tile_size, parent_size, names, T, S, idxs, col_major}, state) where {tile_size, parent_size, names, T, S, idxs, col_major}
     # Calculate base and offset in number of tiles
     @inbounds base   = Tuple(it.parent.base)   .+ (Tuple(it.subtile_indices[it.idx]) .- 1) .* Tuple(tile_size)
     @inbounds offset = Tuple(it.parent.offset) .+ (Tuple(it.subtile_indices[state])  .- 1) .* Tuple(tile_size)
@@ -280,9 +285,139 @@ end
     tile = Tile{tile_size, names, T}(NamedTuple{names, T}(base), NamedTuple{names, T}(offset))
 
     # Transpose
-    tile = col_major ? tile : transpose(tile)
+    return col_major ? tile : transpose(tile)
+end
 
-    return (tile, state + idxs)
+# ------------------
+# Counted tile loops
+# ------------------
+
+# Julia lowers `for x = it` through `iterate`, which returns `nothing` or `(x, state)`. After
+# inlining, the loop latch tests the exit condition twice (once in `iterate`, once on its
+# result). On targets with branch divergence (NVPTX) LLVM's JumpThreading and SimplifyCFG do
+# not merge the two tests, so ScalarEvolution finds no trip count and `@loopinfo unroll` loops
+# over a TileIterator stay rolled whenever they run more than once. `@tileloop` can instead
+# emit such loops as counted loops (`for k = 1:n`, n the static number of tiles), which LLVM
+# unrolls fully. Retuned with them, the best kernels of the 48 TCs were 4.4% faster in geomean
+# on an RTX 2080 Ti and 3.8% on an RTX 4070 (p50, 10 December 2026). Timing both forms of every
+# phase-3 candidate of all 48 TCs found the rolled form faster by at most 0.3% and 0.5% (p51), so
+# counted loops are the default (11 December 2026); :tunable stays an option.
+
+export @tileloop
+
+"""
+    tile_loop_mode()
+
+How [`@tileloop`](@ref) emits loops over a [`TileIterator`](@ref):
+
+- `:off`: as `@loopinfo unroll` loops over the iterator, as before 11 December 2026;
+- `:on` (the default): as counted loops;
+- `:tunable`: as each kernel configuration says (`Config`'s `counted_tile_loops`).
+
+Set it with [`set_tile_loop_mode!`](@ref), before any kernel is compiled.
+"""
+@inline tile_loop_mode() = :on
+
+const TILE_LOOP_MODES = (:off, :on, :tunable)
+
+"""
+    set_tile_loop_mode!(mode::Symbol)
+
+Sets [`tile_loop_mode`](@ref) to `:off`, `:on` or `:tunable`, by redefining it (so that kernels
+compiled afterwards see a constant). Not during precompilation.
+"""
+function set_tile_loop_mode!(mode::Symbol)
+    mode in TILE_LOOP_MODES || throw(ArgumentError("tile loop mode $mode: not one of $TILE_LOOP_MODES"))
+    tile_loop_mode() === mode && return mode
+    @eval Tiling tile_loop_mode() = $(QuoteNode(mode))
+    return mode
+end
+
+# the per-configuration choice: from a configuration (anything with a `counted_tile_loops`
+# property, i.e. GemmKernels.Config), a Bool, or nothing (none: rolled)
+@inline tile_loop_choice(::Nothing) = false
+@inline tile_loop_choice(counted::Bool) = counted
+@inline tile_loop_choice(conf) = conf.counted_tile_loops
+
+@inline function use_counted_loop(it, choice)
+    it isa TileIterator || return false
+    mode = tile_loop_mode()
+    return mode === :on || (mode === :tunable && tile_loop_choice(choice))
+end
+
+# The number of tiles the calling entity iterates over.
+@inline function tile_count(it::TileIterator{tile_size, parent_size, names, T, S, idxs, col_major}) where {tile_size, parent_size, names, T, S, idxs, col_major}
+    n = length(it.subtile_indices)
+    (idxs > n && it.idx > n) && return 0
+    return cld(n, idxs)
+end
+
+# The `k`-th tile (k = 1, 2, ...) the calling entity iterates over.
+@inline tile_at(it::TileIterator{tile_size, parent_size, names, T, S, idxs, col_major}, k) where {tile_size, parent_size, names, T, S, idxs, col_major} =
+    tile_at_state(it, 1 + (k - 1) * idxs)
+
+const UNROLL_LOOPINFO = (Symbol("llvm.loop.unroll.enable"), 1)
+
+"""
+    @tileloop for x = iterator
+        ...
+    end
+
+    @tileloop for (i, x) = enumerate(iterator)
+        ...
+    end
+
+    @tileloop conf for x = iterator
+        ...
+    end
+
+A `@loopinfo unroll` loop. If `iterator` is a [`TileIterator`](@ref) and [`tile_loop_mode`](@ref)
+is `:on`, or `:tunable` and the configuration `conf` (a `GemmKernels.Config`, or a Bool) asks for
+it, the loop is emitted as a counted loop instead. Without `conf`, `:tunable` keeps it rolled.
+"""
+macro tileloop(ex)
+    return tileloop(nothing, ex)
+end
+
+macro tileloop(conf, ex)
+    return tileloop(conf, ex)
+end
+
+function tileloop(conf, ex)
+    (ex isa Expr && ex.head === :for) || error("@tileloop needs a for loop")
+    spec, body = ex.args
+    (spec isa Expr && spec.head === :(=) && length(spec.args) == 2) ||
+        error("@tileloop needs a for loop over a single iterator")
+    var, itr = spec.args
+    it, k = gensym(:it), gensym(:k)
+    # `for (i, x) = enumerate(iterator)` is supported too
+    enumerated = itr isa Expr && itr.head === :call && itr.args[1] === :enumerate &&
+                 length(itr.args) == 2 && var isa Expr && var.head === :tuple && length(var.args) == 2
+    if enumerated
+        itr = itr.args[2]
+        bindings = Expr(:block, Expr(:(=), var.args[1], k), Expr(:(=), var.args[2], :($tile_at($it, $k))))
+        iterated_itr = :(enumerate($it))
+    else
+        bindings = Expr(:(=), var, :($tile_at($it, $k)))
+        iterated_itr = it
+    end
+    # (as @loopinfo unroll: loop metadata at the end of the loop body)
+    iterated = Expr(:for, Expr(:(=), var, iterated_itr),
+                    Expr(:block, body, Expr(:loopinfo, UNROLL_LOOPINFO)))
+    # (a `for` over 1:n, as the other loops of the kernels: Julia keeps the loop-carried values,
+    # e.g. the accumulators, as it does for those, and LLVM computes 1:n's trip count)
+    counted = Expr(:for, Expr(:(=), k, :(1:$tile_count($it))),
+                   Expr(:block, Expr(:let, bindings, body), Expr(:loopinfo, UNROLL_LOOPINFO)))
+    esc(quote
+        let $it = $itr
+            if $use_counted_loop($it, $conf)
+                $counted
+            else
+                $iterated
+            end
+        end
+        nothing
+    end)
 end
 
 end
