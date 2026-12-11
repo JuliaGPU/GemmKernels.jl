@@ -490,6 +490,8 @@ end
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
 const PHASE3_LOG = get(ENV, "GK_PHASE3_LOG", "")
+# see benchmark_problem
+const PHASE3_DROP = parse(Float64, get(ENV, "GK_PHASE3_DROP", "2"))
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
@@ -1256,11 +1258,27 @@ function compile_phase3_ahead(all_configs; kernel_cache_run = nothing)
     close(jobs)
     njobs == 0 && return
     counts = Dict{String, Int}()
+    last_report = Ref(time())
     t = @elapsed begin
         workers = addworkers(min(PHASE3_COMPILE_WORKERS, njobs); tag = "phase3-compiler")
+        # a worker that has grown beyond its share of the tuner's memory (each keeps what it
+        # compiled) is replaced (11 December 2026: with all of phase 3's options, 820 variants
+        # each, 8 workers grew to 6.3 GiB each and the watchdog stopped the run on a 64 GB hydor)
+        max_rss = 0.75 * (MEMORY_LIMIT - own_memory()) / length(workers)
+        recycled = Ref(0)
         try
-            @sync for w in workers
+            @sync for (k, w0) in enumerate(workers)
                 @async for (problem, row, alpha, cache) in jobs
+                    w = workers[k]
+                    pid = worker_ospid(w)
+                    if pid !== nothing && proc_rss(pid) > max_rss
+                        new = try only(addworkers(1; tag = "phase3-compiler")) catch; nothing end
+                        if new !== nothing
+                            try rmprocs(w; waitfor = 30) catch end
+                            workers[k] = w = new
+                            recycled[] += 1
+                        end
+                    end
                     status = try
                         remotecall_fetch(compile_phase3_variant, w, problem, row, alpha, cache)
                     catch err
@@ -1272,13 +1290,20 @@ function compile_phase3_ahead(all_configs; kernel_cache_run = nothing)
                     end
                     key = startswith(status, "error") ? "error" : status
                     counts[key] = get(counts, key, 0) + 1
+                    # (progress every 5 minutes: with all of phase 3's options, thousands of
+                    # variants, longer than a watchdog waits for output)
+                    if time() - last_report[] > 300
+                        last_report[] = time()
+                        println("Phase 3: compiled $(sum(values(counts))) of $njobs kernel variants ahead"); flush(stdout)
+                    end
                 end
             end
         finally
             try rmprocs(workers; waitfor = 30) catch end
         end
     end
-    println("Phase 3: compiled $njobs kernel variants ahead on $(min(PHASE3_COMPILE_WORKERS, njobs)) workers in $(prettytime(t)): $(counts)")
+    println("Phase 3: compiled $njobs kernel variants ahead on $(min(PHASE3_COMPILE_WORKERS, njobs)) workers in $(prettytime(t)): $(counts)",
+            recycled[] > 0 ? ", $(recycled[]) workers replaced for memory" : "")
     return
 end
 
@@ -1375,33 +1400,51 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         end
     end
 
-    for r in 1:BENCHMARK_SAMPLES, j in 0:length(variants)-1
-        v = variants[mod1(r + j, length(variants))]
-        # pause, longer after long runs, and wait out any throttling
-        pause = benchmark_pause(v.times)
-        pause > 0 && sleep(pause)
-        wait_if_throttling()
-        prof = CUDA.@profile concurrent=false v.run()
-        push!(v.times, device_time(prof))
-        push!(v.clocks, sm_clock())
-        next!(p)
+    # GK_PHASE3_DROP (11 December 2026; default 2, 0 for none): after the first round, our
+    # variants that took more than that many times as long as the fastest of ours are not timed
+    # again (they are logged, with their one time). With all of phase 3's options, some register
+    # limits made kernels 30 times slower (RTX 2080 Ti), and the pauses after them half an hour.
+    dropped = []
+    for r in 1:BENCHMARK_SAMPLES
+        for j in 0:length(variants)-1
+            v = variants[mod1(r + j, length(variants))]
+            # pause, longer after long runs, and wait out any throttling
+            pause = benchmark_pause(v.times)
+            pause > 0 && sleep(pause)
+            wait_if_throttling()
+            prof = CUDA.@profile concurrent=false v.run()
+            push!(v.times, device_time(prof))
+            push!(v.clocks, sm_clock())
+            next!(p)
+        end
+        if r == 1 && PHASE3_DROP > 0 && BENCHMARK_SAMPLES > 1
+            fastest = minimum((first(v.times) for v in variants if v.kind == :ours); init = Inf)
+            slow = [v.kind == :ours && first(v.times) > PHASE3_DROP * fastest for v in variants]
+            append!(dropped, variants[slow])
+            keepat!(variants, .!slow)
+            # (the progress bar counts their runs as done)
+            for _ in 1:(count(slow) * (BENCHMARK_SAMPLES - 1))
+                next!(p)
+            end
+        end
     end
+    isempty(dropped) || println("Phase 3: $(length(dropped)) variants more than $(PHASE3_DROP) times as slow as the fastest timed once")
 
     # GK_PHASE3_LOG=<file.csv>: every variant phase 3 timed, with its best time (10 December
     # 2026: with GK_TILE_LOOPS=tunable, both forms of the tile loops of every candidate)
     if !isempty(PHASE3_LOG)
         open(PHASE3_LOG, "a") do io
             filesize(PHASE3_LOG) == 0 &&
-                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,SHARED,DIRECT,MAXREGS,ALPHA,COPIES,min_us")
-            for v in variants
+                println(io, "problem_idx,name,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,SHARED,DIRECT,MAXREGS,ALPHA,COPIES,min_us")
+            for v in [variants; dropped]
                 t = round(1e6 * minimum(v.times; init = Inf); digits = 2)
                 if v.kind == :ours
                     c = v.config
-                    println(io, join((problem_idx, "ours", c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N,
+                    println(io, join((problem_idx, problem.name, "ours", c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N,
                                       get(c, :SPLIT_K, 1), operator_of(c), c.LOOPS, get(c, :SHARED, ""), get(c, :DIRECT, ""),
                                       get(c, :MAXREGS, ""), v.alpha, v.copies, t), ","))
                 else
-                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 14)..., t), ","))
+                    println(io, join((problem_idx, problem.name, "cutensor-$(v.kind)", fill("", 14)..., t), ","))
                 end
             end
         end

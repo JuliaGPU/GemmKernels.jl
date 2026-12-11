@@ -1048,6 +1048,10 @@ effective_direct(row) = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : str
 const MAXREGS_TUNE = let v = filter(!isempty, strip.(split(get(ENV, "GK_MAXREGS_TUNE", ""), ',')))
     parse.(Int, v)
 end
+# The tuner runs its plans one after the other: they share their permuted operands' buffers
+# (11 December 2026; see GemmKernels.Tensors.SHARE_PERMUTE_BUFFERS). GK_SHARE_PERMUTE_BUFFERS=0:
+# a buffer per plan, as before (phase 3 with all of its options then ran out of GPU memory).
+GemmKernels.Tensors.SHARE_PERMUTE_BUFFERS[] = get(ENV, "GK_SHARE_PERMUTE_BUFFERS", "1") != "0"
 # a configuration's register limit: its MAXREGS column where there is one (an integer, or a
 # string: "" for none), else none
 function maxregs_of(row)
