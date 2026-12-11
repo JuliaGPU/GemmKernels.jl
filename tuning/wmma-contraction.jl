@@ -969,9 +969,13 @@ function create_params(row)
     # Layout.direct_pointers() (as set below)
     DIRECT = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : nothing
 
+    # a register limit (see MAXREGS_TUNE): the MAXREGS column where there is one, else nothing
+    # (GemmKernels.MAXREGS[], as a script sets it)
+    MAXREGS = maxregs_of(row)
+
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED, DIRECT)
+       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED, DIRECT, MAXREGS)
 end
 
 # Counted tile loops (10 December 2026; see GemmKernels.Tiling.tile_loop_mode). GK_TILE_LOOPS:
@@ -1034,6 +1038,26 @@ GemmKernels.Layout.set_direct_pointers!(DIRECT_POINTERS_MODE === :tunable ? DIRE
 direct_of(row) = hasproperty(row, :DIRECT) && !ismissing(row.DIRECT) && !isempty(row.DIRECT) ? String(row.DIRECT) : DIRECT_POINTERS_SWEEP
 # the direct pointers a configuration's kernels get (only the lean layouts have them)
 effective_direct(row) = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : string(DIRECT_POINTERS_MODE)
+# A register limit per configuration (12 December 2026; GemmKernels.MAXREGS, ptxas's maxrregcount):
+# GK_MAXREGS_TUNE, a list of limits (e.g. 128) phase 3 times every candidate with as well as
+# without one, keeping the fastest (MAXREGS; tune.jl's phase3_maxregs); default none. A limit
+# only where it can let more of the candidate's thread blocks share an SM than 255 registers
+# do (128 with 256 threads: two instead of one), and only where the kernel without one uses
+# more registers. In p58 (RTX 4070), 128 registers made the sliced asynchronous kernels with
+# swizzled shared tiles 19-22% faster, but TC29's best kernel 87% and TC13/19's 9-11% slower.
+const MAXREGS_TUNE = let v = filter(!isempty, strip.(split(get(ENV, "GK_MAXREGS_TUNE", ""), ',')))
+    parse.(Int, v)
+end
+# a configuration's register limit: its MAXREGS column where there is one (an integer, or a
+# string: "" for none), else none
+function maxregs_of(row)
+    hasproperty(row, :MAXREGS) || return nothing
+    r = row.MAXREGS
+    (r === nothing || ismissing(r)) && return nothing
+    r isa Integer && return r > 0 ? Int(r) : nothing
+    r = strip(string(r))
+    return isempty(r) || r == "none" ? nothing : parse(Int, r)
+end
 # a configuration's shared layout: its SHARED column where there is one, else the sweep's
 shared_of(row) = hasproperty(row, :SHARED) && !ismissing(row.SHARED) && !isempty(row.SHARED) ? String(row.SHARED) : SHARED_PADDING_SWEEP
 # the shared layout a configuration's kernels get
@@ -1246,7 +1270,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS, :SHARED, :DIRECT]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS, :SHARED, :DIRECT, :MAXREGS]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl

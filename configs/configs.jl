@@ -1125,7 +1125,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
                                         SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
                                         ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing,
-                                        DIRECT=nothing)
+                                        DIRECT=nothing, MAXREGS=nothing)
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1184,6 +1184,9 @@ function prepare(tc::TensorContraction, a, b, c, d;
     # DIRECT: "on" or "off" (direct pointers of the lean GETT layouts, see
     # Layout.direct_pointers), or nothing: Layout.direct_pointers()
     DIRECT in (nothing, "on", "off") || throw(ArgumentError("DIRECT must be on or off, not $DIRECT"))
+    # MAXREGS: a register limit for the kernel (see GemmKernels.MAXREGS), or nothing: MAXREGS[]
+    maxregs_before = GemmKernels.MAXREGS[]
+    MAXREGS === nothing || (GemmKernels.MAXREGS[] = MAXREGS)
 
     # The overrides are global state: reset them, so that they do not leak into
     # contraction plans created later in this process (e.g. by other tests).
@@ -1217,6 +1220,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
         )
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false
+        GemmKernels.MAXREGS[] = maxregs_before
     end
 
     (; plan, padded_a, padded_b, padded_c, padded_d, data_d)
