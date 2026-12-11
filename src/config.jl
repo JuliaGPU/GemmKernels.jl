@@ -39,6 +39,9 @@ using GemmKernels: CTASwizzle
 
     #= CTA Swizzling function =#
     cta_swizzle
+
+    #= Counted tile loops: what Tiling.@tileloop does when Tiling.tile_loop_mode() is :tunable =#
+    counted_tile_loops
 end
 
 function Base.show(io::IO, @nospecialize(config::Config))
@@ -75,6 +78,7 @@ function Base.show(io::IO, @nospecialize(config::Config))
     println(io, "is_cd_col_major:  $(config.is_cd_col_major)")
 
     println(io, "cta_swizzle:      $(config.cta_swizzle)")
+    println(io, "counted_tile_loops: $(config.counted_tile_loops)")
 end
 
 struct ConfigError <: Exception
@@ -171,6 +175,9 @@ function check_wmma_shape(operator::Type)
 end
 
 check_operator_config(operator::Type{<:Operator.WMMAOp}) = check_wmma_shape(operator)
+check_operator_config(::Type{Operator.MMAOp{M, N, K, CT, AT}}) where {M, N, K, CT, AT} =
+    (M, N, K) in ((16, 8, 16), (16, 8, 8)) && (CT, AT) == (Float16, Float32) ||
+        throw(ConfigError("MMAOp supports 16 x 8 x 16 and 16 x 8 x 8 with Float16 inputs and Float32 accumulators, not $M x $N x $K, $CT, $AT"))
 check_operator_config(operator::Type{<:Operator.WMMAComplexOp}) = check_wmma_shape(operator)
 check_operator_config(operator::Type{<:Operator.WMMADualOp}) = check_wmma_shape(operator)
 
@@ -204,6 +211,12 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
     if block_shape.M * block_shape.K < 128 || block_shape.K * block_shape.N < 128 || block_shape.K < 8
         throw(ConfigError("The block shape is too small. The dimensions of the block shape must adhere to the following constraints: BLOCK_M * BLOCK_K ≥ 128, BLOCK_K * BLOCK_N ≥ 128, BLOCK_K ≥ 8."))
+    end
+
+    # Block shapes with other dimensions silently give wrong results (e.g. BLOCK_M = 72 or 80
+    # in tensor contractions), so reject them until they are supported.
+    if !all(ispow2, Tuple(block_shape))
+        throw(ConfigError("Unsupported block shape $(block_shape): BLOCK_M, BLOCK_N and BLOCK_K must be powers of two."))
     end
 
     op_shape = Operator.shape(operator)
@@ -282,6 +295,12 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
     # CTA swizzling function.
     cta_swizzle = get(params, :cta_swizzle, CTASwizzle.Identity)
+    CTASwizzle.is_supported(cta_swizzle, block_shape, gemm_shape) || throw(ConfigError("The CTA swizzling function $(cta_swizzle) does not support a $(gemm_shape) GEMM with a $(block_shape) block shape."))
+
+    # Counted tile loops (see Tiling.tile_loop_mode): this configuration's choice, which only
+    # matters when the mode is :tunable
+    counted_tile_loops = get(params, :counted_tile_loops, false)
+    counted_tile_loops isa Bool || throw(ConfigError("counted_tile_loops must be true or false, not $(counted_tile_loops)"))
 
     return Config(
         #= Params =#
@@ -318,5 +337,8 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
         #= CTA Swizzle function =#
         cta_swizzle,
+
+        #= Counted tile loops =#
+        counted_tile_loops,
     )
 end
