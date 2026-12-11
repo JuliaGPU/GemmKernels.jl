@@ -39,6 +39,9 @@ using GemmKernels: CTASwizzle
 
     #= CTA Swizzling function =#
     cta_swizzle
+
+    #= Counted tile loops: what Tiling.@tileloop does when Tiling.tile_loop_mode() is :tunable =#
+    counted_tile_loops
 end
 
 function Base.show(io::IO, @nospecialize(config::Config))
@@ -75,6 +78,7 @@ function Base.show(io::IO, @nospecialize(config::Config))
     println(io, "is_cd_col_major:  $(config.is_cd_col_major)")
 
     println(io, "cta_swizzle:      $(config.cta_swizzle)")
+    println(io, "counted_tile_loops: $(config.counted_tile_loops)")
 end
 
 struct ConfigError <: Exception
@@ -293,6 +297,11 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
     cta_swizzle = get(params, :cta_swizzle, CTASwizzle.Identity)
     CTASwizzle.is_supported(cta_swizzle, block_shape, gemm_shape) || throw(ConfigError("The CTA swizzling function $(cta_swizzle) does not support a $(gemm_shape) GEMM with a $(block_shape) block shape."))
 
+    # Counted tile loops (see Tiling.tile_loop_mode): this configuration's choice, which only
+    # matters when the mode is :tunable
+    counted_tile_loops = get(params, :counted_tile_loops, false)
+    counted_tile_loops isa Bool || throw(ConfigError("counted_tile_loops must be true or false, not $(counted_tile_loops)"))
+
     return Config(
         #= Params =#
         gemm_shape,
@@ -328,5 +337,8 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
         #= CTA Swizzle function =#
         cta_swizzle,
+
+        #= Counted tile loops =#
+        counted_tile_loops,
     )
 end

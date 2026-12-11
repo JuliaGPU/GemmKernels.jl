@@ -179,10 +179,13 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # generate a unique id/path for the kernel. this must include everything the
         # generated code depends on: the kernel function itself (the config does not
         # contain it), the target device, and the GemmKernels code (module_build_id
-        # changes whenever GemmKernels or one of its dependencies is recompiled).
+        # changes whenever GemmKernels or one of its dependencies is recompiled), and the
+        # tile loop mode (Tiling.tile_loop_mode, which is set at run time).
+        loop_mode = Tiling.tile_loop_mode()
         id = hash((Base.module_build_id(GemmKernels), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
-                   maxregs === nothing ? () : (:maxregs, maxregs)))
+                   maxregs === nothing ? () : (:maxregs, maxregs),
+                   (:tile_loops, loop_mode)))
         tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path

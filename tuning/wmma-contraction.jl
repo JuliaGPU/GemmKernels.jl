@@ -954,10 +954,38 @@ function create_params(row)
     # there is one (phase 3), else what the operator shape implies (see OP_SHAPES)
     OPERATOR = operator_of(row)
 
+    # rolled or counted tile loops, which the kernels follow when the tile loop mode is :tunable
+    # (see TILE_LOOPS): the LOOPS column where there is one (phase 3), else TILE_LOOPS_SWEEP
+    LOOPS = loops_of(row)
+
     (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
-       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR)
+       INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS)
 end
+
+# Counted tile loops (10 December 2026; see GemmKernels.Tiling.tile_loop_mode). GK_TILE_LOOPS:
+# on (the default since 11 December 2026: all of them counted, which LLVM unrolls fully: p50's
+# retune was 4.4% faster in geomean than p33 on the RTX 2080 Ti, 3.8% on the RTX 4070), off (the
+# kernels' loops over tile iterators as before), or tunable (as each configuration says: its
+# LOOPS, rolled or counted; p51: rolled never more than 0.5% faster in phase 3, so an option).
+# GK_COUNTED_TILE_LOOPS=1 (as in p47-p50) means on, =0 off. Every process that compiles kernels
+# sets the mode when it loads this file.
+const TILE_LOOPS = let v = get(ENV, "GK_TILE_LOOPS", get(ENV, "GK_COUNTED_TILE_LOOPS", "1") == "1" ? "on" : "off")
+    v in ("off", "on", "tunable") || error("GK_TILE_LOOPS must be off, on or tunable, not $v")
+    Symbol(v)
+end
+GemmKernels.Tiling.set_tile_loop_mode!(TILE_LOOPS)
+# With GK_TILE_LOOPS=tunable, the loops of configurations without a LOOPS column, i.e. of the
+# sweep's (GK_TILE_LOOPS_SWEEP, default counted: p50's sweep with counted loops found the
+# better configurations); phase 3 then times each candidate with both and keeps the faster
+# (LOOPS; see tune.jl's phase3_variants).
+const TILE_LOOPS_SWEEP = let v = get(ENV, "GK_TILE_LOOPS_SWEEP", "counted")
+    v in ("rolled", "counted") || error("GK_TILE_LOOPS_SWEEP must be rolled or counted, not $v")
+    v
+end
+loops_of(row) = hasproperty(row, :LOOPS) && !ismissing(row.LOOPS) && !isempty(row.LOOPS) ? String(row.LOOPS) : TILE_LOOPS_SWEEP
+# the loops a configuration's kernels actually get in this mode
+effective_loops(row) = TILE_LOOPS === :off ? "rolled" : TILE_LOOPS === :on ? "counted" : loops_of(row)
 
 # copies: the sliced kernels' scheme of passing C and D through shared memory (see
 # Kernel.SLICE_COPIES; a configuration's COPIES, which tune.jl's phase 3 chooses)
@@ -1155,7 +1183,7 @@ end
 function write_best_configs_csv(best_configs, path)
     us(times) = round(1e6 * minimum(times); digits = 2)
     pct(ours, theirs) = round(100 * minimum(theirs) / minimum(ours); digits = 1)
-    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR]
+    cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :PERMUTE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :ALPHA, :COPIES, :OPERATOR, :LOOPS]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
     # the SM clock (MHz) right after the fastest run of each (results from before tune.jl
