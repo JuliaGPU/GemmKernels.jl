@@ -352,10 +352,15 @@ lean_direct(::Type{<:GETTLayoutLeanRowMajor{T, IT, d1, m1, s1, d2, m2, s2, st, s
 
 # The 1-based element offset of logical position (G1, G2), as straight-line code in IT (with
 # `base` zero: the 0-based offset, in IT).
+# Always inlined: Julia's inliner left it a call, in 92 of the 479 fastest kernels on an RTX 4070,
+# among them the best of TC7, 31, 33, 35, 36, 38-40, 43, 44 and 46. (Not with a default for
+# `base`: the generated method then loses its inline flag, whether @inline stands in front or
+# Expr(:meta, :inline) in the body; hence the method for base 1 below.)
 @generated function lean_offset(::Type{IT}, G1, G2, ::Val{divT1}, ::Val{modT1}, ::Val{strides1},
-                                ::Val{divT2}, ::Val{modT2}, ::Val{strides2}, ::Val{base} = Val(1)) where
+                                ::Val{divT2}, ::Val{modT2}, ::Val{strides2}, ::Val{base}) where
                                 {IT, divT1, modT1, strides1, divT2, modT2, strides2, base}
     ex = quote
+        $(Expr(:meta, :inline))
         g1 = G1 % $IT
         g2 = G2 % $IT
         offset = $(IT(base))
@@ -372,6 +377,8 @@ lean_direct(::Type{<:GETTLayoutLeanRowMajor{T, IT, d1, m1, s1, d2, m2, s2, st, s
     push!(ex.args, base == 1 ? :(return Int(offset)) : :(return offset))
     return ex
 end
+@inline lean_offset(::Type{IT}, G1, G2, d1::Val, m1::Val, s1::Val, d2::Val, m2::Val, s2::Val) where {IT} =
+    lean_offset(IT, G1, G2, d1, m1, s1, d2, m2, s2, Val(1))
 
 @inline lean_offset(::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2},
                     tile) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
