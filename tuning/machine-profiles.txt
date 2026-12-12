@@ -1,0 +1,51 @@
+# Machine profiles: per GPU, the tuner's phase-3 options worth trying (see machine-profile.jl;
+# used with GK_MACHINE_PROFILE=auto). Each from training runs: phase 3 with all of the options
+# on the 48 TCCG contractions, and phase3opts.py's summary: how much slower each TC's fastest
+# kernel without an option or value. The runs: p59 (11 December 2026, phase 3 again on p50's
+# sweeps) and p64/p65 (12 December, fresh sweeps of all 48 TCs with the same code on all three
+# GPUs). A value is dropped when no TC in any of the runs would be more than about 1% slower
+# without it, which is within the noise between runs (up to 2% for the same kernel). One run is
+# not enough: which values matter depends on the configurations a sweep found (direct pointers
+# on the RTX 2080 Ti: at most 0.7% in p59, up to 2.0% on 8 TCs in p65). Learn a new GPU's profile
+# from at least two sweeps.
+
+[NVIDIA GeForce RTX 2080 Ti]
+# hydor. Shared layouts: without them 12 TCs more than 1% slower in both runs (p59: TC32 4.1%,
+# TC18 3.7%, TC33 2.7%; p65: TC9 4.7%, TC32 3.0%, TC35 2.7%); without swizzle at most 0.9%,
+# without swizzle_all 1.4-1.5% (TC10).
+GK_SHARED_PADDING = tunable
+GK_SHARED_PADDING_SWEEP = default
+GK_SHARED_PADDING_TUNE = default,swizzle_all
+# Direct pointers: at most 0.7% in p59 (TC23), but 8 TCs 1.3-2.0% in p65 (TC26 2.0%, TC29 1.7%,
+# TC24 1.6%, TC25 1.6%, TC23 1.5%, TC27 1.5%, TC20 1.3%, TC17 1.3%); without them, the profile
+# was 0.41% slower than all of the options in p65's confirmation (9 TCs more than 1%).
+GK_DIRECT_POINTERS = tunable
+GK_DIRECT_POINTERS_SWEEP = off
+# 128 registers: TC18 3.0% in p59, TC17 3.3% in p65 (single-stage kernels with 256 threads);
+# with 128 threads, single-stage kernels about as fast, the pipelined ones 7 to 39 times slower.
+GK_MAXREGS_TUNE = 128
+GK_MAXREGS_KERNELS = singlestage
+
+[NVIDIA GeForce RTX 4070]
+# ripper. Shared layouts: at most 1.0% (TC26) in p59, 0.9% (TC26) in p65.
+GK_SHARED_PADDING = default
+# Direct pointers: TC15 1.8%, TC17 1.1% in p59; at most 0.9% (TC17) in p65.
+GK_DIRECT_POINTERS = tunable
+GK_DIRECT_POINTERS_SWEEP = off
+# 128 registers: TC26 2.0% in both runs, TC17 1.1% in p59; single-stage kernels with 256 threads
+# 17-20% faster, with 128 0-9%; pipelined ones 2.3 to 3.4 times slower.
+GK_MAXREGS_TUNE = 128
+GK_MAXREGS_KERNELS = singlestage
+
+[NVIDIA RTX 6000 Ada Generation]
+# rapper (sm_89, like the RTX 4070, but its own profile: the RTX 4070's was 0.56% slower than all
+# of the options here, 5 TCs more than 1%, TC19 12.6%). From p64 only, so far. Shared layouts:
+# without them 5 TCs more than 1% slower (TC5 8.2%, TC46 2.0%, TC35 1.9%, TC21 1.7%, TC38 1.6%);
+# without swizzle at most 0.6% (TC48), without swizzle_all TC21 1.7%, TC46 1.3%, TC5 1.0%.
+GK_SHARED_PADDING = tunable
+GK_SHARED_PADDING_SWEEP = default
+GK_SHARED_PADDING_TUNE = default,swizzle_all
+# Direct pointers: 8 TCs 1.1-4.8% (TC35 4.8%, TC18 4.6%, TC5 3.1%, TC28 2.7%, TC30 2.6%, TC38 2.6%).
+GK_DIRECT_POINTERS = tunable
+GK_DIRECT_POINTERS_SWEEP = off
+# 128 registers: no TC faster (fastest in 2 TCs, by less than 0.1%), so not tried.
