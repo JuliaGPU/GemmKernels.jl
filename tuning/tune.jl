@@ -507,6 +507,21 @@ const BENCHMARK_PAUSE = parse(Float64, get(ENV, "GK_BENCHMARK_PAUSE", "0"))
 const BENCHMARK_COOLING = parse(Float64, get(ENV, "GK_BENCHMARK_COOLING", "0"))
 benchmark_pause(times) = BENCHMARK_PAUSE + BENCHMARK_COOLING * (isempty(times) ? 0.0 : last(times))
 
+# GK_PHASE3_DATA (14 December 2026): what phase 3 (benchmark_problem) times its variants on.
+# random (the default): before every timed run, the tensors are filled as the sweep fills them
+# for that variant (initialize_data with its parameters: random values, the padding zero), and as
+# phase 1 fills them for cuTENSOR's (random values throughout). allocated: as before, the tensors
+# as allocate_data returns them, never filled, which in practice are all zeros. Values do not
+# change how many instructions run, but they do change the power drawn, and at a power limit the
+# clock: on an RTX 6000 Ada (300 W), our kernels of TC20-30 took 25-34% longer on random values
+# than on zeros, cuTENSOR's own choice 6-9%; an RTX 4070 and an RTX 2080 Ti did not change.
+# Phase 3 thus timed on zeros what the sweep had ranked on random values, chose among the
+# variants at a power draw no real input has, and timed cuTENSOR on zeros as well.
+const PHASE3_DATA = lowercase(strip(get(ENV, "GK_PHASE3_DATA", "random")))
+PHASE3_DATA in ("random", "allocated") || error("GK_PHASE3_DATA must be random or allocated, not $PHASE3_DATA")
+# (before a timed run: the variant's tensors filled, and done, so that none of that is timed)
+fill_phase3_data(v) = PHASE3_DATA == "random" ? (v.init(); synchronize()) : nothing
+
 # Idle-clock measurements (GK_CLOCK_CHECK=1, the default; 0 turns this off). With unlocked
 # clocks, a GPU that has been idle for a while runs the next kernel at a low clock: in the 2
 # December sweep on the RTX 6000 Ada, the first measurement of 17 of the 48 TCs (the one the
@@ -1346,7 +1361,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     else
         gett_args = prepare_baseline(problem, data...; algo = :gett)
         push!(variants, (; kind = :gett, config = nothing, times = baseline_times, clocks = baseline_clocks,
-                           run = () -> execute_baseline(problem, data...; gett_args...)))
+                           run = () -> execute_baseline(problem, data...; gett_args...),
+                           init = () -> initialize_data(problem, data...)))
     end
     baseline_own_times = Float64[]
     baseline_own_clocks = Float64[]
@@ -1354,7 +1370,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         own_args = prepare_baseline(problem, data...; algo = :default)
         execute_baseline(problem, data...; own_args...)
         push!(variants, (; kind = :own, config = nothing, times = baseline_own_times, clocks = baseline_own_clocks,
-                           run = () -> execute_baseline(problem, data...; own_args...)))
+                           run = () -> execute_baseline(problem, data...; own_args...),
+                           init = () -> initialize_data(problem, data...)))
     catch err
         @error "cuTENSOR with its own choice of algorithm failed on $problem: $(sprint(showerror, err))"
         append!(baseline_own_times, fill(Inf, BENCHMARK_SAMPLES))
@@ -1382,6 +1399,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                 end
                 push!(variants, (; kind = :ours, config = opconfig, alpha, copies = string(copies), times = Float64[], clocks = Float64[],
                                    run = () -> execute(problem, data...; args...), plan = args.plan,
+                                   init = () -> initialize_data(problem, data...; params...),
                                    # the same variant without a register limit (see phase3_maxregs)
                                    maxregs = isempty(maxregs) ? nothing : parse(Int, maxregs),
                                    twin = (objectid(config), op, loops, shared, direct, string(copies), alpha)))
@@ -1418,6 +1436,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             # pause, longer after long runs, and wait out any throttling
             pause = benchmark_pause(v.times)
             pause > 0 && sleep(pause)
+            fill_phase3_data(v)
             wait_if_throttling()
             prof = CUDA.@profile concurrent=false v.run()
             push!(v.times, device_time(prof))
@@ -1459,6 +1478,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             k = mod1(r + j, length(distinct))
             pause = benchmark_pause(fresh[k])
             pause > 0 && sleep(pause)
+            fill_phase3_data(distinct[k])
             wait_if_throttling()
             prof = CUDA.@profile concurrent=false distinct[k].run()
             push!(fresh[k], device_time(prof))
