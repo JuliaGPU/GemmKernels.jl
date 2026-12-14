@@ -972,6 +972,28 @@ normalize_time(t, clock, ref) = (isnan(ref) || isnan(clock) || clock < ref / 2) 
 # the SM clock of the fastest of a series of measurements
 clock_of_best(times, clocks) = length(clocks) == length(times) && !isempty(times) ? clocks[argmin(times)] : NaN
 
+# GK_FLUSH_L2=1 (12 December 2026; default 0): before every timed execution (the sweep's, phase
+# 1's, phase 3's and its confirmation's), twice the L2's size of other data is read and written,
+# so that no execution finds its data in the L2 from the one before. Back to back, the small
+# contractions on an RTX 6000 Ada (96 MB of L2) ran up to 2.7 times faster than flushed, and our
+# speed as a share of cuTENSOR's changed by up to 70 points, more in some processes than in
+# others; on an RTX 2080 Ti and an RTX 4070 by at most 4 points. Each process allocates its own
+# buffer, the first time it flushes (call it once before the first CUDA.@profile of a function:
+# see the note on compiling after CUDA.@profile in measure_config).
+const FLUSH_L2 = get(ENV, "GK_FLUSH_L2", "0") == "1"
+const L2_FLUSH_BUFFER = Ref{Any}(nothing)
+function flush_l2()
+    FLUSH_L2 || return
+    buf = L2_FLUSH_BUFFER[]
+    if buf === nothing
+        l2 = CUDA.attribute(device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+        buf = L2_FLUSH_BUFFER[] = CUDA.zeros(UInt32, 2 * l2 ÷ 4)
+    end
+    buf .+= UInt32(1)
+    synchronize()
+    return
+end
+
 # take time measurements; also returns the SM clock after every measurement (see sm_clock)
 function measure_config(problem, config, max_time, filter = "profiler", verify_all = false,
                         reference_path = nothing, ref_clock = NaN)
@@ -1037,6 +1059,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # that passed the `slow` check. Running them here puts them in the compile cache.
         initialize_data(problem, data...; params...)
         adapt(Array, execute(problem, data...; args...))
+        flush_l2()
         synchronize()
     end
 
@@ -1072,7 +1095,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         isnan(c) || (MAX_CLOCK_SEEN[] = max(MAX_CLOCK_SEEN[], c))
         return t, c
     end
-    profiled() = device_time(CUDA.@profile concurrent=false execute(problem, data...; args...))
+    profiled() = (flush_l2(); device_time(CUDA.@profile concurrent=false execute(problem, data...; args...)))
 
     # first measurement: check if the configuration is even worth measuring; with a reference
     # clock (GK_RANK=cycles), on times normalized to it, and the event time returned is too
@@ -1086,8 +1109,8 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         # measurements, which come from the profiler only
         filtering = @elapsed begin
             event_raw, event_clock = checked() do
-                min(CUDA.@elapsed(execute(problem, data...; args...)),
-                    CUDA.@elapsed(execute(problem, data...; args...)))
+                min((flush_l2(); CUDA.@elapsed(execute(problem, data...; args...))),
+                    (flush_l2(); CUDA.@elapsed(execute(problem, data...; args...))))
             end
         end
         event_time = normalize_time(event_raw, event_clock, ref_clock)
@@ -1118,6 +1141,7 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
     initializing = @elapsed CUDA.@sync initialize_data(problem, data...; params...)
     settling += @elapsed wait_if_throttling()
     measuring += @elapsed begin
+        flush_l2()
         prof = CUDA.@profile concurrent=false begin
             result = execute(problem, data...; args...)
         end
@@ -1430,6 +1454,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     # again (they are logged, with their one time). With all of phase 3's options, some register
     # limits made kernels 30 times slower (RTX 2080 Ti), and the pauses after them half an hour.
     dropped = []
+    flush_l2()   # (compiles its kernel before the first CUDA.@profile below)
     for r in 1:BENCHMARK_SAMPLES
         for j in 0:length(variants)-1
             v = variants[mod1(r + j, length(variants))]
@@ -1438,6 +1463,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             pause > 0 && sleep(pause)
             fill_phase3_data(v)
             wait_if_throttling()
+            flush_l2()
             prof = CUDA.@profile concurrent=false v.run()
             push!(v.times, device_time(prof))
             push!(v.clocks, sm_clock())
@@ -1480,6 +1506,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             pause > 0 && sleep(pause)
             fill_phase3_data(distinct[k])
             wait_if_throttling()
+            flush_l2()
             prof = CUDA.@profile concurrent=false distinct[k].run()
             push!(fresh[k], device_time(prof))
         end
@@ -1672,6 +1699,7 @@ end
 
 function main()
     @info "Started tuning script."
+    FLUSH_L2 && println("GK_FLUSH_L2: the L2 is flushed before every timed execution")
     @isdefined(MAX_TUPLE_SPLAT) &&
         @info "GPUCompiler's max_tuple_splat is $MAX_TUPLE_SPLAT: configurations with more accumulator fragments per warp are not compiled."
 
@@ -1746,6 +1774,7 @@ function main()
                     # warm-up
                     args = prepare_baseline(problem, data...; algo)
                     execute_baseline(problem, data...; args...)
+                    flush_l2()
                     wait_if_throttling()
 
                     # measure, with a pause before every run so that the GPU stays cool, as in
@@ -1756,6 +1785,7 @@ function main()
                         pause = benchmark_pause(measurements)
                         pause > 0 && sleep(pause)
                         wait_if_throttling()
+                        flush_l2()
                         prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
                         cur_time = device_time(prof)
                         push!(measurements, cur_time)
