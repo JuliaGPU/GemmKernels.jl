@@ -147,7 +147,7 @@ async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 # there are too few output tiles to fill the GPU and K is long enough to divide: it is tried for
 # contractions with fewer than 256 output tiles of 128 × 128 (under two waves on a GPU with
 # 108-142 SMs) and K of at least 1024 (in the TCCG suite: TC13, TC14 and TC19), with these
-# numbers of parts (GK_SPLIT_K; "1" disables it). Only singlestage and the async kernels
+# numbers of parts (GK_SPLIT_K; "1" disables it). Only singlestage, the pipelined and the async kernels
 # support it; precheck_config rejects the other combinations without a worker.
 const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), ','))
 
@@ -819,9 +819,9 @@ function precheck_config(config; max_shmem)
     # split-K, and have no sliced variant
     direct = kernel_direct(kernel_str)
     direct && ((OP_M, OP_N) != (16, 8) || SPLIT_K != 1 || slices > 1) && return rejected
-    # plan_matmul: split-K needs singlestage or an async kernel, and at most one part per K-tile
+    # plan_matmul: split-K needs singlestage, a pipelined or an async kernel (not sliced or direct:
+    # see above), and at most one part per K-tile
     if SPLIT_K != 1
-        kernel_str in ("pipelined", "pipelined_ng") && return rejected
         p = precheck_problem(config)
         padded = precheck_padded(config, multiples)
         k_tiles = cld(prod(padded[p.Kmodes]), BLOCK_K)

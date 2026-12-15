@@ -127,8 +127,9 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         k_tiles = cld(conf.matmul_shape.K, conf.block_shape.K)
         1 ≤ split_k ≤ k_tiles ||
             throw(ConfigError("split_k must be between 1 and the number of K-tiles ($k_tiles), but is $split_k"))
-        kernel isa typeof(Kernel.matmul_singlestage) || kernel isa Kernel.MatmulPipelinedAsync ||
-            throw(ConfigError("Split-K is only supported by matmul_singlestage and matmul_pipelined_async, not $kernel"))
+        kernel isa Union{typeof(Kernel.matmul_singlestage), typeof(Kernel.matmul_pipelined),
+                         typeof(Kernel.matmul_pipelined_ng), Kernel.MatmulPipelinedAsync} ||
+            throw(ConfigError("Split-K is only supported by matmul_singlestage, matmul_pipelined, matmul_pipelined_ng and matmul_pipelined_async, not $kernel"))
         # every part stores its partial sum to shared memory through this transform
         is_identity_transform(transform_regs_to_shared_d) ||
             throw(ConfigError("Split-K needs the identity as transform_regs_to_shared_d"))

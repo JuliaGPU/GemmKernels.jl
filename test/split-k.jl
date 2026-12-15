@@ -37,7 +37,7 @@ end
 
 @testset "Split-K" begin
     if CUDA.functional()
-        kernels = Any[Kernel.matmul_singlestage]
+        kernels = Any[Kernel.matmul_singlestage, Kernel.matmul_pipelined, Kernel.matmul_pipelined_ng]
         capability(device()) ≥ v"8.0" && push!(kernels, Kernel.matmul_pipelined_async(3),
                                                 Kernel.matmul_pipelined_async(3; double_buffer = true))
 
@@ -67,8 +67,8 @@ end
             # more parts than K-tiles (5), or none
             @test_throws GemmKernels.ConfigError GemmKernels.plan_matmul(config, a, b, c, d; split_k = 6)
             @test_throws GemmKernels.ConfigError GemmKernels.plan_matmul(config, a, b, c, d; split_k = 0)
-            # kernels without split-K support
-            for kernel in [Kernel.matmul_pipelined, Kernel.matmul_pipelined_ng]
+            # kernels without split-K support (the sliced kernels)
+            for kernel in [Kernel.matmul_singlestage_sliced(2), Kernel.matmul_sliced(Kernel.matmul_pipelined, 2)]
                 @test_throws GemmKernels.ConfigError GemmKernels.plan_matmul(config, a, b, c, d; kernel, split_k = 2)
             end
             # a transform on the partial tiles would be applied to each part separately

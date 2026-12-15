@@ -128,7 +128,7 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, 520],
                                               data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
-            split_kernels = Any[Kernel.matmul_singlestage]
+            split_kernels = Any[Kernel.matmul_singlestage, Kernel.matmul_pipelined, Kernel.matmul_pipelined_ng]
             capability(device()) ≥ v"8.0" && push!(split_kernels, Kernel.matmul_pipelined_async(3))
             for split in [2, 3, 4], kernel in split_kernels
                 params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
