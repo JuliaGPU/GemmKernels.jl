@@ -511,6 +511,52 @@ const PHASE3_CONFIRM_LOG = get(ENV, "GK_PHASE3_CONFIRM_LOG", "")
 # differ by 1-2%. One row per kernel and problem in the log, and a line in the output.
 const PHASE3_WRITEBACK = parse(Int, get(ENV, "GK_PHASE3_WRITEBACK", "0"))
 const PHASE3_WRITEBACK_LOG = get(ENV, "GK_PHASE3_WRITEBACK_LOG", "")
+# cuTENSOR's fastest plan, for the progress report only (15 December 2026): GK_CUTENSOR_FASTEST
+# names a CSV of cuTENSOR's plans as cutensor-candidates.jl writes it (columns name, status and
+# time_us; one row per plan). Per problem, the fastest of its plans with status ok or repeat is
+# shown beside the forced GETT and heuristics targets, and the best time as a percentage of it.
+# It ranks nothing and stops nothing: it was timed in another process, perhaps at another clock.
+# (The plans' kernel names hold commas, in quoted fields: csv_fields splits a line around them.)
+function csv_fields(line)
+    fields, field, quoted, i = String[], IOBuffer(), false, firstindex(line)
+    while i <= lastindex(line)
+        c = line[i]
+        if quoted && c == '"' && i < lastindex(line) && line[nextind(line, i)] == '"'
+            print(field, '"'); i = nextind(line, i)
+        elseif c == '"'
+            quoted = !quoted
+        elseif c == ',' && !quoted
+            push!(fields, String(take!(field)))
+        else
+            print(field, c)
+        end
+        i = nextind(line, i)
+    end
+    push!(fields, String(take!(field)))
+    return fields
+end
+const CUTENSOR_FASTEST_FILE = get(ENV, "GK_CUTENSOR_FASTEST", "")
+const CUTENSOR_FASTEST = let fastest = Dict{String, Float64}()
+    if !isempty(CUTENSOR_FASTEST_FILE)
+        isfile(CUTENSOR_FASTEST_FILE) || error("GK_CUTENSOR_FASTEST: no file $CUTENSOR_FASTEST_FILE")
+        lines = readlines(CUTENSOR_FASTEST_FILE)
+        header = csv_fields(first(lines))
+        cols = Dict(c => findfirst(==(c), header) for c in ("name", "status", "time_us"))
+        any(isnothing, values(cols)) &&
+            error("GK_CUTENSOR_FASTEST: $CUTENSOR_FASTEST_FILE has no name, status or time_us column")
+        for line in lines[2:end]
+            f = csv_fields(line)
+            length(f) == length(header) || continue
+            f[cols["status"]] in ("ok", "repeat") || continue
+            t = tryparse(Float64, f[cols["time_us"]])
+            (t === nothing || !isfinite(t)) && continue
+            name = f[cols["name"]]
+            fastest[name] = min(get(fastest, name, Inf), 1e-6 * t)
+        end
+    end
+    fastest
+end
+cutensor_fastest(problem) = get(CUTENSOR_FASTEST, problem.name, NaN)
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
@@ -1781,6 +1827,8 @@ function main()
     @info "Started tuning script."
     FLUSH_L2 && println("GK_FLUSH_L2=$(FLUSH_L2_MODE): the L2 is flushed before every timed execution",
                         FLUSH_L2_MODE == "clean" ? ", read-only (left with no modified lines)" : ", written (left full of modified lines)")
+    isempty(CUTENSOR_FASTEST_FILE) ||
+        println("GK_CUTENSOR_FASTEST=$(CUTENSOR_FASTEST_FILE): cuTENSOR's fastest plans for $(length(CUTENSOR_FASTEST)) problems, shown in the progress (not timed here)")
     PHASE3_WRITEBACK > 0 && println("GK_PHASE3_WRITEBACK=$(PHASE3_WRITEBACK): phase 3 also times its best, cuTENSOR's GETT and its own choice with their output's write-back, into $(PHASE3_WRITEBACK_LOG)")
     @isdefined(MAX_TUPLE_SPLAT) &&
         @info "GPUCompiler's max_tuple_splat is $MAX_TUPLE_SPLAT: configurations with more accumulator fragments per warp are not compiled."
@@ -2310,10 +2358,13 @@ function main()
                 get(baseline_own_performances, problem, NaN)
             end
     end
-    # "12.3% of forced GETT, 45.6% of cuTENSOR heuristics": a best time against both targets
-    percentages(best, gett, own) =
+    # "12.3% of forced GETT, 45.6% of cuTENSOR heuristics, 10.2% of cuTENSOR's fastest plan": a
+    # best time against both targets, and against cuTENSOR's fastest plan where GK_CUTENSOR_FASTEST
+    # gives it
+    percentages(best, gett, own, fastest = NaN) =
         "$(round(100 * gett / best; digits=2))% of forced GETT" *
-        (isfinite(own) ? ", $(round(100 * own / best; digits=2))% of cuTENSOR heuristics" : "")
+        (isfinite(own) ? ", $(round(100 * own / best; digits=2))% of cuTENSOR heuristics" : "") *
+        (isfinite(fastest) ? ", $(round(100 * fastest / best; digits=2))% of cuTENSOR's fastest plan" : "")
     # a configuration's time as it is ranked
     ranked_time(config) = normalize_time(config.time, config.sm_clock, ref_clock)
 
@@ -2477,7 +2528,7 @@ function main()
                 (RANK == "cycles" ? "; ranked by cycles: $(prettytime(target_time)) at $(ref_clock) MHz" : "") *
                 (EXHAUSTIVE ? "" : "; stops when faster than $(prettytime(stop_target(target_time, own_target_time))) (GK_TARGET=$TARGET)"))
         if best_time != Inf
-            println(" - best time so far: $(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))")
+            println(" - best time so far: $(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time, cutensor_fastest(problem))))")
             if !EXHAUSTIVE && best_time < stop_target(target_time, own_target_time)
                 println("   fast enough already (GK_TARGET=$TARGET)")
                 continue
@@ -3344,8 +3395,10 @@ function main()
                             push!(vals, ("target forced GETT time", prettytime(target_time)))
                             isfinite(own_target_time) &&
                                 push!(vals, ("target cuTENSOR heuristics time", prettytime(own_target_time)))
+                            isfinite(cutensor_fastest(problem)) &&
+                                push!(vals, ("cuTENSOR's fastest plan time", prettytime(cutensor_fastest(problem))))
                             if !isinf(best_time)
-                                push!(vals, ("best time", "$(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time)))"))
+                                push!(vals, ("best time", "$(prettytime(best_time)) ($(percentages(best_time, target_time, own_target_time, cutensor_fastest(problem))))"))
                             end
 
                             push!(vals, ("", ""))
@@ -3523,6 +3576,8 @@ function main()
                     perf_percentage = round(100 * target_time / best_time; digits=2)
                     own_note = isfinite(own_target_time) ?
                         "; $(prettytime(own_target_time)) for cuTENSOR heuristics ($(round(100 * own_target_time / best_time; digits=2))%)" : ""
+                    isfinite(cutensor_fastest(problem)) && (own_note *=
+                        "; $(prettytime(cutensor_fastest(problem))) for cuTENSOR's fastest plan ($(round(100 * cutensor_fastest(problem) / best_time; digits=2))%)")
                     println(" - final result: $(prettytime(best_time)) / $(prettytime(target_time)) ($perf_percentage%)$own_note, after processing $(round(100*(new_count)/total_count; digits=2))% ($(new_count)/$(total_count)) additional configurations")
                 end)
             end
