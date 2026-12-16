@@ -1431,9 +1431,21 @@ end
             a_tile = translate_offset(step_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
             @inbounds @immutable a_frags[buf, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
         end
-        @loopinfo unroll for j = 1 : num_fragments_n
-            b_tile = translate_offset(step_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable b_frags[buf, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
+        if Operator.has_b_pair(conf.operator, conf.shared_b_layout) && num_fragments_n % 2 == 0
+            # two fragments per load (see Operator.has_b_pair)
+            @loopinfo unroll for jj = 1 : num_fragments_n ÷ 2
+                j = 2 * jj - 1
+                b_tile = translate_offset(step_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
+                b_tile2 = translate_offset(step_tile.KN, (K = 0, N = j*conf.compute_op_shape.N))
+                b1, b2 = Operator.load_b_pair(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile)
+                @inbounds @immutable b_frags[buf, j] = transf_sh2rf_b(b1, b_tile)
+                @inbounds @immutable b_frags[buf, j + 1] = transf_sh2rf_b(b2, b_tile2)
+            end
+        else
+            @loopinfo unroll for j = 1 : num_fragments_n
+                b_tile = translate_offset(step_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
+                @inbounds @immutable b_frags[buf, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
+            end
         end
         return a_frags, b_frags
     end
@@ -1454,65 +1466,78 @@ end
         a_frags, b_frags = load_frags(a_frags, b_frags, 1, 1, 0)
     end
 
+    # One K-tile on stage buffer s, one compute_op_shape.K step at a time, the fragments of the
+    # next step loaded while the tensor cores work on the current one. Its last step moves on to
+    # K-tile kt + 1: also after the last K-tile, when it copies nothing and loads fragments that
+    # are not used, so that every K-tile runs the same code (16 December 2026: a test there, and
+    # the test per K-tile of the loop below, made the compiler move the fragments between
+    # registers, 0.8-0.9 moves per tensor-core instruction in p127). (Its names must not be the
+    # kernel's: a closure that assigns to a variable of the kernel boxes it, e.g. kt_next above.)
+    @inline function k_step(kt, s, a_frags, b_frags, c_frags)
+        @loopinfo unroll for (step, warp_k) = enumerate(0 : conf.compute_op_shape.K : block_tile.size.K - 1)
+            cur_buf = mod1(step, 2)
+            nxt_buf = mod1(step + 1, 2)
+
+            if step < block_tile.size.K ÷ conf.compute_op_shape.K
+                # the fragments of the next step of this K-tile
+                a_frags, b_frags = load_frags(a_frags, b_frags, nxt_buf, s, warp_k + conf.compute_op_shape.K)
+            else
+                # The last step: move on to K-tile kt + 1. Before this point, STAGES + kt
+                # groups were committed, and K-tile kt + 1 is in group kt + 1, so it has
+                # arrived once at most STAGES - 2 groups are still pending. The barrier makes
+                # the copies of all threads visible, and guarantees that every warp has loaded
+                # all its fragments of K-tile kt, whose buffer is refilled below.
+                AsyncCopy.wait(Val(STAGES - 2))
+                sync_threads()
+
+                kt_copy = kt + STAGES
+                if kt_copy < NUM_K_TILES
+                    copy_tile(kt_copy, s)
+                end
+                AsyncCopy.commit()
+
+                a_frags, b_frags = load_frags(a_frags, b_frags, nxt_buf, mod1(s + 1, STAGES), 0)
+            end
+
+            # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_op_shape.K matrix
+            #         product within one warp
+            @loopinfo unroll for i = 1 : num_fragments_m
+                @loopinfo unroll for j = 1 : num_fragments_n
+                    @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[cur_buf, i], b_frags[cur_buf, j], c_frags[i, j])
+                end
+            end
+        end
+
+        # Every K-tile starts with buffer 1, and its last step loaded the next K-tile's
+        # first fragments into buffer mod1(STEPS + 1, 2): buffer 1 when a K-tile has an
+        # even number of steps, buffer 2 when it has an odd number, i.e. one step
+        # (BLOCK_K = OP_K). Then move them into buffer 1 (register moves the compiler
+        # can rename away), or that K-tile would compute with the previous one's.
+        if isodd(block_tile.size.K ÷ conf.compute_op_shape.K)
+            @loopinfo unroll for i = 1 : num_fragments_m
+                @inbounds @immutable a_frags[1, i] = a_frags[2, i]
+            end
+            @loopinfo unroll for j = 1 : num_fragments_n
+                @inbounds @immutable b_frags[1, j] = b_frags[2, j]
+            end
+        end
+        return a_frags, b_frags, c_frags
+    end
+
     # The K-tile loop is unrolled by STAGES: K-tile kt uses stage buffer s = kt % STAGES + 1,
     # which in the unrolled body is a compile-time constant, so the addresses of the copies
     # and the fragment loads need no division and can be computed once instead of per K-tile.
-    for kt0 = 0 : STAGES : NUM_K_TILES - 1
+    # It runs over whole groups of STAGES K-tiles, the rest after it (as the kernel above).
+    NUM_FULL_K_TILES = NUM_K_TILES - NUM_K_TILES % STAGES
+    for kt0 = 0 : STAGES : NUM_FULL_K_TILES - 1
         @loopinfo unroll for s = 1 : STAGES
-            kt = kt0 + s - 1
-            if kt < NUM_K_TILES
-                stage = s
-
-                # (3.3) Calculate a compute_warp.M x compute_warp.N tile of D, one compute_op_shape.K
-                #       step at a time
-                @loopinfo unroll for (step, warp_k) = enumerate(0 : conf.compute_op_shape.K : block_tile.size.K - 1)
-                    cur_buf = mod1(step, 2)
-                    nxt_buf = mod1(step + 1, 2)
-
-                    if step < block_tile.size.K ÷ conf.compute_op_shape.K
-                        # the fragments of the next step of this K-tile
-                        a_frags, b_frags = load_frags(a_frags, b_frags, nxt_buf, stage, warp_k + conf.compute_op_shape.K)
-                    elseif kt + 1 < NUM_K_TILES
-                        # The last step: move on to K-tile kt + 1. Before this point, STAGES + kt
-                        # groups were committed, and K-tile kt + 1 is in group kt + 1, so it has
-                        # arrived once at most STAGES - 2 groups are still pending. The barrier makes
-                        # the copies of all threads visible, and guarantees that every warp has loaded
-                        # all its fragments of K-tile kt, whose buffer is refilled below.
-                        AsyncCopy.wait(Val(STAGES - 2))
-                        sync_threads()
-
-                        kt_next = kt + STAGES
-                        if kt_next < NUM_K_TILES
-                            copy_tile(kt_next, s)
-                        end
-                        AsyncCopy.commit()
-
-                        a_frags, b_frags = load_frags(a_frags, b_frags, nxt_buf, mod1(s + 1, STAGES), 0)
-                    end
-
-                    # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_op_shape.K matrix
-                    #         product within one warp
-                    @loopinfo unroll for i = 1 : num_fragments_m
-                        @loopinfo unroll for j = 1 : num_fragments_n
-                            @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[cur_buf, i], b_frags[cur_buf, j], c_frags[i, j])
-                        end
-                    end
-                end
-
-                # Every K-tile starts with buffer 1, and its last step loaded the next K-tile's
-                # first fragments into buffer mod1(STEPS + 1, 2): buffer 1 when a K-tile has an
-                # even number of steps, buffer 2 when it has an odd number, i.e. one step
-                # (BLOCK_K = OP_K). Then move them into buffer 1 (register moves the compiler
-                # can rename away), or that K-tile would compute with the previous one's.
-                if isodd(block_tile.size.K ÷ conf.compute_op_shape.K)
-                    @loopinfo unroll for i = 1 : num_fragments_m
-                        @inbounds @immutable a_frags[1, i] = a_frags[2, i]
-                    end
-                    @loopinfo unroll for j = 1 : num_fragments_n
-                        @inbounds @immutable b_frags[1, j] = b_frags[2, j]
-                    end
-                end
-            end
+            a_frags, b_frags, c_frags = k_step(kt0 + s - 1, s, a_frags, b_frags, c_frags)
+        end
+    end
+    @loopinfo unroll for s = 1 : STAGES - 1
+        kt = NUM_FULL_K_TILES + s - 1
+        if kt < NUM_K_TILES
+            a_frags, b_frags, c_frags = k_step(kt, s, a_frags, b_frags, c_frags)
         end
     end
 
