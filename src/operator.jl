@@ -11,9 +11,15 @@ using LLVMLoopInfo: @loopinfo
 # Default definition for padded layouts
 # -------------------------------------
 
-for f in (:fragtype_a, :fragtype_b, :fragtype_accum, :load_a, :load_b, :load_c, :store_d)
+for f in (:fragtype_a, :fragtype_b, :fragtype_accum, :load_a, :load_b, :load_c, :store_d, :has_b_pair, :load_b_pair)
     @eval @inline $f(op, ::Type{Layout.Padded{L, P}}, args...) where {L, P} = $f(op, L, args...)
 end
+
+# Two adjacent B fragments (along N) with one load where the operator can (16 December 2026):
+# has_b_pair(op, layout) says whether load_b_pair(op, layout, workspace, tile) loads the fragment
+# at `tile` and the next one along N together (MMAOp 16 × 8 × 16: one ldmatrix .x4).
+@inline has_b_pair(op, layout) = false
+
 
 # -----------------------------------
 # Default definition for zero layouts
@@ -309,6 +315,39 @@ for (layout_type, mma_layout_type, convert_index_func) in [
             ld = size(workspace, 1)
             addr = MMA.SwizzledAddr{CT}(pointer(workspace, (b[2] + o[2]) * ld + 1), (b[1] + o[1]) % UInt32, ld)
             return MMA.$f(addr, ld, $mma_layout_type, MMA.Config{M, N, K, AT})
+        end
+    end
+end
+
+# load_b_pair for MMAOp 16 × 8 × 16 (see has_b_pair): as load_b, with MMA.load_b_pair
+for (layout_type, mma_layout_type, convert_index_func) in [
+                                        (Layout.ColMajor, MMA.ColMajor, identity),
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity),
+                                        (Layout.RowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                       ]
+    @eval begin
+        @inline has_b_pair(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}) where {CT, AT} = true
+        @inline function load_b_pair(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{$layout_type{CT}}, workspace, tile::Tile) where {CT, AT}
+            linear_base = linearise($convert_index_func(tile.base), size(workspace))
+            linear_offset = linearise($convert_index_func(tile.offset), size(workspace))
+            ptr = pointer(workspace, linear_base) + (linear_offset - 1) * sizeof(CT)
+            return MMA.load_b_pair(ptr, size(workspace, 1), $mma_layout_type, MMA.Config{16, 8, 16, AT})
+        end
+    end
+end
+for (layout_type, mma_layout_type, convert_index_func) in [
+                                        (Layout.UnsafeAlignedColMajor, MMA.ColMajor, identity),
+                                        (Layout.UnsafeAlignedRowMajor, MMA.RowMajor, x -> reverse(Tuple(x))),
+                                       ]
+    @eval begin
+        @inline has_b_pair(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{Layout.Swizzled{$layout_type{CT}}}) where {CT, AT} = true
+        @inline function load_b_pair(::Type{MMAOp{16, 8, 16, CT, AT}}, ::Type{Layout.Swizzled{$layout_type{CT}}}, workspace, tile::Tile) where {CT, AT}
+            b = $convert_index_func(tile.base)
+            o = $convert_index_func(tile.offset)
+            ld = size(workspace, 1)
+            addr = MMA.SwizzledAddr{CT}(pointer(workspace, (b[2] + o[2]) * ld + 1), (b[1] + o[1]) % UInt32, ld)
+            return MMA.load_b_pair(addr, ld, $mma_layout_type, MMA.Config{16, 8, 16, AT})
         end
     end
 end

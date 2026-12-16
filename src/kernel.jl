@@ -1221,12 +1221,24 @@ end
                 @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
             end
 
-            # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers
+            # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers:
+            #         two fragments per load where the operator can (Operator.has_b_pair)
             b_frags = LocalArray{Tuple{num_fragments_n}, Operator.fragtype_b(conf.operator, conf.shared_b_layout)}(undef)
 
-            @loopinfo unroll for j = 1 : num_fragments_n
-                b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
-                @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
+            if Operator.has_b_pair(conf.operator, conf.shared_b_layout) && num_fragments_n % 2 == 0
+                @loopinfo unroll for jj = 1 : num_fragments_n ÷ 2
+                    j = 2 * jj - 1
+                    b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
+                    b_tile2 = translate_offset(warp_tile.KN, (K = 0, N = j*conf.compute_op_shape.N))
+                    b1, b2 = Operator.load_b_pair(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile)
+                    @inbounds @immutable b_frags[j] = transf_sh2rf_b(b1, b_tile)
+                    @inbounds @immutable b_frags[j + 1] = transf_sh2rf_b(b2, b_tile2)
+                end
+            else
+                @loopinfo unroll for j = 1 : num_fragments_n
+                    b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
+                    @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
+                end
             end
 
             # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp

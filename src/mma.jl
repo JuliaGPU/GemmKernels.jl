@@ -231,6 +231,25 @@ a row-major B, whose rows of 8 elements run along N).
     return Fragment{MatrixB, Half2, 2}(unpack(x))
 end
 
+"""
+    MMA.load_b_pair(addr, stride, layout, config)
+
+Load two of the warp's 16 × 8 B fragments, at `addr` and 8 columns (N) further, with one
+`ldmatrix .x4` instead of two `.x2` (16 December 2026; p127: in cuBLAS's shape our async kernel
+issued 0.62 ldmatrix per tensor-core instruction, cuBLAS 0.375). Matrix q of the four (lanes 8q
+to 8q + 7 give its rows' addresses): K half q & 1, N half q >> 1.
+"""
+@inline function load_b_pair(addr::Union{SharedPtr{Float16}, SwizzledAddr{Float16}}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
+    q, r = lane() >> 3, lane() & 0x7
+    x = if L === ColMajor
+        ldmatrix_x4(element(addr, stride, (q & 0x1) << 3, ((q >> 1) << 3) + r, L))
+    else
+        ldmatrix_x4_trans(element(addr, stride, ((q & 0x1) << 3) + r, (q >> 1) << 3, L))
+    end
+    v = unpack(x)
+    return Fragment{MatrixB, Half2, 2}((v[1], v[2])), Fragment{MatrixB, Half2, 2}((v[3], v[4]))
+end
+
 # 16 × 8 × 8: A is the first two 8 × 8 matrices of the 16 × 16 case (rows 0-7 and 8-15, k 0-7),
 # loaded with .x2 (lanes 0-15 give the addresses); B is one 8 × 8 matrix (k 0-7), loaded with .x1
 # (lanes 0-7 give the addresses).
