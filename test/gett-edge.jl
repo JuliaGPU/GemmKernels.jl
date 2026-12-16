@@ -195,6 +195,24 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             end
         end
 
+        # α (2 in these problems) on the accumulators with split-K: applied once the parts are
+        # summed, as the partial tiles are stored to D
+        @testcase "split-K with α on the accumulators, $kernel" for kernel in
+                Any[Kernel.matmul_singlestage, Kernel.matmul_pipelined,
+                    (capability(device()) ≥ v"8.0" ? [Kernel.matmul_pipelined_async(3)] : [])...]
+            problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [200, 136, 512],
+                                              data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            for split in [1, 2, 4], alpha in ["fragments", "accumulators"]
+                params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                            OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                            is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
+                            PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
+                            EDGE = "partial", SPLIT_K = split, ALPHA = alpha)
+                @test run_contraction(problem, params)
+            end
+        end
+
         @testcase "dimensions that are not multiples of the copy tiles are rejected" begin
             # M = 100 is not a multiple of the 8-element copies of A
             problem = WMMATensorContraction(; name = "1.2-1.3-3.2", extents = [100, 136, 128],

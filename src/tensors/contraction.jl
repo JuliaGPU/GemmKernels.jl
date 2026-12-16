@@ -116,19 +116,24 @@ mutable struct ContractionPlan
             # every fragment of A is scaled as it is loaded from shared memory: 4 HMUL2 per
             # fragment, 22% of the instructions of the tuner's best kernel for TCCG TC12 on the
             # RTX 4070 (α = 2), where cuTENSOR scales its accumulators once. With
-            # alphaPlacement = :accumulators, β = 0 (C adds nothing) and no split-K (whose
-            # partial tiles are summed after the transform), the accumulators are scaled
-            # before they are stored instead, in their own type. That is not faster everywhere:
+            # alphaPlacement = :accumulators and β = 0 (C adds nothing), the accumulators are
+            # scaled before they are stored instead, in their own type; with split-K (whose parts
+            # store their partial tiles unchanged), once their sum is stored (16 December 2026). That
+            # is not faster everywhere:
             # re-timing p5's best configurations (3 December 2026), it made TC20 6% faster on
             # the RTX 2080 Ti, but TC12 3-4% slower on both GPUs, and LLVM unrolled the main
             # loop of TC20's best kernel on the RTX 4070 three times, which made it 28% slower.
             # For α = 1, no scaling either way.
-            transf_a, transf_d = if isone(α)
-                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise()
+            transf_a, transf_d, transf_out = if isone(α)
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(), Transform.Elementwise(x -> unaryOpD(x))
             elseif alphaPlacement == :accumulators && iszero(β) && splitK == 1
-                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(x -> oftype(x, α) * x)
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(x -> oftype(x, α) * x),
+                Transform.Elementwise(x -> unaryOpD(x))
+            elseif alphaPlacement == :accumulators && iszero(β)
+                Transform.Elementwise(x -> unaryOpA(x)), Transform.Elementwise(),
+                Transform.Elementwise(x -> unaryOpD(oftype(x, α) * x))
             else
-                Transform.Elementwise(x -> α * unaryOpA(x)), Transform.Elementwise()
+                Transform.Elementwise(x -> α * unaryOpA(x)), Transform.Elementwise(), Transform.Elementwise(x -> unaryOpD(x))
             end
             matmulPlan = GemmKernels.plan_matmul(
                 algorithmPlan.gemmConf, a, b, c, d;
@@ -136,7 +141,7 @@ mutable struct ContractionPlan
                 transform_shared_to_regs_b = Transform.Elementwise(x -> unaryOpB(x)),
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
                 transform_regs_to_shared_d = transf_d,
-                transform_shared_to_global_d = Transform.Elementwise(x -> unaryOpD(x)),
+                transform_shared_to_global_d = transf_out,
                 kernel, split_k = splitK)
 
         else
