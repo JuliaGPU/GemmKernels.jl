@@ -1324,20 +1324,40 @@ function phase3_maxregs(config)
     return unique([own_str; string.(caps)])
 end
 
+# With GK_PHASE3_PIPELINED=1 (default 0), a candidate with a single-stage kernel is also timed as
+# the register-staged pipelined kernel at the same tiles and options (kind "pipelined" in
+# phase3_variants), which overlaps a block's loads with its computation: the sweep could not try
+# that with split-K before the pipelined kernels had it (#290). On the RTX 6000 Ada (16 December
+# 2026), phase 3 on the 3 best configurations of an earlier sweep then chose the pipelined kernel
+# for TC14 (5.1% faster) and TC30 (3.6%), and kept the configurations of TC12, 13, 19 and 46.
+# Partial K tiles become partial edge tiles where K is a multiple of BLOCK_K: their masks cost a
+# SEL per loaded element and, in TC14's pipelined kernel, 102-120 registers instead of 78.
+const PHASE3_PIPELINED = get(ENV, "GK_PHASE3_PIPELINED", "0") == "1"
+phase3_kinds(config) =
+    PHASE3_PIPELINED && startswith(String(config.kernel_str), "singlestage") ? ("", "pipelined") : ("",)
+function pipelined_config(problem, config)
+    c = as_namedtuple(config)
+    K = prod(problem.extents[m] for m in intersect(problem.modes[2], problem.modes[3]); init = 1)
+    edge = hasproperty(c, :EDGE) ? c.EDGE : "pad"
+    edge == "partialk" && K % c.BLOCK_K == 0 && (edge = "partial")
+    return merge(c, (; kernel_str = replace(String(c.kernel_str), "singlestage" => "pipelined"), EDGE = edge))
+end
+
 function phase3_variants(problem, config)
     out = []
     params = create_params(config)
     placements = ALPHA_CHOICE && iszero(problem.beta) && (params.SPLIT_K == 1 || ALPHA_SPLITK) ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
     sliced = Kernel.slice_count(params.kernel) > 1
-    for op in OPERATOR_CHOICE, loops in phase3_loops(config), shared in phase3_shared(config),
-        direct in phase3_direct(config), maxregs in phase3_maxregs(config)
+    for kind in phase3_kinds(config), op in OPERATOR_CHOICE, loops in phase3_loops(config),
+        shared in phase3_shared(config), direct in phase3_direct(config), maxregs in phase3_maxregs(config)
         opconfig = with_operator(config, op)
         opconfig === nothing && continue
+        kind == "pipelined" && (opconfig = pipelined_config(problem, opconfig))
         opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops, SHARED = shared, DIRECT = direct, MAXREGS = maxregs))
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
             row = merge(opconfig, (; COPIES = string(copies)))
-            push!(out, (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced))
+            push!(out, (; kind, op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced))
         end
     end
     return out
@@ -1486,15 +1506,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         schemes_timed = Dict{String, Set{Symbol}}()
-        for (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
-            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared/$direct/$maxregs")
+        for (; kind, op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$kind/$op/$loops/$shared/$direct/$maxregs")
             params = create_params(row)
             for alpha in placements
                 args = try
                     prepare(problem, data...; params..., ALPHA = alpha)
                 catch err
-                    # an operator other than the tuned one may not fit (e.g. shared memory)
-                    (op != "wmma" && err isa GemmKernels.ConfigError) || rethrow()
+                    # an operator other than the tuned one, or the pipelined kernel, may not fit
+                    # (e.g. shared memory, or a K tile too short for two stages)
+                    ((op != "wmma" || !isempty(kind)) && err isa GemmKernels.ConfigError) || rethrow()
                     break
                 end
                 if sliced
