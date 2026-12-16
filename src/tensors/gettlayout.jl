@@ -579,7 +579,11 @@ end
 @inline Layout.fragtype(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size::NamedTuple) where {T, L, bound1, bound2} =
     Layout.fragtype(L, tile_size)
 
-# asynchronous copies: clamped like the loads
+# asynchronous copies: beyond the bounds, from the clamped tile (a valid address) but reading
+# nothing (cp.async's source size 0, zeros in shared memory; 16 December 2026): those rows of A or
+# columns of B only make up D's elements beyond the bounds, which are not stored. Copying the
+# clamped tile itself, as the loads do, read TCCG TC14's B 1.3 times over in cuBLAS's 64 x 128
+# tiles (N = 296 in 3 tiles of 128; p127: 20.7 million L2 sectors read, cuBLAS 17.6 million).
 Layout.contiguous_tiles(::Type{GETTLayoutMasked{T, L, bound1, bound2}}) where {T, L, bound1, bound2} =
     Layout.contiguous_tiles(L)
 
@@ -587,9 +591,14 @@ Base.@propagate_inbounds @inline function Layout.copy_async!(
         M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, shared_layout,
         shared_workspace, global_workspace, shared_tile::Tile, global_tile::Tile
     ) where {T, L, bound1, bound2}
-    Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile,
-                       clamp_tile(M, global_tile))
+    copy_async_masked!(L, shared_layout, shared_workspace, global_workspace, shared_tile,
+                       clamp_tile(M, global_tile), in_bounds(M, global_tile))
 end
+# (the wrapped GETT layouts copy through Layout.copy_async!'s generic method, so with
+# Layout.copy_async_if!; a layout with a copy_async! of its own would need a method here)
+@inline Base.@propagate_inbounds copy_async_masked!(L, shared_layout, shared_workspace, global_workspace,
+                                                    shared_tile, global_tile, inside) =
+    Layout.copy_async_if!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile, inside)
 
 # copies across mode boundaries (see copy_tile_crossing): the lean layouts have the same
 # constants, and the masked ones copy like the layouts they wrap

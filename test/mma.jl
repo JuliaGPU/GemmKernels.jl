@@ -125,6 +125,35 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             @test run_contraction(problem, params)
         end
 
+        # the async kernels with the options of TC14's fastest configurations: mma.sync, swizzled
+        # shared tiles (B's fragments in pairs), partial edge tiles in M and N (their copies read
+        # nothing), B pre-permuted, split-K with α on A's fragments or on the accumulators; 3 and
+        # 4 stages (K-tiles in whole groups of stages and a rest), double-buffered or not
+        if capability(device()) >= v"8.0"
+            @testcase "async kernel, swizzled shared tiles, partial edges, split-K $split, α on the $alpha, $kernel" for
+                    kernel in Any[Kernel.matmul_pipelined_async(3), Kernel.matmul_pipelined_async(4),
+                                  Kernel.matmul_pipelined_async(3; double_buffer = true),
+                                  Kernel.matmul_pipelined_async(4; double_buffer = true)],
+                    split in [1, 3], alpha in ["fragments", "accumulators"]
+                # M = 72 and N = 40: partial edge tiles; K = 40 x 24 = 960: 15 K-tiles of 64,
+                # 5 per part with split-K 3
+                problem = WMMATensorContraction(; name = "1.2-3.1.4-4.3.2", extents = [72, 40, 40, 24],
+                                                  data_type = Float16, compute_type = Float16,
+                                                  accumulate_type = Float32, zero_c = true)
+                params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64, WARPS_M = 2, WARPS_N = 2,
+                            OP_M = 16, OP_N = 8, OP_K = 16, OPERATOR = "mma", kernel,
+                            is_A_col_major = false, is_B_col_major = true, is_D_col_major = true,
+                            PERM_M = [1], PERM_N = [2], PERM_K = [3, 4], cta_swizzle = CTASwizzle.Identity,
+                            EDGE = "partial", PERMUTE = "B", INDEXING = "lean32", SPLIT_K = split, ALPHA = alpha)
+                GemmKernels.Tensors.SHARED_PADDING[] = :swizzle_all
+                try
+                    @test run_contraction(problem, params)
+                finally
+                    GemmKernels.Tensors.SHARED_PADDING[] = :default
+                end
+            end
+        end
+
         @testcase "contraction with split-K and a pre-permuted operand" begin
             problem = WMMATensorContraction(; name = "1.2-3.1.4-4.3.2", extents = [64, 48, 64, 32],
                                               data_type = Float16, compute_type = Float16,

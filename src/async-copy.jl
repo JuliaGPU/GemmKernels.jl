@@ -37,6 +37,28 @@ Copy 4, 8 or 16 bytes from global memory at `src` to shared memory at `dst`, asy
 end
 
 """
+    AsyncCopy.copy_zfill!(dst, src, Val(bytes), src_bytes)
+
+As `copy!`, but read only `src_bytes` (0 or `bytes`) from `src` and fill the rest of the `bytes`
+at `dst` with zeros (`cp.async`'s source size; 16 December 2026): with `src_bytes = 0` nothing is
+read from global memory, so that a copy beyond a tensor's edge costs neither L2 nor DRAM traffic.
+`src` must still be a valid address.
+"""
+@inline @generated function copy_zfill!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
+                                        ::Val{Bytes}, src_bytes) where {T, Bytes}
+    Bytes in (4, 8, 16) || return :(error("cp.async can only copy 4, 8 or 16 bytes, not ", $Bytes))
+    intr = Bytes == 16 ? "llvm.nvvm.cp.async.cg.shared.global.16.s" :
+                         "llvm.nvvm.cp.async.ca.shared.global.$Bytes.s"
+    quote
+        $(Expr(:meta, :inline))
+        ccall($intr, llvmcall, Cvoid,
+              (LLVMPtr{UInt8, AS.Shared}, LLVMPtr{UInt8, AS.Global}, Int32),
+              reinterpret(LLVMPtr{UInt8, AS.Shared}, dst),
+              reinterpret(LLVMPtr{UInt8, AS.Global}, src), src_bytes % Int32)
+    end
+end
+
+"""
     AsyncCopy.commit()
 
 Close the calling thread's current group of asynchronous copies.
