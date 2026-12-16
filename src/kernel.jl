@@ -1193,56 +1193,69 @@ end
         AsyncCopy.commit()
     end
 
+    # One K-tile: wait for it, start copying K-tile kt + STAGES - 1 into the buffer that K-tile
+    # kt - 1 used, and compute on stage buffer s. Before this point, STAGES - 1 + kt groups were
+    # committed; K-tile kt is in group kt, so it has arrived once at most STAGES - 2 groups are
+    # still pending. The barrier makes the copies of all threads visible, and guarantees that
+    # every warp is done computing on K-tile kt - 1, whose buffer we refill.
+    @inline function k_step(kt, s, c_frags)
+        AsyncCopy.wait(Val(STAGES - 2))
+        sync_threads()
+
+        kt_next = kt + STAGES - 1
+        if kt_next < NUM_K_TILES
+            copy_tile(kt_next, mod1(s - 1, STAGES))
+        end
+        AsyncCopy.commit()
+
+        shmem_a_stage = view(shmem_a, :, :, s)
+        shmem_b_stage = view(shmem_b, :, :, s)
+
+        # (3.3) Calculate a compute_warp.M x compute_warp.N tile of D, using a compute_warp.M x compute_warp.N x compute_warp.K operation
+        @tileloop conf for warp_tile = parallelise(block_tile, Tile(conf.compute_warp), warpId, conf.warps_per_block)
+            # (3.3.1) Load a compute_warp.M x compute_warp.K tile of A from shared memory into registers
+            a_frags = LocalArray{Tuple{num_fragments_m}, Operator.fragtype_a(conf.operator, conf.shared_a_layout)}(undef)
+
+            @loopinfo unroll for i = 1 : num_fragments_m
+                a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
+                @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
+            end
+
+            # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers
+            b_frags = LocalArray{Tuple{num_fragments_n}, Operator.fragtype_b(conf.operator, conf.shared_b_layout)}(undef)
+
+            @loopinfo unroll for j = 1 : num_fragments_n
+                b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
+                @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
+            end
+
+            # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp
+            @loopinfo unroll for i = 1 : num_fragments_m
+                @loopinfo unroll for j = 1 : num_fragments_n
+                    @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[i], b_frags[j], c_frags[i, j])
+                end
+            end
+        end
+        return c_frags
+    end
+
     # The K-tile loop is unrolled by STAGES: K-tile kt uses stage buffer s = kt % STAGES + 1,
     # which in the unrolled body is a compile-time constant, so the addresses of the copies
     # and the fragment loads need no division and can be computed once instead of per K-tile.
-    for kt0 = 0 : STAGES : NUM_K_TILES - 1
+    # The loop runs over whole groups of STAGES K-tiles, the rest (fewer than STAGES) after it
+    # (16 December 2026): with the rest in the loop, behind a test per K-tile, the accumulators
+    # took 1 register move per tensor-core instruction where those tests join (p126: TCCG TC14,
+    # 64 x 128 x 64 tiles, 3 stages, 1.04 moves per HMMA of 4.55 instructions).
+    NUM_FULL_K_TILES = NUM_K_TILES - NUM_K_TILES % STAGES
+    for kt0 = 0 : STAGES : NUM_FULL_K_TILES - 1
         @loopinfo unroll for s = 1 : STAGES
-            kt = kt0 + s - 1
-            if kt < NUM_K_TILES
-                # Before this point, STAGES - 1 + kt groups were committed; K-tile kt is in group kt,
-                # so it has arrived once at most STAGES - 2 groups are still pending. The barrier
-                # makes the copies of all threads visible, and guarantees that every warp is done
-                # computing on K-tile kt - 1, whose buffer we refill below.
-                AsyncCopy.wait(Val(STAGES - 2))
-                sync_threads()
-
-                kt_next = kt + STAGES - 1
-                if kt_next < NUM_K_TILES
-                    copy_tile(kt_next, mod1(s - 1, STAGES))
-                end
-                AsyncCopy.commit()
-
-                stage = s
-                shmem_a_stage = view(shmem_a, :, :, stage)
-                shmem_b_stage = view(shmem_b, :, :, stage)
-
-                # (3.3) Calculate a compute_warp.M x compute_warp.N tile of D, using a compute_warp.M x compute_warp.N x compute_warp.K operation
-                @tileloop conf for warp_tile = parallelise(block_tile, Tile(conf.compute_warp), warpId, conf.warps_per_block)
-                    # (3.3.1) Load a compute_warp.M x compute_warp.K tile of A from shared memory into registers
-                    a_frags = LocalArray{Tuple{num_fragments_m}, Operator.fragtype_a(conf.operator, conf.shared_a_layout)}(undef)
-
-                    @loopinfo unroll for i = 1 : num_fragments_m
-                        a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
-                        @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
-                    end
-
-                    # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers
-                    b_frags = LocalArray{Tuple{num_fragments_n}, Operator.fragtype_b(conf.operator, conf.shared_b_layout)}(undef)
-
-                    @loopinfo unroll for j = 1 : num_fragments_n
-                        b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
-                        @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
-                    end
-
-                    # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp
-                    @loopinfo unroll for i = 1 : num_fragments_m
-                        @loopinfo unroll for j = 1 : num_fragments_n
-                            @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[i], b_frags[j], c_frags[i, j])
-                        end
-                    end
-                end
-            end
+            c_frags = k_step(kt0 + s - 1, s, c_frags)
+        end
+    end
+    @loopinfo unroll for s = 1 : STAGES - 1
+        kt = NUM_FULL_K_TILES + s - 1
+        if kt < NUM_K_TILES
+            c_frags = k_step(kt, s, c_frags)
         end
     end
 
