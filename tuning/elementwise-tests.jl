@@ -4,7 +4,9 @@
 #   A. Fusion: every TCCG contraction with the best configuration of a sweep, without an
 #      operation, with ReLU and with Leaky ReLU on A, B and D. Our kernels apply them as they go;
 #      cuTENSOR either fuses them into its contraction (where it can; tried, and recorded when it
-#      refuses) or runs them as separate element-wise kernels before and after it.
+#      refuses) or runs them as separate element-wise kernels before and after it (ReLU with its
+#      own element-wise operations). Also a lower bound for any implementation with separate
+#      passes: cuTENSOR's plain contraction plus a copy of the operands the operations apply to.
 #   B. A cost ladder: operations of increasing cost (ReLU, Leaky ReLU, ReLU6, SiLU, GELU) on A
 #      only (applied every time a warp loads a fragment) or on D only (once per output element),
 #      on a few contractions.
@@ -24,7 +26,8 @@
 # GK_EW_TESTS: which tests (default A,B,C,D); GK_EW_TCS_A (default all), GK_EW_TCS_B and
 # GK_EW_TCS_C (default 1,9,12,20,31), GK_EW_TCS_D (default 1,9,12,13,31): TCCG numbers;
 # GK_EW_TOP: configurations per TC in C (default 10); GK_EW_OPS_C: the operations in C
-# (default none,silu@A,gelu@D); GK_EW_SAMPLES: timed runs per measurement (default 15).
+# (default none,silu@A,gelu@D); GK_EW_SAMPLES: timed runs per measurement (default 15);
+# GK_FLUSH_L2 (as tune.jl: 0, dirty or clean): the L2 flushed before every timed run.
 # Writes elementwise-<test>.csv per test and a summary (elementwise-summary.txt) in GK_EW_OUT.
 
 using Serialization, DataFrames, Printf, Statistics
@@ -60,13 +63,16 @@ us(t) = t === nothing ? "-" : @sprintf("%.1f", 1e6 * t)
 pct(t, base) = (t === nothing || base === nothing) ? "-" : @sprintf("%+.1f%%", 100 * (t / base - 1))
 geopct(ratios) = isempty(ratios) ? "-" : @sprintf("%+.1f%%", 100 * (exp(mean(log.(ratios))) - 1))
 
-# the shortest time of the kernels f runs (CUDA.@profile, as the tuner), after a warm-up run
+# the shortest time of the kernels f runs (CUDA.@profile, as the tuner), after a warm-up run;
+# with GK_FLUSH_L2 (as tune.jl: dirty or clean), the L2 is flushed before every timed run, untimed
 function timeit(f)
+    flush_l2()
     f()
     CUDA.synchronize()
     times = Float64[]
     for _ in 1:EW_SAMPLES
         wait_if_throttling()
+        flush_l2()
         prof = CUDA.@profile concurrent=false f()
         push!(times, device_time(prof))
     end
@@ -130,7 +136,10 @@ end
 
 # cuTENSOR (its own choice of algorithm): fused, the operations inside the contraction (only
 # ReLU is a cuTENSOR operator; refused operations are recorded), or not, as separate
-# element-wise kernels before and after it (on copies of A and B, so that the inputs stay)
+# element-wise kernels before and after it, into other buffers (so that the inputs stay).
+# Returns (time, correct, copy time): the copy time is that of copying the operands that the
+# operations apply to (A, B and/or D) once, as fast as the GPU copies; the plain contraction's
+# time plus this is a lower bound for any implementation with separate passes.
 function time_cutensor(problem, data, spec, ref; fused::Bool)
     op_a, op_b, _, op_d = elementwise_functions(spec)
     a, b, c, d = views(problem, data)
@@ -151,37 +160,62 @@ function time_cutensor(problem, data, spec, ref; fused::Bool)
             run_fused = () -> cuTENSOR.contract!(plan, problem.alpha, a, b, problem.beta, d)
             run_fused()
             ok = close_enough(ref, Array(d))
-            return timeit(run_fused), ok
+            return timeit(run_fused), ok, nothing
         else
-            # the separate element-wise kernels run over the operands' memory as flat, contiguous
-            # vectors (a broadcast over the reshaped views runs several times slower than the
-            # memory allows: p34, 8 December 2026); copies of A and B have the same layout
+            # An operation that is one of cuTENSOR's unary operators (ReLU) is applied by cuTENSOR,
+            # with an element-wise permutation (CUTENSOR_OP_RELU, the identity permutation; out of
+            # place, as cuTENSOR requires): it runs as fast as a copy of the data (97-100% on an
+            # RTX 2080 Ti and an RTX 4070, p142), a broadcast at 74-85%. Other operations are
+            # broadcasts over the operands' memory as flat, contiguous vectors (over the reshaped
+            # views they run several times slower: p34, 8 December 2026), A and B into copies,
+            # D in place. The copies have the operands' layout.
             flat = (x, v) -> view(x, 1:length(v))
             buf_a = op_a === identity ? nothing : similar(data[1])
             buf_b = op_b === identity ? nothing : similar(data[2])
+            buf_d = op_d === identity ? nothing : similar(data[4])
             a2 = buf_a === nothing ? a : padded_view(buf_a, operand_extents(problem, 2))
             b2 = buf_b === nothing ? b : padded_view(buf_b, operand_extents(problem, 3))
+            d2 = buf_d === nothing ? d : padded_view(buf_d, operand_extents(problem, 1))
             af, bf, df = flat(data[1], a), flat(data[2], b), flat(data[4], d)
             a2f = buf_a === nothing ? af : flat(buf_a, a)
             b2f = buf_b === nothing ? bf : flat(buf_b, b)
+            d2f = buf_d === nothing ? df : flat(buf_d, d)
+            relu_plan(x, y, modes) = cuTENSOR.plan_permutation(x, modes, cuTENSOR.CUTENSOR_OP_RELU, y, modes)
+            pass_a = op_a === identity ? () -> nothing :
+                     op_a === ew_relu ? (plan_a = relu_plan(a, a2, problem.modes[2]); () -> cuTENSOR.permute!(plan_a, 1, a, a2)) :
+                     () -> (a2f .= op_a.(af))
+            pass_b = op_b === identity ? () -> nothing :
+                     op_b === ew_relu ? (plan_b = relu_plan(b, b2, problem.modes[3]); () -> cuTENSOR.permute!(plan_b, 1, b, b2)) :
+                     () -> (b2f .= op_b.(bf))
+            # D: cuTENSOR's permutation into the copy, which then holds the result; a broadcast in place
+            result = op_d === ew_relu ? d2 : d
+            pass_d = op_d === identity ? () -> nothing :
+                     op_d === ew_relu ? (plan_d = relu_plan(d, d2, problem.modes[1]); () -> cuTENSOR.permute!(plan_d, 1, d, d2)) :
+                     () -> (df .= op_d.(df))
             plan = cuTENSOR.plan_contraction(a2, problem.modes[2], id, b2, problem.modes[3], id,
                                              d, problem.modes[1], id, id;
                                              algo = cuTENSOR.CUTENSOR_ALGO_DEFAULT, compute_type = problem.accumulate_type)
             run_unfused = () -> begin
-                op_a === identity || (a2f .= op_a.(af))
-                op_b === identity || (b2f .= op_b.(bf))
+                pass_a()
+                pass_b()
                 cuTENSOR.contract!(plan, problem.alpha, a2, b2, problem.beta, d)
-                op_d === identity || (df .= op_d.(df))
+                pass_d()
             end
             run_unfused()
-            ok = close_enough(ref, Array(d))
+            ok = close_enough(ref, Array(result))
             t = timeit(run_unfused)
-            buf_a === nothing || CUDA.unsafe_free!(buf_a)
-            buf_b === nothing || CUDA.unsafe_free!(buf_b)
-            return t, ok
+            # the lower bound's copies (into the same buffers, whose content no longer matters)
+            copies = () -> begin
+                buf_a === nothing || copyto!(a2f, af)
+                buf_b === nothing || copyto!(b2f, bf)
+                buf_d === nothing || copyto!(d2f, df)
+            end
+            t_copy = spec == "none" ? 0.0 : timeit(copies)
+            foreach(x -> x === nothing || CUDA.unsafe_free!(x), (buf_a, buf_b, buf_d))
+            return t, ok, t_copy
         end
     catch err
-        return nothing, first(split(sprint(showerror, err), '\n'))
+        return nothing, first(split(sprint(showerror, err), '\n')), nothing
     end
 end
 
@@ -198,7 +232,8 @@ function operations_test(name, tcs, specs; fused_cutensor::Bool)
     best = load_best_configs()
     rows = DataFrame(tc = Int[], spec = String[], ours_us = Union{Float64,Missing}[], ours_ok = String[],
                      cut_unfused_us = Union{Float64,Missing}[], cut_unfused_ok = String[],
-                     cut_fused_us = Union{Float64,Missing}[], cut_fused_ok = String[])
+                     cut_fused_us = Union{Float64,Missing}[], cut_fused_ok = String[],
+                     cut_bound_us = Union{Float64,Missing}[])
     tomissing(t) = t === nothing ? missing : 1e6 * t
     for i in tcs
         problem = PROBLEMS[i]
@@ -209,14 +244,17 @@ function operations_test(name, tcs, specs; fused_cutensor::Bool)
         for spec in specs
             ref = reference(problem, data, spec)
             t_ours, ok_ours = time_ours(problem, data, config, spec, ref)
-            t_cut, ok_cut = time_cutensor(problem, data, spec, ref; fused = false)
+            t_cut, ok_cut, t_copy = time_cutensor(problem, data, spec, ref; fused = false)
             t_fused, ok_fused = fused_cutensor && spec != "none" ? time_cutensor(problem, data, spec, ref; fused = true) :
                                                                   (nothing, "not tried")
             spec == "none" && (base_ours = t_ours; base_cut = t_cut)
+            # the lower bound for cuTENSOR with separate passes: its plain contraction and a copy
+            t_bound = (base_cut === nothing || t_copy === nothing) ? nothing : base_cut + t_copy
             push!(rows, (i, spec, tomissing(t_ours), string(ok_ours), tomissing(t_cut), string(ok_cut),
-                         tomissing(t_fused), string(ok_fused)))
-            say(@sprintf("   TC%-2d %-16s ours %9s us %8s (%s) | cuTENSOR separate %9s us %8s (%s)%s", i, spec,
+                         tomissing(t_fused), string(ok_fused), tomissing(t_bound)))
+            say(@sprintf("   TC%-2d %-16s ours %9s us %8s (%s) | cuTENSOR separate %9s us %8s (%s)%s%s", i, spec,
                          us(t_ours), pct(t_ours, base_ours), ok_ours, us(t_cut), pct(t_cut, base_cut), ok_cut,
+                         spec != "none" ? " | bound $(us(t_bound)) us $(pct(t_bound, base_cut))" : "",
                          fused_cutensor && spec != "none" ? " | fused $(us(t_fused)) us $(pct(t_fused, base_cut)) ($ok_fused)" : ""))
         end
         free_data(data)
@@ -226,7 +264,7 @@ function operations_test(name, tcs, specs; fused_cutensor::Bool)
     # geometric means of the overhead of each operation, over the TCs where all of it worked
     for spec in specs
         spec == "none" && continue
-        r_ours, r_cut, r_fused = Float64[], Float64[], Float64[]
+        r_ours, r_cut, r_fused, r_bound = Float64[], Float64[], Float64[], Float64[]
         for i in unique(rows.tc)
             base = rows[(rows.tc .== i) .& (rows.spec .== "none"), :]
             this = rows[(rows.tc .== i) .& (rows.spec .== spec), :]
@@ -237,9 +275,11 @@ function operations_test(name, tcs, specs; fused_cutensor::Bool)
                 push!(r_cut, t.cut_unfused_us / b.cut_unfused_us)
             !ismissing(b.cut_unfused_us) && !ismissing(t.cut_fused_us) && t.cut_fused_ok == "true" &&
                 push!(r_fused, t.cut_fused_us / b.cut_unfused_us)
+            !ismissing(b.cut_unfused_us) && !ismissing(t.cut_bound_us) && push!(r_bound, t.cut_bound_us / b.cut_unfused_us)
         end
         say("   $name, $spec: ours $(geopct(r_ours)) ($(length(r_ours)) TCs), cuTENSOR with separate kernels " *
-            "$(geopct(r_cut)) ($(length(r_cut)))" * (fused_cutensor ? ", cuTENSOR fused $(geopct(r_fused)) ($(length(r_fused)))" : ""))
+            "$(geopct(r_cut)) ($(length(r_cut))), lower bound for separate passes $(geopct(r_bound)) ($(length(r_bound)))" *
+            (fused_cutensor ? ", cuTENSOR fused $(geopct(r_fused)) ($(length(r_fused)))" : ""))
     end
     return rows
 end
@@ -394,7 +434,7 @@ function tropical_test(tcs)
     return rows
 end
 
-say("== $(Dates.now()) element-wise tests $(join(EW_TESTS, ',')) on $(name(device())), sweep $(EW_SWEEP), $(EW_SAMPLES) timed runs each")
+say("== $(Dates.now()) element-wise tests $(join(EW_TESTS, ',')) on $(name(device())), sweep $(EW_SWEEP), $(EW_SAMPLES) timed runs each, GK_FLUSH_L2=$(FLUSH_L2_MODE)")
 if "A" in EW_TESTS
     say("== A. fusion: no operation, ReLU and Leaky ReLU on A, B and D (cuTENSOR: separate kernels, and fused where it can)")
     operations_test("A", tc_list("GK_EW_TCS_A", "all"), ["none", "relu@ABD", "leaky_relu@ABD"]; fused_cutensor = true)
