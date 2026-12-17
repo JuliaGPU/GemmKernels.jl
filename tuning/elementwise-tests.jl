@@ -17,6 +17,10 @@
 #      the sweep's best configuration and its GK_EW_TOP_E (50) fastest others re-timed with each
 #      operation (tuned without and with it), cuTENSOR with separate passes and the lower bound.
 #      Not among the default tests (several hours); resumes per TC.
+#   F. For E's contractions and operations, cuTENSOR at its strongest: its fastest algorithm, scale
+#      folded into alpha, ReLU, Leaky ReLU and SiLU as single cuTENSOR element-wise operations,
+#      GELU and exp(-|x|) as broadcasts. Minutes; not among the default tests (it changes
+#      cuTENSOR.jl's is_unary for the rest of the process: run it on its own).
 #   D. Another semiring: the (+, max) contraction, D = max over k of A + B, with our kernels on
 #      CUDA cores (GemmKernels.Operator.TropicalFPUOp, a few block shapes), against a straightforward CUDA.jl
 #      implementation (the operands permuted into matrices, a kernel with a thread per output
@@ -548,6 +552,130 @@ function ladder_summary(specs)
     end
 end
 
+# F: cuTENSOR at its strongest for E's ladder (no kernels of ours, so it takes minutes): per TC,
+# its plain contraction with each of its algorithms (its own choice, GETT, TGETT, TTGT, and its
+# own choice after more search), and, with the fastest of them, each operation done the cheapest
+# way cuTENSOR offers: scale folded into the contraction's alpha (free); ReLU an element-wise
+# permutation; Leaky ReLU an element-wise binary operation max(x, 0.01 x); SiLU an element-wise
+# binary operation x * sigmoid(x) (cuTENSOR.jl's is_unary does not know CUTENSOR_OP_SIGMOID, so
+# it is told otherwise: from then on, in this process, for every test that follows); GELU and exp(-|x|), which cuTENSOR cannot compute in
+# one operation, broadcasts. All out of place (cuTENSOR does not allow its output to overlap its
+# inputs); every result checked, and a cuTENSOR way that fails or is wrong falls back to a
+# broadcast (recorded). Rows to elementwise-F.csv.
+const F_ALGOS = [("default", :CUTENSOR_ALGO_DEFAULT), ("gett", :CUTENSOR_ALGO_GETT), ("tgett", :CUTENSOR_ALGO_TGETT),
+                 ("ttgt", :CUTENSOR_ALGO_TTGT), ("default_patient", :CUTENSOR_ALGO_DEFAULT_PATIENT)]
+f_binary_execute!() = isdefined(cuTENSOR, :elementwise_binary_execute!) ? cuTENSOR.elementwise_binary_execute! :
+                                                                         cuTENSOR.elementwise_binary!
+
+# the pass of an operation on x (an operand's view) into y (a view of a copy of the same layout):
+# (function that runs it, how)
+function f_pass(op, x, y, xf, yf, modes, cheap::Bool)
+    T = eltype(x)
+    if cheap && op === ew_relu
+        p = cuTENSOR.plan_permutation(x, modes, cuTENSOR.CUTENSOR_OP_RELU, y, modes)
+        return () -> cuTENSOR.permute!(p, 1, x, y), "cuTENSOR permutation (RELU)"
+    elseif cheap && op === Configs.ew_leaky_relu
+        p = cuTENSOR.plan_elementwise_binary(x, modes, cuTENSOR.CUTENSOR_OP_IDENTITY, x, modes, cuTENSOR.CUTENSOR_OP_IDENTITY,
+                                             y, modes, cuTENSOR.CUTENSOR_OP_MAX)
+        run = f_binary_execute!()
+        return () -> run(p, 1, x, T(0.01), x, y), "cuTENSOR binary max(x, 0.01 x)"
+    elseif cheap && op === Configs.ew_silu
+        p = cuTENSOR.plan_elementwise_binary(x, modes, cuTENSOR.CUTENSOR_OP_IDENTITY, x, modes, cuTENSOR.CUTENSOR_OP_SIGMOID,
+                                             y, modes, cuTENSOR.CUTENSOR_OP_MUL)
+        run = f_binary_execute!()
+        return () -> run(p, 1, x, 1, x, y), "cuTENSOR binary x * sigmoid(x)"
+    else
+        return () -> (yf .= op.(xf)), "broadcast"
+    end
+end
+
+# cuTENSOR with an operation on A and/or D (spec as E's), with the given algorithm; cheap = false
+# makes every pass a broadcast. Returns (time, correct, how).
+function f_time(problem, data, spec, ref, algo; cheap::Bool = true)
+    op_a, op_b, _, op_d = elementwise_functions(spec)
+    op_b === identity || return nothing, "B: not in F", ""
+    a, b, c, d = views(problem, data)
+    initialize_data(problem, a, b, c, d)
+    center!(a); center!(b)
+    copy!(d, c)
+    id = cuTENSOR.CUTENSOR_OP_IDENTITY
+    bufs = Any[]
+    try
+        flat = (x, v) -> view(x, 1:length(v))
+        alpha = problem.alpha
+        how = String[]
+        # scale: into alpha, for free (on A or D alike, with beta = 0)
+        scale_a = cheap && op_a === Configs.ew_scale
+        scale_d = cheap && op_d === Configs.ew_scale
+        (scale_a || scale_d) && problem.beta != 0 && (scale_d = false)
+        scale_a && (alpha *= 0.5; push!(how, "A: into alpha"))
+        scale_d && (alpha *= 0.5; push!(how, "D: into alpha"))
+        pass_a, a2 = () -> nothing, a
+        if op_a !== identity && !scale_a
+            buf = similar(data[1]); push!(bufs, buf)
+            a2 = padded_view(buf, operand_extents(problem, 2))
+            pass_a, h = f_pass(op_a, a, a2, flat(data[1], a), flat(buf, a), problem.modes[2], cheap)
+            push!(how, "A: " * h)
+        end
+        pass_d, result = () -> nothing, d
+        if op_d !== identity && !scale_d
+            buf = similar(data[4]); push!(bufs, buf)
+            d2 = padded_view(buf, operand_extents(problem, 1))
+            pass_d, h = f_pass(op_d, d, d2, flat(data[4], d), flat(buf, d), problem.modes[1], cheap)
+            result = d2
+            push!(how, "D: " * h)
+        end
+        plan = cuTENSOR.plan_contraction(a2, problem.modes[2], id, b, problem.modes[3], id, d, problem.modes[1], id, id;
+                                         algo = getfield(cuTENSOR, algo), compute_type = problem.accumulate_type)
+        run = () -> begin
+            pass_a()
+            cuTENSOR.contract!(plan, alpha, a2, b, problem.beta, d)
+            pass_d()
+        end
+        run()
+        ok = close_enough(ref, Array(result))
+        t = timeit(run)
+        return t, ok, join(how, "; ")
+    catch err
+        return nothing, first(split(sprint(showerror, err), '\n')), ""
+    finally
+        foreach(CUDA.unsafe_free!, bufs)
+    end
+end
+
+function cutensor_strongest_test(tcs, specs)
+    path = joinpath(EW_OUT, "elementwise-F.csv")
+    num(t) = t === nothing ? "" : @sprintf("%.2f", 1e6 * t)
+    clean(s) = replace(string(s), ',' => ';')
+    for i in tcs
+        problem = PROBLEMS[i]
+        data = allocate_data(problem)
+        ref0 = reference(problem, data, "none")
+        best, best_t = nothing, Inf
+        for (name, algo) in F_ALGOS
+            t, ok, _ = f_time(problem, data, "none", ref0, algo)
+            append_csv(path, "tc,spec,algo,us,ok,how", (i, "none", name, num(t), clean(ok), ""))
+            t !== nothing && ok === true && t < best_t && ((best, best_t) = ((name, algo), t))
+        end
+        best === nothing && (say("   TC$i: no cuTENSOR algorithm worked"); free_data(data); continue)
+        say(@sprintf("   TC%-2d plain contraction: fastest algorithm %s, %.1f us", i, best[1], 1e6 * best_t))
+        for spec in specs
+            spec == "none" && continue
+            ref = reference(problem, data, spec)
+            t, ok, how = f_time(problem, data, spec, ref, best[2])
+            if t === nothing || ok !== true
+                why = clean(ok)
+                t, ok, how = f_time(problem, data, spec, ref, best[2]; cheap = false)
+                how = "broadcast (fallback: $why)"
+            end
+            append_csv(path, "tc,spec,algo,us,ok,how", (i, spec, best[1], num(t), clean(ok), clean(how)))
+            say(@sprintf("   TC%-2d %-14s %9s us  %5.2fx  (%s)  %s", i, spec, num(t), t === nothing ? NaN : t / best_t, ok, how))
+        end
+        free_data(data)
+        CUDA.reclaim()
+    end
+end
+
 # D: the (+, max) contraction
 
 # D[m, n] = max over k of A[m, k] + B[k, n], a thread per output element
@@ -662,6 +790,13 @@ if "E" in EW_TESTS
     say("== E. the ladder of operations on A only and on D only, our candidates re-timed with each (the sweep's best and $top more)")
     ladder_test(tc_list("GK_EW_TCS_E", "1,5,7,9,12,14,20,31"), specs, top)
     ladder_summary(specs)
+end
+if "F" in EW_TESTS
+    ops = split(get(ENV, "GK_EW_OPS_E", "scale,relu,leaky_relu,gelu,silu,expneg"), ',')
+    specs = ["none"; ["$op@$where" for op in ops for where in ("A", "D")]]
+    say("== F. cuTENSOR at its strongest for E's ladder: its fastest algorithm, and each operation the cheapest way it offers")
+    @eval cuTENSOR is_unary(op::cutensorOperator_t) = true
+    Base.invokelatest(cutensor_strongest_test, tc_list("GK_EW_TCS_E", "1,5,7,9,12,14,20,31"), specs)
 end
 if "D" in EW_TESTS
     say("== D. the (+, max) contraction: ours (CUDA cores) against a CUDA.jl implementation")
