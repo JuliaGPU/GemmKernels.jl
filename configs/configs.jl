@@ -831,7 +831,7 @@ function calculate_reference(tc::TensorContraction, a, b, c, d)
     end
 end
 
-function prepare_baseline(tc::TensorContraction, a, b, c, d)
+function prepare_baseline(tc::TensorContraction, a, b, c, d; elementwise_op="none")
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
         b = padded_view(b, tc.extents[tc.modes[3]]),
@@ -849,11 +849,23 @@ function prepare_baseline(tc::TensorContraction, a, b, c, d)
             compute_type=tc.accumulate_type
         )
 
-        (; plan)
+        # ReLU ("supported", see execute_baseline): cuTENSOR's element-wise permutations, out
+        # of place (cuTENSOR does not allow its output to overlap its input), into tensors
+        # with the layout of A, B and D
+        relu = nothing
+        if elementwise_op == "supported"
+            relu_a, relu_b, relu_d = similar(a), similar(b), similar(d)
+            relu_plan(x, modes, y) = cuTENSOR.plan_permutation(x, modes, cuTENSOR.CUTENSOR_OP_RELU, y, modes)
+            relu = (; a=relu_a, b=relu_b, d=relu_d,
+                      plans=(relu_plan(a, tc.modes[2], relu_a), relu_plan(b, tc.modes[3], relu_b),
+                             relu_plan(d, tc.modes[1], relu_d)))
+        end
+
+        (; plan, relu)
     end
 end
 
-function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_op="none")
+function execute_baseline(tc::TensorContraction, a, b, c, d; plan, relu=nothing, elementwise_op="none")
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
         b = padded_view(b, tc.extents[tc.modes[3]]),
@@ -872,17 +884,31 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_o
                 plan
             )
         elseif elementwise_op == "supported"
-            # ReLU
+            # ReLU, an operator in cuTENSOR's list. cuTENSOR cannot fuse it into a contraction:
+            # cuTENSOR 2 (2.8 and 2.9) refuses any unary operator but the identity on A and B of a
+            # contraction (CUTENSOR_STATUS_NOT_SUPPORTED), and has none on its output. (Passing
+            # CUTENSOR_OP_RELU to contract! with this identity plan, as this variant used to,
+            # computes the plain contraction: cuTENSOR.jl ignores the operators given with a plan,
+            # and always ignores opOut.) So cuTENSOR applies ReLU to A and B, and to D, in separate
+            # element-wise permutations, prepared by prepare_baseline. The result is in relu.d.
+            relu === nothing &&
+                error("the ReLU baseline needs prepare_baseline(...; elementwise_op=\"supported\")")
+            cuTENSOR.permute!(relu.plans[1], 1, a, relu.a)
+            cuTENSOR.permute!(relu.plans[2], 1, b, relu.b)
+
             cuTENSOR.contract!(
                 tc.alpha,
-                a, tc.modes[2], cuTENSOR.CUTENSOR_OP_RELU,
-                b, tc.modes[3], cuTENSOR.CUTENSOR_OP_RELU,
+                relu.a, tc.modes[2], cuTENSOR.CUTENSOR_OP_IDENTITY,
+                relu.b, tc.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
                 tc.beta,
                 d, tc.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY,
-                cuTENSOR.CUTENSOR_OP_RELU;
+                cuTENSOR.CUTENSOR_OP_IDENTITY;
                 compute_type=tc.accumulate_type,
                 plan
             )
+
+            cuTENSOR.permute!(relu.plans[3], 1, d, relu.d)
+            relu.d
         elseif elementwise_op == "unsupported"
             # Leaky ReLU
             leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
