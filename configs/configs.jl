@@ -914,9 +914,13 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, relu=nothing,
             leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
 
             # Apply the unfused elementwise operations in-place (assuming the inputs
-            # may be overwritten), and to the output buffer itself.
-            a .= leaky_relu.(a)
-            b .= leaky_relu.(b)
+            # may be overwritten), and to the output buffer itself. Each broadcast works on
+            # one 1-D view of the tensor: over the N-D tensor, it computes an N-D index per
+            # element, and with two views of the same memory as destination and argument,
+            # it first copies the argument.
+            va, vb, vd = vec(a), vec(b), vec(d)
+            va .= leaky_relu.(va)
+            vb .= leaky_relu.(vb)
 
             cuTENSOR.contract!(
                 tc.alpha,
@@ -929,7 +933,7 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, relu=nothing,
                 plan
             )
 
-            d .= leaky_relu.(d)
+            vd .= leaky_relu.(vd)
         else
             @error "Unknown elementwise operation for cuTENSOR baseline."
         end
