@@ -12,6 +12,11 @@
 #      on a few contractions.
 #   C. Does the best configuration stay the best with an operation? The best GK_EW_TOP
 #      configurations of the sweep (by their time in it), timed without and with operations.
+#   E. The ladder of the paper's experiment "Element-wise operations at scale": scale, ReLU, Leaky ReLU,
+#      GELU, SiLU and exp(-|x|) on A only and on D only, on 8 contractions of different shapes; ours with
+#      the sweep's best configuration and its GK_EW_TOP_E (50) fastest others re-timed with each
+#      operation (tuned without and with it), cuTENSOR with separate passes and the lower bound.
+#      Not among the default tests (several hours); resumes per TC.
 #   D. Another semiring: the (+, max) contraction, D = max over k of A + B, with our kernels on
 #      CUDA cores (GemmKernels.Operator.TropicalFPUOp, a few block shapes), against a straightforward CUDA.jl
 #      implementation (the operands permuted into matrices, a kernel with a thread per output
@@ -27,7 +32,11 @@
 # GK_EW_TCS_C (default 1,9,12,20,31), GK_EW_TCS_D (default 1,9,12,13,31): TCCG numbers;
 # GK_EW_TOP: configurations per TC in C (default 10); GK_EW_OPS_C: the operations in C
 # (default none,silu@A,gelu@D); GK_EW_SAMPLES: timed runs per measurement (default 15);
-# GK_FLUSH_L2 (as tune.jl: 0, dirty or clean): the L2 flushed before every timed run.
+# GK_FLUSH_L2 (as tune.jl: 0, dirty or clean): the L2 flushed before every timed run;
+# E: GK_EW_TCS_E (default 1,5,7,9,12,14,20,31), GK_EW_OPS_E (default scale,relu,leaky_relu,gelu,
+# silu,expneg), GK_EW_TOP_E (default 50), GK_EW_CANDIDATES (a sweep's folder with configs.arrow,
+# default GK_EW_SWEEP), GK_EW_COMPILE_WORKERS (processes compiling E's kernels in parallel; default
+# half the CPU threads less one, at most 8; 0: none).
 # Writes elementwise-<test>.csv per test and a summary (elementwise-summary.txt) in GK_EW_OUT.
 
 using Serialization, DataFrames, Printf, Statistics
@@ -344,6 +353,201 @@ function ranking_test(tcs, specs, top)
     return rows
 end
 
+# E: the ladder of operations of the paper's experiment "Element-wise operations at scale": per TC,
+# operations of increasing cost on A only and on D only, for our kernels with the candidates of a
+# sweep re-timed with each operation ("tuned with the operation": the best candidate with it;
+# "tuned without": the best candidate without any operation, timed with it), and for cuTENSOR with
+# separate passes (and the lower bound for any separate passes). The candidates: the sweep's best
+# configuration (best-configs.bin in GK_EW_SWEEP) and the GK_EW_TOP_E (default 50) fastest
+# configurations of a configs.arrow (in GK_EW_CANDIDATES, default GK_EW_SWEEP). Every result is
+# checked. Rows go to elementwise-E.csv (ours) and elementwise-E-cutensor.csv as they come; a TC
+# that is complete (elementwise-E-done.txt) is not run again, so an interrupted run can resume.
+function load_candidates(problem, best, configs, top)
+    rows = Any[]
+    seen = Set{String}()
+    b = best_config(best, problem)
+    b === nothing || (push!(rows, b); push!(seen, repr_row(b)))
+    candidates = sort(select_configs(configs, problem), :t)
+    for config in eachrow(candidates)
+        length(rows) > top && break
+        r = repr_row(config)
+        r in seen && continue
+        push!(rows, config); push!(seen, r)
+    end
+    return rows
+end
+
+function append_csv(path, header, row)
+    isfile(path) || open(io -> println(io, header), path, "w")
+    open(io -> println(io, join(row, ',')), path, "a")
+end
+
+# Compiling E's kernels in parallel (17 December 2026): compiling a configuration with an
+# operation takes seconds on the CPU, timing it milliseconds on the GPU. So before a TC is timed,
+# GK_EW_COMPILE_WORKERS worker processes (default: half the CPU threads less one, at most 8)
+# compile all its kernels into this run's kernel cache, from which the timing then loads them.
+# The workers load tune.jl (as the tuner's own workers do) and have the GPU too (to compile for
+# its architecture, with the TC's operands allocated); 0 compiles in this process as before.
+const EW_WORKER_CODE = quote
+    const EW_WORKER_PROBLEMS = generate_problems()
+    const EW_WORKER_DATA = Ref{Any}(nothing)
+    # compile (prepare) a configuration with an operation; true, or the error's first line
+    function ew_compile(i, config, spec)
+        try
+            d = EW_WORKER_DATA[]
+            if d === nothing || d[1] != i
+                d === nothing || foreach(CUDA.unsafe_free!, d[2])
+                EW_WORKER_DATA[] = nothing
+                GC.gc(); CUDA.reclaim()
+                EW_WORKER_DATA[] = d = (i, allocate_data(EW_WORKER_PROBLEMS[i]))
+            end
+            params = create_params(config)
+            prepare(EW_WORKER_PROBLEMS[i], d[2]...; params..., elementwise_op = spec)
+            return true
+        catch err
+            return first(split(sprint(showerror, err), '\n'))
+        end
+    end
+end
+const EW_COMPILE_WORKERS = parse(Int, get(ENV, "GK_EW_COMPILE_WORKERS", string(clamp(Sys.CPU_THREADS ÷ 2 - 1, 0, 8))))
+# Every worker allocates the TC's operands on the GPU, next to its CUDA context, and this process
+# needs room for its own operands, cuTENSOR's copies and the L2 flush: as many workers as fit
+# (on hydor's 11 GB, TC7's operands did not fit 5 times, 17 December 2026). They are started for
+# one TC and stopped once its kernels are compiled, which frees all their memory again.
+function compile_workers_that_fit(data)
+    EW_COMPILE_WORKERS <= 0 && return 0
+    bytes = sum(sizeof, data)
+    room = CUDA.available_memory() - 2 * bytes - (1 << 30)
+    return clamp(floor(Int, room / (bytes + 700 * (1 << 20))), 0, EW_COMPILE_WORKERS)
+end
+function start_compile_workers(n)
+    n <= 0 && return Int[]
+    cache = GemmKernels.KERNEL_CACHE_DIR[]
+    procs = addprocs(n; exeflags = ["--project=$(Base.active_project())"],
+                     env = ["JULIA_NUM_THREADS" => "1", "OPENBLAS_NUM_THREADS" => "1", "GK_PROBLEMS" => ""])
+    tune = joinpath(@__DIR__, "tune.jl")
+    remotecall_eval(Main, procs, :(include($tune)))
+    remotecall_eval(Main, procs, :(GemmKernels.KERNEL_CACHE_DIR[] = $cache))
+    remotecall_eval(Main, procs, EW_WORKER_CODE)
+    return procs
+end
+# all of a TC's kernels, compiled by the workers: (number, failures, seconds)
+function compile_on_workers(workers, i, cands, specs)
+    isempty(workers) && return (0, 0, 0.0)
+    configs = [NamedTuple(c) for c in cands]
+    jobs = [(k, spec) for spec in specs for k in eachindex(configs)]
+    t0 = time()
+    results = pmap(WorkerPool(workers), jobs) do (k, spec)
+        Main.ew_compile(i, configs[k], spec)
+    end
+    return (length(jobs), count(r -> r !== true, results), time() - t0)
+end
+
+function ladder_test(tcs, specs, top)
+    best = load_best_configs()
+    cand_dir = get(ENV, "GK_EW_CANDIDATES", EW_SWEEP)
+    path = joinpath(cand_dir, "configs.arrow")
+    isfile(path) || error("$path not found: GK_EW_CANDIDATES must be a sweep's folder")
+    configs = copy(DataFrame(Arrow.Table(path)))
+    for col in names(configs)
+        eltype(configs[!, col]) <: SubArray && (configs[!, col] = map(Vector, configs[!, col]))
+    end
+    configs = configs[configs.status .== "success", :]
+    configs.t = [v isa AbstractVector ? (isempty(v) ? Inf : minimum(v)) : Float64(v) for v in configs.time]
+    ours_csv = joinpath(EW_OUT, "elementwise-E.csv")
+    cut_csv = joinpath(EW_OUT, "elementwise-E-cutensor.csv")
+    done_file = joinpath(EW_OUT, "elementwise-E-done.txt")
+    done = isfile(done_file) ? Set(parse.(Int, filter(!isempty, strip.(readlines(done_file))))) : Set{Int}()
+    num(t) = t === nothing ? "" : @sprintf("%.2f", 1e6 * t)
+    for i in tcs
+        i in done && (say("   TC$i: done earlier"); continue)
+        problem = PROBLEMS[i]
+        cands = load_candidates(problem, best, configs, top)
+        isempty(cands) && (say("   TC$i: no candidates"); continue)
+        say("   TC$i: $(length(cands)) candidates (the sweep's best first), $(length(specs)) operations")
+        data = allocate_data(problem)
+        workers = start_compile_workers(compile_workers_that_fit(data))
+        njobs, nfail, secs = compile_on_workers(workers, i, cands, specs)
+        isempty(workers) || rmprocs(workers)
+        njobs > 0 && say(@sprintf("   TC%d: %d kernels compiled by %d worker processes in %.0f s (%d failed to compile)",
+                                  i, njobs, length(workers), secs, nfail))
+        isempty(workers) && EW_COMPILE_WORKERS > 0 && say("   TC$i: compiling in this process (no room for compile workers on the GPU)")
+        for spec in specs
+            ref = reference(problem, data, spec)
+            t_cut, ok_cut, t_copy = time_cutensor(problem, data, spec, ref; fused = false)
+            append_csv(cut_csv, "tc,spec,cut_us,cut_ok,copy_us", (i, spec, num(t_cut), replace(string(ok_cut), ',' => ';'), num(t_copy)))
+            for (k, config) in enumerate(cands)
+                t, ok = time_ours(problem, data, config, spec, ref)
+                append_csv(ours_csv, "tc,cand,spec,us,ok,config",
+                           (i, k, spec, num(t), replace(string(ok), ',' => ';'), "\"" * replace(repr_row(config), '"' => "'") * "\""))
+            end
+            GC.gc(); CUDA.reclaim()
+        end
+        free_data(data)
+        CUDA.reclaim()
+        open(io -> println(io, i), done_file, "a")
+        say("   TC$i: done")
+    end
+end
+
+# the summary of E from its CSV files: per TC and operation, and geometric means per operation
+function ladder_summary(specs)
+    ours = Dict{Tuple{Int,String},Vector{Float64}}()   # (tc, spec) => time per candidate (NaN: failed)
+    for line in readlines(joinpath(EW_OUT, "elementwise-E.csv"))[2:end]
+        f = split(line, ',')
+        tc, k, spec, t, ok = parse(Int, f[1]), parse(Int, f[2]), String(f[3]), f[4], f[5]
+        v = get!(ours, (tc, spec), Float64[])
+        while length(v) < k
+            push!(v, NaN)
+        end
+        v[k] = (ok == "true" && !isempty(t)) ? parse(Float64, t) : NaN
+    end
+    cut = Dict{Tuple{Int,String},Tuple{Float64,Float64}}()
+    for line in readlines(joinpath(EW_OUT, "elementwise-E-cutensor.csv"))[2:end]
+        f = split(line, ',')
+        cut[(parse(Int, f[1]), String(f[2]))] = (f[4] == "true" && !isempty(f[3]) ? parse(Float64, f[3]) : NaN,
+                                         isempty(f[5]) ? NaN : parse(Float64, f[5]))
+    end
+    tcs = sort(unique(first.(collect(keys(ours)))))
+    gm(v) = (w = filter(isfinite, v); isempty(w) ? "-" : @sprintf("%.2f", exp(mean(log.(w)))))
+    say("== E summary: times relative to our best configuration without an operation (tuned without),")
+    say("   'with': the best candidate with the operation (tuned with); regret: tuned without / tuned with;")
+    say("   rho: Spearman's rank correlation of the candidates' times without and with the operation;")
+    say("   cuTENSOR: separate passes and the lower bound, relative to its plain contraction; ours/cuTENSOR: speed ratio with the operation")
+    agg = Dict{String,Vector{Vector{Float64}}}()
+    for spec in specs
+        spec == "none" && continue
+        cols = [Float64[] for _ in 1:6]
+        for i in tcs
+            haskey(ours, (i, "none")) && haskey(ours, (i, spec)) || continue
+            base, ts = ours[(i, "none")], ours[(i, spec)]
+            n = min(length(base), length(ts))
+            base, ts = base[1:n], ts[1:n]
+            any(isfinite, base) && any(isfinite, ts) || continue
+            b0 = argmin(map(x -> isfinite(x) ? x : Inf, base))
+            tw = findmin(map(x -> isfinite(x) ? x : Inf, ts))[1]
+            fixed = ts[b0]
+            valid = [k for k in 1:n if isfinite(base[k]) && isfinite(ts[k])]
+            rk = v -> invperm(sortperm(v))
+            ρ = length(valid) > 2 ? cor(Float64.(rk(base[valid])), Float64.(rk(ts[valid]))) : NaN
+            c_none = get(cut, (i, "none"), (NaN, NaN))[1]
+            c_spec, c_copy = get(cut, (i, spec), (NaN, NaN))
+            row = [fixed / base[b0], tw / base[b0], fixed / tw, c_spec / c_none, (c_none + c_copy) / c_none, c_spec / tw]
+            foreach(j -> push!(cols[j], row[j]), 1:6)
+            say(@sprintf("   TC%-2d %-14s tuned without %6.2fx  with %6.2fx  regret %5.2fx  rho %5.2f | cuTENSOR %5.2fx  bound %5.2fx | ours/cuTENSOR %5.2fx",
+                         i, spec, row[1], row[2], row[3], ρ, row[4], row[5], row[6]))
+        end
+        agg[spec] = cols
+    end
+    say("   geometric means over the TCs:")
+    for spec in specs
+        spec == "none" && continue
+        c = agg[spec]
+        say(@sprintf("   %-14s tuned without %sx  with %sx  regret %sx | cuTENSOR %sx  bound %sx | ours/cuTENSOR %sx (%d TCs)",
+                     spec, gm(c[1]), gm(c[2]), gm(c[3]), gm(c[4]), gm(c[5]), gm(c[6]), length(c[1])))
+    end
+end
+
 # D: the (+, max) contraction
 
 # D[m, n] = max over k of A[m, k] + B[k, n], a thread per output element
@@ -450,6 +654,14 @@ if "C" in EW_TESTS
     top = parse(Int, get(ENV, "GK_EW_TOP", "10"))
     say("== C. the sweep's $top best configurations per TC, with $(join(specs, ", "))")
     ranking_test(tc_list("GK_EW_TCS_C", "1,9,12,20,31"), specs, top)
+end
+if "E" in EW_TESTS
+    ops = split(get(ENV, "GK_EW_OPS_E", "scale,relu,leaky_relu,gelu,silu,expneg"), ',')
+    specs = ["none"; ["$op@$where" for op in ops for where in ("A", "D")]]
+    top = parse(Int, get(ENV, "GK_EW_TOP_E", "50"))
+    say("== E. the ladder of operations on A only and on D only, our candidates re-timed with each (the sweep's best and $top more)")
+    ladder_test(tc_list("GK_EW_TCS_E", "1,5,7,9,12,14,20,31"), specs, top)
+    ladder_summary(specs)
 end
 if "D" in EW_TESTS
     say("== D. the (+, max) contraction: ours (CUDA cores) against a CUDA.jl implementation")
