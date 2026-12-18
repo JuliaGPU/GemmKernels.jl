@@ -8,7 +8,10 @@
 # usage (from the repository root, on the GPU machine, with nothing else on the GPU):
 #   julia +1.11 --project=tuning tuning/try-variants.jl <thesis configs.arrow> [TCs] [out.csv] [set]
 #
-# TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = indexing, the variants are instead
+# TCs defaults to 9,10,11,12,13,14,19,20,22,24. With set = gap, see gap_variants (given a
+# sweep's configs.arrow, the fastest configuration per TC), likewise set = partialk and
+# set = permute. With set =
+# indexing, the variants are instead
 # the thesis configuration, the same with pipelined_async_3, and the best variant found so
 # far for TC12/20/22/24, each with both address arithmetics of the GETT layouts
 # (INDEXING = default, lean32). With set = edge, the variants are the thesis configuration
@@ -27,8 +30,9 @@ const SET = get(ARGS, 4, "shapes")
 const SAMPLES = 10
 const DIR = @__DIR__
 
-# (label, overrides of the thesis configuration, number of split-K parts)
-v(label, split_k = 1; o...) = (; label, overrides = (; o...), split_k)
+# (label, overrides of the thesis configuration, number of split-K parts; nothing: the
+# configuration's own SPLIT_K, 1 for the thesis configurations, which have none)
+v(label, split_k = nothing; o...) = (; label, overrides = (; o...), split_k)
 const ASYNC = ("pipelined_async_3", "pipelined_async_4")
 op16 = (OP_M = 16, OP_N = 16, OP_K = 16)
 op8 = (OP_M = 8, OP_N = 32, OP_K = 16)
@@ -121,6 +125,50 @@ end
 edge_variants(tc) = Any[v("thesis, $e, $ix"; EDGE = e, INDEXING = ix)
                         for e in ("pad", "partial") for ix in ("default", "lean32")]
 
+# set = gap (3 December 2026): where our GEMM kernels lose instructions to cuBLAS. Given the best
+# configuration of a sweep (not a thesis file), the same with a register limit (MAXREGS, see
+# GemmKernels.MAXREGS: the best TC12 kernel on the RTX 4070 got 64 registers and spilled), with
+# α on the accumulators, and with other warp arrangements of the same block (larger warp tiles
+# load fewer fragments per MMA: our best TC12 kernel ran 64 × 16 warp tiles and executed 2.5
+# times cuBLAS's ldmatrix, whose warp tiles are 64 × 64)
+# set = partialk (3 December 2026): a sweep's best configuration per TC with partial K tiles
+# (EDGE = "partialk": K not padded, A and B load zeros beyond it), at its own BLOCK_K and at the
+# others; "duplicate" where K is a multiple of BLOCK_K (then it is the same as "partial")
+function partialk_variants(tc, base)
+    list = Any[v("best"), v("best, partial K tiles"; EDGE = "partialk")]
+    for bk in (16, 32, 64, 128)
+        bk == base.BLOCK_K && continue
+        push!(list, v("best, BLOCK_K $bk"; BLOCK_K = bk))
+        push!(list, v("best, BLOCK_K $bk, partial K tiles"; BLOCK_K = bk, EDGE = "partialk"))
+    end
+    return list
+end
+
+# set = permute (4 December 2026): a sweep's best configuration per TC with the variant of the
+# permutation kernel chosen for the size it permutes (as the tuner does now), the one chosen on
+# the problem's data padded to the largest padding (as the tuner did; TCCG TC14's B: 320 × 320
+# × 512 instead of 312 × 312 × 296), and the default. The same configuration for TCs whose best
+# permutes nothing.
+permute_variants(tc, base) = Any[v("best, permutation chosen for its size"; PERMVAR = "size"),
+                                 v("best, permutation chosen on the padded data"; PERMVAR = "padded"),
+                                 v("best, default permutation"; PERMVAR = "default"),
+                                 v("best, permutation chosen for its size (again)"; PERMVAR = "size")]
+
+function gap_variants(tc, base)
+    list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
+    threads = 32 * base.WARPS_M * base.WARPS_N
+    for r in sort(unique([96, 128, 65536 ÷ threads]))
+        r <= 255 && push!(list, v("best, at most $r registers"; MAXREGS = r))
+    end
+    for (wm, wn) in ((2, 2), (1, 4), (4, 1), (2, 4), (4, 2), (1, 8), (8, 1), (4, 4))
+        (wm, wn) == (base.WARPS_M, base.WARPS_N) && continue
+        bm, bn = base.BLOCK_M ÷ wm, base.BLOCK_N ÷ wn
+        (bm >= base.OP_M && bn >= base.OP_N && bm % base.OP_M == 0 && bn % base.OP_N == 0) || continue
+        push!(list, v("best, $(wm)×$(wn) warps ($(bm)×$(bn) warp tiles)"; WARPS_M = wm, WARPS_N = wn))
+    end
+    return list
+end
+
 const WORKER_CODE = quote
     device_time(prof) = (events = DataFrame(prof.device); sum(events.stop .- events.start))
     const STATE = Ref{Any}(nothing)
@@ -136,6 +184,9 @@ const WORKER_CODE = quote
         own_args = prepare_baseline(problem, data...; algo = :default)
         execute_baseline(problem, data...; own_args...)
         synchronize()
+        # the fastest variant of the permutation kernel for the operands the configurations
+        # permute, as the tuner's phase 3 and profile-best.jl do
+        choose_permutations!(problem, data)
         STATE[] = (; problem, data, reference, baseline_args, own_args)
         return
     end
@@ -145,6 +196,8 @@ const WORKER_CODE = quote
         (; problem, data, reference) = STATE[]
         VARIANT[] = nothing
         params = create_params(merge(config, (; SPLIT_K = split_k)))
+        # a register limit (set = gap), for the compilation only
+        isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = get(config, :MAXREGS, nothing))
         args = try
             prepare(problem, data...; params...)
         catch err
@@ -152,7 +205,10 @@ const WORKER_CODE = quote
             return (:error, first(sprint(showerror, err), 300))
         finally
             GemmKernels.Tensors.OVERRIDE_do_override = false
+            isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = nothing)
         end
+        # set = permute: which variant of the permutation kernel (see set_permute_variants!)
+        haskey(config, :PERMVAR) && set_permute_variants!(problem, data, params, args.plan, config.PERMVAR)
         initialize_data(problem, data...; params...)
         valid = true
         for _ in 1:3
@@ -160,7 +216,47 @@ const WORKER_CODE = quote
         end
         synchronize()
         VARIANT[] = args
-        return (:ok, valid)
+        # the GEMM kernel's registers and local memory (spills), once it has run
+        regs = try
+            hk = args.plan.matmulPlan.linked
+            "$(CUDA.registers(hk)) registers, $(CUDA.memory(hk).local) bytes of local memory"
+        catch
+            ""
+        end
+        return (:ok, (valid, regs))
+    end
+
+    # Set the variant of the permutation kernel for the tensors this configuration permutes (at
+    # its own padding): how = "size", the fastest for that size; "padded", the one chosen on the
+    # problem's data, padded to the largest padding (what the tuner used until 4 December 2026);
+    # "default", PERMUTE_VARIANT_DEFAULT. Logs the times of every variant.
+    function set_permute_variants!(problem, data, params, plan, how)
+        T = GemmKernels.Tensors
+        D, A, B = problem.modes
+        padded = Configs.pad_extents(problem.extents, problem.modes,
+                                     Configs.padding_multiples(params.BLOCK_M, params.BLOCK_N, params.BLOCK_K, params.EDGE))
+        for (op, x, modes, perm) in (("A", data[1], A, plan.permA), ("B", data[2], B, plan.permB))
+            perm === nothing && continue
+            perm = Tuple(Int.(perm))
+            src = Configs.padded_view(x, Tuple(padded[modes]))
+            key = (eltype(x), perm, size(src))
+            choose(y) = let dst = CuArray{eltype(y)}(undef, ntuple(i -> size(y, perm[i]), ndims(y)))
+                try
+                    timed = T.choose_permute_variant!(dst, y, perm)
+                    println(stderr, "      $op ($(join(size(y), "×"))): ", join(["$(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : ""): $(round(1e6 * t; digits = 1)) μs" for (v, t) in timed], ", "))
+                    copyto!(vec(dst), vec(y))   # a plain copy of as many elements, for comparison
+                    synchronize()
+                    tc = minimum(CUDA.@elapsed(copyto!(vec(dst), vec(y))) for _ in 1:5)
+                    println(stderr, "      $op ($(join(size(y), "×"))): a copy, $(round(1e6 * tc; digits = 1)) μs")
+                    T.PERMUTE_VARIANT[(eltype(y), perm, size(y))]
+                finally
+                    CUDA.unsafe_free!(dst)
+                end
+            end
+            v = how == "size" ? choose(src) : how == "padded" ? choose(x) : T.PERMUTE_VARIANT_DEFAULT
+            T.PERMUTE_VARIANT[key] = v
+            println(stderr, "      $op: permuting $(join(size(src), "×")) with $(v.qmerge ? "merged" : "unmerged") $(v.shape)$(v.pairs ? " pairs" : "") ($how)")
+        end
     end
 
     function measure_variant(samples)
@@ -214,8 +310,11 @@ function main()
     for tc in TCS
         problem = problems[tc]
         sel = filter(:name => ==(problem.name), configs)
-        nrow(sel) == 1 || (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
-        thesis = NamedTuple(first(sel))
+        # a sweep: its fastest successful configuration (set = gap)
+        "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute") && nrow(sel) > 1)) ||
+            (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
+        thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
 
         remotecall_fetch(setup_problem, w, problem)
@@ -224,21 +323,30 @@ function main()
         println("   cuTENSOR: $(round(cutensor * 1e6; digits=1)) μs with GETT forced, $(round(cutensor_own * 1e6; digits=1)) μs with its own choice")
 
         for var in (SET == "indexing" ? indexing_variants(tc) : SET == "edge" ? edge_variants(tc) :
-                    SET == "asyncdb" ? asyncdb_variants(tc) : variants(tc))
-            (; label, overrides, split_k) = var
+                    SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
+                    SET == "partialk" ? partialk_variants(tc, thesis) :
+                    SET == "permute" ? permute_variants(tc, thesis) :
+                    variants(tc))
+            (; label, overrides) = var
+            # a variant without its own number of parts keeps the configuration's (the sets
+            # best/partialk/gap on a split-K configuration: TC14's best on the RTX 2080 Ti,
+            # split-K 8, ran with 1 part before, 3247 instead of 763 μs, 3 December 2026)
+            own_split_k = coalesce(get(thesis, :SPLIT_K, 1), 1)
+            split_k = something(var.split_k, Int(own_split_k))
             config = merge(thesis, overrides)
             desc = repr_row(merge(config, (; SPLIT_K = split_k)))
             row = (; tc, label, split_k, config = desc, ours_us = NaN, cutensor_us = round(cutensor * 1e6; digits = 1),
                      relative_pct = NaN, cutensor_own_us = round(cutensor_own * 1e6; digits = 1),
-                     relative_own_pct = NaN, valid = false, outcome = "")
+                     relative_own_pct = NaN, valid = false, outcome = "", registers = "")
             try
                 status, info = remotecall_fetch(prepare_variant, w, config, split_k)
                 if status == :ok
+                    valid, regs = info
                     ours = remotecall_fetch(measure_variant, w, SAMPLES)
                     row = merge(row, (; ours_us = round(ours * 1e6; digits = 1),
                                         relative_pct = round(100 * cutensor / ours; digits = 1),
                                         relative_own_pct = round(100 * cutensor_own / ours; digits = 1),
-                                        valid = info, outcome = info ? "ok" : "invalid result"))
+                                        valid, outcome = valid ? "ok" : "invalid result", registers = regs))
                 else
                     row = merge(row, (; outcome = "$status: $(replace(info, r"\s+" => " "))"))
                 end
@@ -250,7 +358,7 @@ function main()
                 remotecall_fetch(setup_problem, w, problem)
             end
             println("   $(rpad(label * (split_k > 1 ? ", split-K $split_k" : ""), 48)) ",
-                    isnan(row.ours_us) ? row.outcome : "$(row.ours_us) μs ($(row.relative_pct)% of cuTENSOR's speed)$(row.valid ? "" : ", INVALID")")
+                    isnan(row.ours_us) ? row.outcome : "$(row.ours_us) μs ($(row.relative_pct)% of cuTENSOR's speed, $(row.relative_own_pct)% of its own choice's)$(row.valid ? "" : ", INVALID")$(isempty(row.registers) ? "" : "; " * row.registers)")
             push!(rows, row)
         end
         remotecall_fetch(release_problem, w)
