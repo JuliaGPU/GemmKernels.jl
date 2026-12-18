@@ -32,6 +32,7 @@ try
         include("gett-edge.jl")
         include("sliced.jl")
         include("permute.jl")
+        include("mma.jl")
     end
 finally
     if myid() == 1

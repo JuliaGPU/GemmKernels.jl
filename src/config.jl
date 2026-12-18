@@ -171,6 +171,9 @@ function check_wmma_shape(operator::Type)
 end
 
 check_operator_config(operator::Type{<:Operator.WMMAOp}) = check_wmma_shape(operator)
+check_operator_config(::Type{Operator.MMAOp{M, N, K, CT, AT}}) where {M, N, K, CT, AT} =
+    (M, N, K) in ((16, 8, 16), (16, 8, 8)) && (CT, AT) == (Float16, Float32) ||
+        throw(ConfigError("MMAOp supports 16 x 8 x 16 and 16 x 8 x 8 with Float16 inputs and Float32 accumulators, not $M x $N x $K, $CT, $AT"))
 check_operator_config(operator::Type{<:Operator.WMMAComplexOp}) = check_wmma_shape(operator)
 check_operator_config(operator::Type{<:Operator.WMMADualOp}) = check_wmma_shape(operator)
 

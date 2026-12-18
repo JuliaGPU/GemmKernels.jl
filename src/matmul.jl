@@ -64,6 +64,11 @@ function check_slices(@nospecialize(conf::Config), slices)
     return
 end
 
+# the operator's requirements of the device (see Operator.MMAOp: mma.sync m16n8k8 and ldmatrix)
+check_operator_device(@nospecialize(conf::Config), cap) =
+    conf.operator <: Operator.MMAOp && cap < v"7.5" &&
+        throw(ConfigError("MMAOp needs compute capability 7.5 or higher, but the device has $cap"))
+
 function check_kernel(@nospecialize(conf::Config), ::Kernel.MatmulPipelinedAsync, cap, transforms)
     cap ≥ v"8.0" ||
         throw(ConfigError("Asynchronous copies need compute capability 8.0 or higher, but the device has $cap"))
@@ -127,6 +132,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     end
 
     cap = @something OVERRIDE_cap[] CUDA.capability(device())
+    check_operator_device(conf, cap)
     check_kernel(conf, kernel, cap, (; global_to_shared_a = transform_global_to_shared_a,
                                        global_to_shared_b = transform_global_to_shared_b))
 
