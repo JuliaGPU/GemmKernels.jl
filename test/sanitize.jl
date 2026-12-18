@@ -1,13 +1,13 @@
 # Run a selection of GemmKernels kernels once each, small enough to run under NVIDIA's
 # compute-sanitizer, which checks every memory access of the kernels it instruments:
 #
-#     JULIA_CUDA_MEMORY_POOL=none compute-sanitizer --tool memcheck --kernel-name kns=matmul \
+#     JULIA_CUDA_MEMORY_POOL=none compute-sanitizer --tool memcheck --kernel-name kns=atmul \
 #         julia +1.11 --project=tuning test/sanitize.jl
 #
 # Tools: memcheck (out-of-bounds and misaligned accesses), racecheck (shared-memory data
 # races), synccheck (invalid barriers), initcheck (reads of uninitialised global memory).
-# `--kernel-name kns=matmul` restricts the checks to GemmKernels' kernels (all are named
-# matmul_*), not cuTENSOR's or CUDA.jl's. Disabling CUDA.jl's memory pool lets memcheck see
+# `--kernel-name kns=atmul` restricts the checks to GemmKernels' kernels (named matmul_*, and
+# the async kernels' MatmulPipelinedAsync, a callable struct), not cuTENSOR's or CUDA.jl's. Disabling CUDA.jl's memory pool lets memcheck see
 # every allocation's real bounds.
 #
 # This prints a line per case (whether the result is correct); compute-sanitizer prints a
@@ -109,6 +109,28 @@ for (kname, kernel) in kernels(), swizzle in [CTASwizzle.HorizontallyTiled{4}, C
                 OP_M = 32, OP_N = 8, OP_K = 16, kernel,
                 is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
                 PERM_M = [2, 1], PERM_N = [3], PERM_K = [4], cta_swizzle = swizzle))
+end
+
+# 6. The async kernels with partial edge tiles in M and N, whose copies beyond the bounds read
+#    nothing (cp.async's source size 0), with mma.sync, swizzled shared tiles and split-K, double-
+#    buffered or not: memcheck sees whether any copy reads beyond the tensors.
+for (kname, kernel) in [kernels(); ["async_db_3" => Kernel.matmul_pipelined_async(3; double_buffer = true)]],
+    split in [1, 3]
+    (startswith(kname, "async") && HAS_ASYNC) || continue
+    problem = WMMATensorContraction(; name = "1.2-3.1.4-4.3.2", extents = [72, 40, 40, 24],
+                                      data_type = Float16, compute_type = Float16,
+                                      accumulate_type = Float32, zero_c = true)
+    GemmKernels.Tensors.SHARED_PADDING[] = :swizzle_all
+    try
+        run_case("async partial edges, split-K $split, $kname", problem, true,
+                 (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64, WARPS_M = 2, WARPS_N = 2,
+                    OP_M = 16, OP_N = 8, OP_K = 16, OPERATOR = "mma", kernel,
+                    is_A_col_major = false, is_B_col_major = true, is_D_col_major = true,
+                    PERM_M = [1], PERM_N = [2], PERM_K = [3, 4], cta_swizzle = CTASwizzle.Identity,
+                    EDGE = "partial", PERMUTE = "B", INDEXING = "lean32", SPLIT_K = split))
+    finally
+        GemmKernels.Tensors.SHARED_PADDING[] = :default
+    end
 end
 
 println()

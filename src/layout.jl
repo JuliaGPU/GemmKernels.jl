@@ -526,6 +526,23 @@ Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
     AsyncCopy.copy!(dst, src, Val(Bytes))
 end
 
+"""
+    copy_async_if!(global_layout, shared_layout, shared_workspace, global_workspace,
+                   shared_tile, global_tile, inside::Bool)
+
+As `copy_async!`, but where `inside` is false read nothing and store zeros (cp.async's source size
+0; `global_tile` must still be a valid tile).
+"""
+@inline Base.@propagate_inbounds function copy_async_if!(global_layout, shared_layout,
+                                                         shared_workspace, global_workspace,
+                                                         shared_tile::Tile{size}, global_tile::Tile, inside::Bool) where {size}
+    T = eltype(global_layout)
+    Bytes = sizeof(T) * size[1] * size[2]
+    dst = tile_pointer(shared_layout, shared_workspace, shared_tile)
+    src = tile_pointer(global_layout, global_workspace, global_tile)
+    AsyncCopy.copy_zfill!(dst, src, Val(Bytes), ifelse(inside, Int32(Bytes), Int32(0)))
+end
+
 
 # ----------------
 # Swizzled layouts
