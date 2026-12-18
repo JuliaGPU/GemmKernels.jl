@@ -154,6 +154,24 @@ permute_variants(tc, base) = Any[v("best, permutation chosen for its size"; PERM
                                  v("best, default permutation"; PERMVAR = "default"),
                                  v("best, permutation chosen for its size (again)"; PERMVAR = "size")]
 
+# set = edges (4 December 2026, for TCCG TC9 on the RTX 2080 Ti): a sweep's best configuration
+# per TC with block heights of 32, 64 and 128 and each edge handling (padding, partial edge
+# tiles, partial K tiles), the rest as it is; the times of a matched pair show what the
+# padding of M (TC9's best pads M from 72 to 96, a third more writes of D) and of K costs.
+function edge_variants(tc, base)
+    list = Any[v("best")]
+    for bm in (32, 64, 128), edge in ("pad", "partial", "partialk")
+        (bm, edge) == (base.BLOCK_M, base.EDGE) && continue
+        push!(list, v("best, BLOCK_M $bm, $edge"; BLOCK_M = bm, EDGE = edge))
+    end
+    return list
+end
+
+# set = fuse (4 December 2026): a sweep's best configuration per TC with and without mode
+# fusion (GETTLayout.FUSE_MODES), twice each, alternating
+fuse_variants(tc, base) = Any[v("best"), v("best, modes fused"; FUSE = true),
+                              v("best (again)"), v("best, modes fused (again)"; FUSE = true)]
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -198,6 +216,9 @@ const WORKER_CODE = quote
         params = create_params(merge(config, (; SPLIT_K = split_k)))
         # a register limit (set = gap), for the compilation only
         isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = get(config, :MAXREGS, nothing))
+        # mode fusion (set = fuse), for the layouts prepare creates
+        fuses = isdefined(GemmKernels.Tensors.GETTLayout, :FUSE_MODES)
+        fuses && (GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = get(config, :FUSE, false) === true)
         args = try
             prepare(problem, data...; params...)
         catch err
@@ -206,6 +227,7 @@ const WORKER_CODE = quote
         finally
             GemmKernels.Tensors.OVERRIDE_do_override = false
             isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = nothing)
+            fuses && (GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = false)
         end
         # set = permute: which variant of the permutation kernel (see set_permute_variants!)
         haskey(config, :PERMVAR) && set_permute_variants!(problem, data, params, args.plan, config.PERMVAR)
@@ -312,7 +334,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -326,6 +348,8 @@ function main()
                     SET == "asyncdb" ? asyncdb_variants(tc) : SET == "gap" ? gap_variants(tc, thesis) :
                     SET == "partialk" ? partialk_variants(tc, thesis) :
                     SET == "permute" ? permute_variants(tc, thesis) :
+                    SET == "edges" ? edge_variants(tc, thesis) :
+                    SET == "fuse" ? fuse_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

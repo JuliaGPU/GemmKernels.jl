@@ -34,6 +34,19 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         tile = GemmKernels.Tiling.Tile{(M = 1, K = 8), (:M, :K), Tuple{Int, Int}}((M = 0, K = 32), (M = 3, K = 32))
         @test GETTLayout.in_k(kmasked, tile)
         @test GETTLayout.zero_like(ntuple(i -> VecElement(Float16(i)), 4)) == ntuple(_ -> VecElement(Float16(0)), 4)
+
+        # mode fusion: the same offsets with fewer modes (TC9's D: N = b, c, d is one mode)
+        fused = GETTLayout.precomputeGETTLayoutConstants([72, 72, 72, 72], ([1], [2, 3, 4]), false; fuse = true)
+        @test fused[4] == (72^3,) && fused[6] == (72,)
+        offset(c, G1, G2) = 1 + sum(((G1 ÷ c[1][i]) % c[3][i]) * c[5][i] for i in eachindex(c[1]); init = 0) +
+                                sum(((G2 ÷ c[2][i]) % c[4][i]) * c[6][i] for i in eachindex(c[2]); init = 0)
+        for (ext, dims) in (([6, 4, 5, 3], ([1], [2, 3, 4])), ([6, 4, 5, 3], ([3, 1], [2, 4])),
+                            ([2, 3, 4, 5, 6], ([1, 2, 5], [4, 3])), ([4, 4, 4], ([2, 3], [1])))
+            plain = GETTLayout.precomputeGETTLayoutConstants(ext, dims, false; fuse = false)
+            fusedc = GETTLayout.precomputeGETTLayoutConstants(ext, dims, false; fuse = true)
+            M, N = prod(ext[dims[1]]), prod(ext[dims[2]])
+            @test all(offset(plain, g1, g2) == offset(fusedc, g1, g2) for g1 in 0:M-1, g2 in 0:N-1)
+        end
     end
 
     if CUDA.functional()
@@ -124,6 +137,29 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                             PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
                             EDGE = "partialk", SPLIT_K = split)
                 @test run_contraction(problem, params)
+            end
+        end
+
+        # mode fusion (GETTLayout.FUSE_MODES): modes consecutive in a GEMM dimension and
+        # adjacent in a tensor are handled as one. TC9's pattern (abcd-ea-ebcd) fuses N = b, c, d
+        # in B and D; TC20's (with PERM_N = [3, 4]) fuses M = a, b and N = c, d in D only.
+        fusions = [("1.2.3.4-5.1-5.2.3.4", [72, 24, 24, 24, 72], [1], [2, 3, 4], [5], false, true),
+                   ("1.2.3.4-1.5.2.6-4.6.3.5", [24, 24, 24, 24, 16, 16], [1, 2], [3, 4], [6, 5], true, false)]
+        @testcase "mode fusion, $name, $kernel, $edge, indexing = $indexing" for (name, extents, PERM_M, PERM_N, PERM_K, a_col, b_col) in fusions,
+                                                                             kernel in kernels, edge in ["pad", "partial", "partialk"],
+                                                                             indexing in ["default", "lean32"]
+            problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
+                                              accumulate_type = Float32, zero_c = true)
+            params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
+                        OP_M = 16, OP_N = 16, OP_K = 16, kernel,
+                        is_A_col_major = a_col, is_B_col_major = b_col, is_D_col_major = true,
+                        PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity,
+                        INDEXING = indexing, EDGE = edge)
+            GETTLayout.FUSE_MODES[] = true
+            try
+                @test run_contraction(problem, params)
+            finally
+                GETTLayout.FUSE_MODES[] = false
             end
         end
 
