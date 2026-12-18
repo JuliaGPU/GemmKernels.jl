@@ -26,4 +26,32 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                                       OP_M = 16, OP_N = 16, OP_K = 16, zero_c = true, kernel = kernels[1])
         @test GemmKernels.plan_matmul(config, a, b, c, d; kernel = kernels[1]).compiled == compiled[1]
     end
+
+    # Every kernel carries its launch bounds (its maximum number of threads, and the register
+    # limit if one was asked for) into the machine code; LLVM 20 sometimes dropped them (see
+    # compile_with_bounds). A cached kernel without the right bounds is compiled again.
+    @testcase "launch bounds" begin
+        problem = WMMAMatrixMultiplication(; M = 256, N = 256, K = 256, AB_type = Float16, CD_type = Float32,
+                                             transpose_a = false, transpose_b = false, zero_c = true)
+        a, b, c, d = allocate_data(problem)
+        conf(wm, wn) = prepare(problem; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64, WARPS_M = wm, WARPS_N = wn,
+                               OP_M = 16, OP_N = 16, OP_K = 16, zero_c = true,
+                               kernel = Kernel.matmul_singlestage).config
+        small = GemmKernels.plan_matmul(conf(2, 2), a, b, c, d)
+        @test GemmKernels.cubin_bounds(small.compiled.image).max_threads == (128, 1, 1)
+        limited = GemmKernels.plan_matmul(conf(2, 2), a, b, c, d; maxregs = 96)
+        @test GemmKernels.cubin_bounds(limited.compiled.image) == (max_threads = (128, 1, 1), maxreg = 96)
+        @test CUDA.registers(GemmKernels.plan_matmul(conf(2, 2), a, b, c, d; maxregs = 96) |>
+                             p -> (GemmKernels.matmul(p, a, b, c, d); p.linked)) <= 96
+
+        # a cached kernel with the wrong bounds (here: another configuration's) is replaced
+        big = GemmKernels.plan_matmul(conf(4, 2), a, b, c, d)
+        @test GemmKernels.cubin_bounds(big.compiled.image).max_threads == (256, 1, 1)
+        GemmKernels.plan_matmul(conf(2, 2), a, b, c, d)
+        path = GemmKernels.LAST_KERNEL_CACHE_PATH[]
+        GemmKernels.serialize(path, big.compiled)
+        again = GemmKernels.plan_matmul(conf(2, 2), a, b, c, d)
+        @test GemmKernels.cubin_bounds(again.compiled.image).max_threads == (128, 1, 1)
+        @test GemmKernels.cubin_bounds(GemmKernels.deserialize(path).image).max_threads == (128, 1, 1)
+    end
 end
