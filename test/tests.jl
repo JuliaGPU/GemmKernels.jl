@@ -30,6 +30,7 @@ try
         include("pipelined-ng-stages.jl")
         include("gett-indexing.jl")
         include("gett-edge.jl")
+        include("sliced.jl")
     end
 finally
     if myid() == 1
