@@ -1075,7 +1075,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         kernel,
                                         is_A_col_major, is_B_col_major, is_D_col_major,
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
-                                        SPLIT_K=1, INDEXING="default", EDGE="pad")
+                                        SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none")
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1153,7 +1153,10 @@ function prepare(tc::TensorContraction, a, b, c, d;
             kernel = kernel,
             splitK = SPLIT_K,
             indexing = Symbol(INDEXING),
-            edge = Symbol(EDGE)
+            edge = Symbol(EDGE),
+            # PERMUTE: A, B or both first permuted into GEMM order (ALGO_TGETT), or "none"
+            algo = PERMUTE == "none" ? Tensors.ALGO_GETT : Tensors.ALGO_TGETT,
+            permute = Symbol(PERMUTE)
         )
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false
