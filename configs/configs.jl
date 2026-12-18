@@ -1124,7 +1124,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         is_A_col_major, is_B_col_major, is_D_col_major,
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
                                         SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
-                                        ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled")
+                                        ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing)
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1204,7 +1204,10 @@ function prepare(tc::TensorContraction, a, b, c, d;
             algo = PERMUTE == "none" ? Tensors.ALGO_GETT : Tensors.ALGO_TGETT,
             permute = Symbol(PERMUTE),
             # where α is applied (see Tensors.ContractionPlan); nothing: the default
-            alphaPlacement = ALPHA === nothing ? Tensors.ALPHA_PLACEMENT[] : Symbol(ALPHA)
+            alphaPlacement = ALPHA === nothing ? Tensors.ALPHA_PLACEMENT[] : Symbol(ALPHA),
+            # the shared layout of A and B (Tensors.SHARED_PADDINGS: default, auto, swizzle,
+            # swizzle_all); nothing: Tensors.SHARED_PADDING[]
+            sharedPadding = SHARED === nothing ? Tensors.SHARED_PADDING[] : Symbol(SHARED)
         )
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false

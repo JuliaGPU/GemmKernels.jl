@@ -158,13 +158,54 @@ end
 @inline element(addr::LLVMPtr{T}, stride, row, col, ::Type{RowMajor}) where {T} =
     addr + ((row % UInt32) * (stride % UInt32) + col % UInt32) * UInt32(sizeof(T))
 
+# Shared tiles swizzled as Layout.Swizzled (11 December 2026; see there): within each column of
+# R 16-byte chunks (`ld` elements of type T, R a power of two), chunk c of column j is stored at
+# chunk c ⊻ g(j), g(j) = j & 7 for R >= 8 and (j >> log2(8 ÷ R)) & (R - 1) for R < 8; on the
+# 0-based element index e of the unswizzled tile: e ⊻ (((e >> (s + max(3, log2 R))) & (min(R, 8)
+# - 1)) << s), s = log2 of the elements per chunk. `ld` is a constant where the kernels call it.
+@inline function swizzle_index(::Type{T}, ld, e::UInt32) where {T}
+    epc = 16 ÷ sizeof(T)                          # elements per chunk
+    s = trailing_zeros(epc)
+    R = ld ÷ epc                                  # chunks per column
+    lr = trailing_zeros(R)
+    mask = UInt32(min(R, 8) - 1)
+    return e ⊻ (((e >> (s + max(3, lr))) & mask) << s)
+end
+swizzle_ok(::Type{T}, ld) where {T} = 16 % sizeof(T) == 0 && ld % (16 ÷ sizeof(T)) == 0 && ispow2(ld ÷ (16 ÷ sizeof(T)))
+
+# The address of a fragment in a swizzled tile: `base`, the address of the fragment's first
+# column (row, if row-major) in the unswizzled tile, a multiple of 8 columns from the tile's
+# start; `c0`, the fragment's offset along the contiguous dimension; `ld`, the tile's column
+# length. The swizzle moves chunks within a column according to the column's index mod 8, so
+# whole groups of 8 columns can be skipped by adding to the address: `element` adds the lane's
+# column group, and swizzles only the lane's offset within its group of 8 columns (as
+# swizzle_index of the whole index would). Each lane's address then is a loop-invariant value
+# (one per contiguous offset c0) plus the fragment's columns as a constant: when c0 is constant,
+# as for A and B contiguous along K (the K step), the compiler adds the fragments' offsets as
+# immediates, as with a padded tile (p53: swizzling the whole index instead kept an address per
+# fragment live, 128 -> 150 registers in TCCG TC20's best kernel on an RTX 4070, one block per SM
+# fewer).
+struct SwizzledAddr{T}
+    base::LLVMPtr{T, CUDA.AS.Shared}
+    c0::UInt32
+    ld::Int
+end
+@inline function swizzled_element(a::SwizzledAddr{T}, c, j) where {T}
+    c = c % UInt32; j = j % UInt32
+    jh = j & ~UInt32(7)
+    lo = (j & UInt32(7)) * (a.ld % UInt32) + a.c0 + c
+    return a.base + (jh * (a.ld % UInt32) + swizzle_index(T, a.ld, lo)) * UInt32(sizeof(T))
+end
+@inline element(a::SwizzledAddr{T}, stride, row, col, ::Type{ColMajor}) where {T} = swizzled_element(a, row, col)
+@inline element(a::SwizzledAddr{T}, stride, row, col, ::Type{RowMajor}) where {T} = swizzled_element(a, col, row)
+
 """
     MMA.load_a(addr, stride, layout, config)
 
 Load the warp's 16 × 16 A fragment at shared-memory address `addr` (`ldmatrix .x4`; `.trans` for
 a column-major A, whose rows of 8 elements run along M).
 """
-@inline function load_a(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
+@inline function load_a(addr::Union{SharedPtr{Float16}, SwizzledAddr{Float16}}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
     q, r = lane() >> 3, lane() & 0x7   # the 8 x 8 matrix whose row (8 contiguous elements) this lane addresses
     x = if L === ColMajor
         ldmatrix_x4_trans(element(addr, stride, (q & 0x1) << 3, ((q >> 1) << 3) + r, L))
@@ -180,7 +221,7 @@ end
 Load the warp's 16 × 8 B fragment at shared-memory address `addr` (`ldmatrix .x2`; `.trans` for
 a row-major B, whose rows of 8 elements run along N).
 """
-@inline function load_b(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
+@inline function load_b(addr::Union{SharedPtr{Float16}, SwizzledAddr{Float16}}, stride, ::Type{L}, ::Type{Config{16, 8, 16, DT}}) where {L, DT}
     q, r = (lane() >> 3) & 0x1, lane() & 0x7   # .x2: lanes 0-15 give the addresses
     x = if L === ColMajor
         ldmatrix_x2(element(addr, stride, q << 3, r, L))
@@ -193,7 +234,7 @@ end
 # 16 × 8 × 8: A is the first two 8 × 8 matrices of the 16 × 16 case (rows 0-7 and 8-15, k 0-7),
 # loaded with .x2 (lanes 0-15 give the addresses); B is one 8 × 8 matrix (k 0-7), loaded with .x1
 # (lanes 0-7 give the addresses).
-@inline function load_a(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
+@inline function load_a(addr::Union{SharedPtr{Float16}, SwizzledAddr{Float16}}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
     q, r = (lane() >> 3) & 0x1, lane() & 0x7
     x = if L === ColMajor
         ldmatrix_x2_trans(element(addr, stride, q << 3, r, L))
@@ -202,7 +243,7 @@ end
     end
     return Fragment{MatrixA, Half2, 2}(unpack(x))
 end
-@inline function load_b(addr::SharedPtr{Float16}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
+@inline function load_b(addr::Union{SharedPtr{Float16}, SwizzledAddr{Float16}}, stride, ::Type{L}, ::Type{Config{16, 8, 8, DT}}) where {L, DT}
     r = lane() & 0x7
     x = if L === ColMajor
         ldmatrix_x1(element(addr, stride, 0, r, L))

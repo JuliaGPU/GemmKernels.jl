@@ -1160,6 +1160,11 @@ end
 # kernels on the RTX 2080 Ti (+28%).
 phase3_loops(config) = TILE_LOOPS === :tunable ?
     (loops_of(config), loops_of(config) == "counted" ? "rolled" : "counted") : (effective_loops(config),)
+# With GK_SHARED_PADDING=tunable, also per shared layout of A and B (11 December 2026): the
+# configuration's own (its SHARED, or the sweep's) and the others of GK_SHARED_PADDING_TUNE, and
+# phase 3 keeps the fastest (SHARED).
+phase3_shared(config) = SHARED_PADDING_MODE === :tunable ?
+    unique([shared_of(config); SHARED_PADDING_TUNE]) : [effective_shared(config)]
 
 function phase3_variants(problem, config)
     out = []
@@ -1167,13 +1172,13 @@ function phase3_variants(problem, config)
     placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
     sliced = Kernel.slice_count(params.kernel) > 1
-    for op in OPERATOR_CHOICE, loops in phase3_loops(config)
+    for op in OPERATOR_CHOICE, loops in phase3_loops(config), shared in phase3_shared(config)
         opconfig = with_operator(config, op)
         opconfig === nothing && continue
-        opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops))
+        opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops, SHARED = shared))
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
             row = merge(opconfig, (; COPIES = string(copies)))
-            push!(out, (; op, loops, opconfig, copies, row, placements, sliced))
+            push!(out, (; op, loops, shared, opconfig, copies, row, placements, sliced))
         end
     end
     return out
@@ -1297,8 +1302,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         schemes_timed = Dict{String, Set{Symbol}}()
-        for (; op, loops, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
-            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops")
+        for (; op, loops, shared, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared")
             params = create_params(row)
             for alpha in placements
                 args = try
@@ -1344,15 +1349,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     if !isempty(PHASE3_LOG)
         open(PHASE3_LOG, "a") do io
             filesize(PHASE3_LOG) == 0 &&
-                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,ALPHA,COPIES,min_us")
+                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,SHARED,ALPHA,COPIES,min_us")
             for v in variants
                 t = round(1e6 * minimum(v.times; init = Inf); digits = 2)
                 if v.kind == :ours
                     c = v.config
                     println(io, join((problem_idx, "ours", c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N,
-                                      get(c, :SPLIT_K, 1), operator_of(c), c.LOOPS, v.alpha, v.copies, t), ","))
+                                      get(c, :SPLIT_K, 1), operator_of(c), c.LOOPS, get(c, :SHARED, ""),
+                                      v.alpha, v.copies, t), ","))
                 else
-                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 11)..., t), ","))
+                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 12)..., t), ","))
                 end
             end
         end
@@ -1378,7 +1384,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              ALPHA = v.alpha,
                              COPIES = v.copies,
                              OPERATOR = operator_of(config),
-                             LOOPS = effective_loops(config))
+                             LOOPS = effective_loops(config),
+                             SHARED = effective_shared(config))
         end
     end
 
@@ -1421,6 +1428,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     hasproperty(best_configs, :COPIES) || (best_configs.COPIES = String[])
     hasproperty(best_configs, :OPERATOR) || (best_configs.OPERATOR = String[])
     hasproperty(best_configs, :LOOPS) || (best_configs.LOOPS = String[])
+    hasproperty(best_configs, :SHARED) || (best_configs.SHARED = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
