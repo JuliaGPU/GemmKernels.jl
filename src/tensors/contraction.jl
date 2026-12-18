@@ -79,6 +79,23 @@ mutable struct ContractionPlan
     bufA
     bufB
 
+    # Where the unary operations of A and B are applied (elementwisePlacement):
+    # - :fragments (the default): by the kernel, to every fragment as a warp loads it from shared
+    #   memory, so every element is transformed once for every warp that loads it;
+    # - :shared: by the kernel, to every element on its way from global into shared memory, once
+    #   per block; such an operand is copied through registers instead of with cp.async. For an
+    #   expensive operation (GELU, SiLU, exp) this does less work, and it keeps the operation out
+    #   of the loops over fragments, which with the operation applied to every fragment can grow
+    #   too large for LLVM to unroll fully, leaving the fragments in local memory;
+    # - :pass: in a separate element-wise pass over each operand before the contraction, into a
+    #   buffer of the plan (allocated when it is first executed), or in place in the buffer of an
+    #   operand that ALGO_TGETT permutes; the kernel is then the one without the operations. This
+    #   costs a read and a write of the operand, and wins for expensive operations on an operand
+    #   that is small relative to the work.
+    placement::Symbol
+    passA
+    passB
+
     function ContractionPlan(desc::ContractionDescriptor, α, a, b, β, c, d;
                              algo::ALGO=ALGO_GETT, operator=Operator.WMMAOp,
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
@@ -86,9 +103,12 @@ mutable struct ContractionPlan
                              edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
                              alphaPlacement::Symbol=ALPHA_PLACEMENT[],
                              sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[],
-                             directPointers::Bool=Layout.direct_pointers())
+                             directPointers::Bool=Layout.direct_pointers(),
+                             elementwisePlacement::Symbol=:fragments)
         alphaPlacement in (:fragments, :accumulators) ||
             throw(ArgumentError("alphaPlacement must be :fragments or :accumulators, not :$alphaPlacement"))
+        elementwisePlacement in (:fragments, :shared, :pass) ||
+            throw(ArgumentError("elementwisePlacement must be :fragments, :shared or :pass, not :$elementwisePlacement"))
         permA, permB = nothing, nothing
         if algo == ALGO_TGETT
             permute in (:A, :B, :AB) ||
@@ -103,8 +123,18 @@ mutable struct ContractionPlan
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
                                 indexing, edge, sharedPadding, fuseModes, directPointers)
 
-            unaryOpA = desc.descA.unaryOp
-            unaryOpB = desc.descB.unaryOp
+            # The operations of A and B on the fragments, or on the way into shared memory (see
+            # elementwisePlacement); with :pass, in neither. (Each variable that a transform's
+            # closure captures is assigned only once: one assigned twice would be kept in a
+            # Core.Box, which GPU code cannot use.)
+            onFragments = elementwisePlacement == :fragments
+            inShared = elementwisePlacement == :shared
+            unaryOpA = onFragments ? desc.descA.unaryOp : identity
+            unaryOpB = onFragments ? desc.descB.unaryOp : identity
+            sharedOpA = inShared ? desc.descA.unaryOp : identity
+            sharedOpB = inShared ? desc.descB.unaryOp : identity
+            # (no operation: the default transform, so that the kernel is the one without operations)
+            transf_gl2sh(op) = op === identity ? Transform.Elementwise() : Transform.Elementwise(x -> op(x))
             unaryOpC = desc.descC.unaryOp
             unaryOpD = desc.descD.unaryOp
 
@@ -139,6 +169,8 @@ mutable struct ContractionPlan
                 algorithmPlan.gemmConf, a, b, c, d;
                 transform_shared_to_regs_a = transf_a,
                 transform_shared_to_regs_b = Transform.Elementwise(x -> unaryOpB(x)),
+                transform_global_to_shared_a = transf_gl2sh(sharedOpA),
+                transform_global_to_shared_b = transf_gl2sh(sharedOpB),
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
                 transform_regs_to_shared_d = transf_d,
                 transform_shared_to_global_d = transf_out,
@@ -148,7 +180,8 @@ mutable struct ContractionPlan
             throw(ArgumentError("Unsupported algorithm $algo: only ALGO_GETT and ALGO_TGETT are implemented"))
         end
 
-        return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β, permA, permB, nothing, nothing)
+        return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β, permA, permB, nothing, nothing,
+                   elementwisePlacement, nothing, nothing)
     end
 
     function ContractionPlan(
@@ -173,7 +206,8 @@ mutable struct ContractionPlan
         alphaPlacement::Symbol=ALPHA_PLACEMENT[],
         sharedPadding::Symbol=SHARED_PADDING[],
         fuseModes::Bool=GETTLayout.FUSE_MODES[],
-        directPointers::Bool=Layout.direct_pointers()
+        directPointers::Bool=Layout.direct_pointers(),
+        elementwisePlacement::Symbol=:fragments
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -185,7 +219,8 @@ mutable struct ContractionPlan
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
-                               permute, alphaPlacement, sharedPadding, fuseModes, directPointers)
+                               permute, alphaPlacement, sharedPadding, fuseModes, directPointers,
+                               elementwisePlacement)
     end
 end
 
@@ -199,6 +234,40 @@ function permuted_operands!(plan::ContractionPlan, a, b)
         b = permute_tensor!(operand_buffer!(plan, :B, b, plan.permB), b, plan.permB)
     end
     return a, b
+end
+
+# With elementwisePlacement = :pass, the unary operations of A and B in separate passes: into the
+# plan's buffers, or in place in the buffers of the operands that ALGO_TGETT permuted. Returns the
+# arrays to run the kernel on. Each pass is a broadcast over the whole (padded) array as a vector:
+# over an N-dimensional array, every thread would compute N-dimensional indices, which makes the
+# pass several times slower.
+function elementwise_passes!(plan::ContractionPlan, a, b)
+    plan.placement == :pass || return a, b
+    a = elementwise_pass!(plan, :A, a, plan.desc.descA.unaryOp, plan.permA !== nothing)
+    b = elementwise_pass!(plan, :B, b, plan.desc.descB.unaryOp, plan.permB !== nothing)
+    return a, b
+end
+function elementwise_pass!(plan::ContractionPlan, operand::Symbol, x, f, in_place::Bool)
+    f === identity && return x
+    if in_place
+        # (one view on both sides: two views of the same memory make the broadcast copy its input first)
+        v = vec(x)
+        v .= f.(v)
+        return x
+    end
+    buf = pass_buffer!(plan, operand, x)
+    vec(buf) .= f.(vec(x))
+    return buf
+end
+function pass_buffer!(plan::ContractionPlan, operand::Symbol, x)
+    SHARE_PERMUTE_BUFFERS[] && return shared_permute_buffer(Symbol(:pass, operand), eltype(x), size(x))
+    if operand == :A
+        plan.passA === nothing && (plan.passA = CuArray{eltype(x)}(undef, size(x)))
+        return plan.passA
+    else
+        plan.passB === nothing && (plan.passB = CuArray{eltype(x)}(undef, size(x)))
+        return plan.passB
+    end
 end
 
 function operand_buffer!(plan::ContractionPlan, operand::Symbol, x, perm)
@@ -246,9 +315,11 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
     @assert β == plan.beta "β must match the one in the plan"
 
     if plan.algo == ALGO_GETT
+        a, b = elementwise_passes!(plan, a, b)
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
     elseif plan.algo == ALGO_TGETT
         a, b = permuted_operands!(plan, a, b)
+        a, b = elementwise_passes!(plan, a, b)
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
     else
         throw(ArgumentError("Unsupported algorithm!"))
