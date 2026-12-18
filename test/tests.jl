@@ -24,6 +24,7 @@ try
         include("tuning-overrides.jl")
         include("baseline.jl")
         include("kernel-cache.jl")
+        include("rowmajor-d.jl")
     end
 finally
     if myid() == 1
