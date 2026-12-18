@@ -181,10 +181,13 @@ const MEMORY_RESERVE = round(Int, 2^30 * parse(Float64, get(ENV, "GK_MEMORY_RESE
     string(max(4, 0.1 * Sys.total_memory() / 2^30)))))
 
 # The memory all of the tuner's processes together may use (GK_MEMORY_LIMIT: GiB, or a
-# percentage of the memory; default 50%), so that the machine stays usable for others: fewer
+# percentage of the memory; default 75% since 10 December 2026, 50% before: in p50, with nobody
+# else on the machines, this process and the measurement worker took 14-18 GiB of it, which left
+# hydor 4 of its 8 compilation workers and ripper 18 of 32), so that the machine stays usable
+# for others (who also keep MEMORY_RESERVE, and get it back within 10 seconds): fewer
 # compilation workers at the start of a problem, and workers stopped during a problem, rather
 # than more. (The time a problem lacks workers is made up for: see TC_MAX_EXTENSION.)
-const MEMORY_LIMIT = let v = strip(get(ENV, "GK_MEMORY_LIMIT", "50%"))
+const MEMORY_LIMIT = let v = strip(get(ENV, "GK_MEMORY_LIMIT", "75%"))
     endswith(v, "%") ? round(Int, Sys.total_memory() * parse(Float64, chop(v)) / 100) :
                        round(Int, 2^30 * parse(Float64, v))
 end
@@ -232,6 +235,25 @@ worker_ospid(w) = try Distributed.worker_from_id(w).config.ospid catch; nothing 
 # the memory of all of the tuner's processes: this one and its workers
 own_memory() = proc_rss(getpid()) +
     sum(w -> (pid = worker_ospid(w); pid === nothing ? 0 : proc_rss(pid)), filter(!=(1), workers()); init = 0)
+
+# This process's memory, at the start of every problem: collected and handed back to the system
+# (malloc_trim, as the measurement worker does), and reported (10 December 2026: in p50, after
+# about 35 TCs, it was at 7.4 GB on hydor and 11.4 GB on ripper, despite --heap-size-hint=5G;
+# the report tells how much of that Julia still holds (live), how much it had freed without
+# returning it, and how much lies outside Julia's heap (CUDA, LLVM, compiled code)).
+function trim_own_memory()
+    before = proc_rss(getpid())
+    GC.gc(true)
+    try
+        ccall(:malloc_trim, Cint, (Csize_t,), 0)
+    catch
+    end
+    after = proc_rss(getpid())
+    live = Base.gc_live_bytes()
+    println(" - this process: $(Base.format_bytes(before)), $(Base.format_bytes(after)) after collecting and trimming; " *
+            "Julia's live heap $(Base.format_bytes(live)), outside it $(Base.format_bytes(max(0, after - live)))")
+    return after
+end
 
 # A check of the results table before every checkpoint, for entries that would crash
 # Arrow.write: on ripper the tuner crashed twice (5 and 6 December 2026) with a segmentation fault
@@ -2316,6 +2338,8 @@ function main()
                 end
             end
 
+            trim_own_memory()
+
             # the compilation workers kept from previous problems: replace those whose memory
             # grew too much, start the missing ones, and warm up the new ones
             filter!(w -> w in workers(), compile_pool)
@@ -2447,6 +2471,8 @@ function main()
             if STRATEGY == "model"
                 candidates, t_model = model_order(problem)
                 println(" - cost model: ranked $(length(candidates)) configurations in $(round(t_model; digits = 1)) s, within the problem's time")
+                # (the ranking's temporaries back to the system before the workers need the memory)
+                trim_own_memory()
                 check_excluded[] += check_table("after the cost model's ranking ($(round(t_model; digits = 1)) s)"; force = true)
             end
 
