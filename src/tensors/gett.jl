@@ -21,7 +21,7 @@ end
 
 export createGETTContractionPlan
 function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol=:default,
-                                   edge::Symbol=:pad)
+                                   edge::Symbol=:pad, fuseModes::Bool=GETTLayout.FUSE_MODES[])
     # Get the modes from the contraction descriptor.
     modeA, modeB, modeC, modeD = desc.modeA, desc.modeB, desc.modeC, desc.modeD
 
@@ -298,17 +298,17 @@ function createGETTContractionPlan(desc::ContractionDescriptor; indexing::Symbol
         GETTLayout.createGETTLayout(desc.descA.dataType, desc.descA.extent,
                                     (dimensionsAM, dimensionsAK),
                                     isColMajorA, isLoadStridedA, strideOverA; indexing,
-                                    bounds = boundsA, kmask = kmaskA)
+                                    bounds = boundsA, kmask = kmaskA, fuse = fuseModes)
     TensorLayoutB =
         GETTLayout.createGETTLayout(desc.descB.dataType, desc.descB.extent,
                                     (dimensionsBK, dimensionsBN),
                                     isColMajorB, isLoadStridedB, strideOverB; indexing,
-                                    bounds = boundsB, kmask = kmaskB)
+                                    bounds = boundsB, kmask = kmaskB, fuse = fuseModes)
     TensorLayoutD =
         GETTLayout.createGETTLayout(desc.descD.dataType, desc.descD.extent,
                                     (dimensionsDM, dimensionsDN),
                                     isColMajorD, isStoreStridedD, strideOverD; indexing,
-                                    bounds = boundsD)
+                                    bounds = boundsD, fuse = fuseModes)
 
     return (
         gemmShape,
@@ -366,7 +366,7 @@ end
 function setUpGETTKernel(desc::ContractionDescriptor, operator,
                          blockShape, warpsPerBlock, computeWarp,
                          α, β; indexing::Symbol=:default, edge::Symbol=:pad,
-                         sharedPadding::Symbol=SHARED_PADDING[])
+                         sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[])
     check_gett_support(desc, β)
 
     (
@@ -375,7 +375,7 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         TensorLayoutB, isColMajorB,
         TensorLayoutC,
         TensorLayoutD, isColMajorD
-    ) = createGETTContractionPlan(desc; indexing, edge)
+    ) = createGETTContractionPlan(desc; indexing, edge, fuseModes)
 
     if (isColMajorA)
         SharedLayoutA = Layout.Padded{Layout.UnsafeAlignedColMajor{desc.descA.dataType},

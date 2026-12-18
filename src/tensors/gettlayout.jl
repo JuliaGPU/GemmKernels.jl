@@ -188,6 +188,7 @@ copy_tile_crossing(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2,
 # (abcd-ea-ebcd), whose N modes b, c, d are adjacent and in order in both B and D: three modes
 # of 72 become one of 373,248. On the RTX 2080 Ti, its best kernel spent about 60% of its
 # instructions on integer address arithmetic (IMAD, ISETP, IADD3, LEA) and 8% on HMMA (p14).
+# FUSE_MODES[] is the default of the layouts' `fuse` (and setUpGETTKernel's, ContractionPlan's fuseModes).
 const FUSE_MODES = Ref(false)
 
 # the runs of consecutive entries of `dims` (tensor mode positions, in GEMM order) that are
@@ -367,7 +368,7 @@ end
 
 @inline lean_offset(::GETTLayoutLean{T, IT, divT1, modT1, strides1, divT2, modT2, strides2},
                     tile) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
-    lean_offset(IT, tile.base[1] + tile.offset[1], tile.base[2] + tile.offset[2],
+    lean_offset(IT, tile.index[1], tile.index[2],
                 Val(divT1), Val(modT1), Val(strides1), Val(divT2), Val(modT2), Val(strides2))
 
 Base.@propagate_inbounds @inline function Layout.load(
@@ -436,15 +437,15 @@ Base.@propagate_inbounds @inline Layout.tile_pointer(
 abstract type GETTLayoutMasked{T, L, bound1, bound2} <: Layout.LayoutBase{T} end
 
 @inline function in_bounds(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile) where {T, L, bound1, bound2}
-    (bound1 == 0 || tile.base[1] + tile.offset[1] < bound1) &&
-        (bound2 == 0 || tile.base[2] + tile.offset[2] < bound2)
+    (bound1 == 0 || tile.index[1] < bound1) &&
+        (bound2 == 0 || tile.index[2] < bound2)
 end
 
 # the tile, moved back to the last tile within the bounds if it lies beyond them
 @inline function clamp_tile(::Type{GETTLayoutMasked{T, L, bound1, bound2}},
                             tile::Tile{size, names, TT}) where {T, L, bound1, bound2, size, names, TT}
-    G1 = tile.base[1] + tile.offset[1]
-    G2 = tile.base[2] + tile.offset[2]
+    G1 = tile.index[1]
+    G2 = tile.index[2]
     C1 = bound1 == 0 ? G1 : min(G1, oftype(G1, bound1 - size[1]))
     C2 = bound2 == 0 ? G2 : min(G2, oftype(G2, bound2 - size[2]))
     return Tile{size, names, TT}(NamedTuple{names}((C1 - tile.offset[1], C2 - tile.offset[2])), tile.offset)
@@ -574,13 +575,14 @@ function createGETTLayout(
     indexing::Symbol = :default,
     bounds::Tuple{Int, Int} = (0, 0),
     kmask::Tuple{Int, Int} = (0, 0),     # (dimension of K, 1 or 2; K), or (0, 0): see GETTLayoutKMasked
+    fuse::Bool = FUSE_MODES[],           # fuse consecutive modes (see fused_runs)
 )
     (
         divT1, divT2,
         modT1, modT2,
         strides1, strides2,
         isLoadOrStoreStrided, strideOverExtent
-    ) = precomputeGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver)
+    ) = precomputeGETTLayoutConstants(extent, dimensions, isLoadOrStoreStrided, strideOver; fuse)
 
     L = if indexing == :default
         if (isColMajor == true)

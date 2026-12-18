@@ -4,7 +4,7 @@ module Layout
 using CUDA
 using LLVMLoopInfo: @loopinfo
 using GemmKernels.Tiling
-using GemmKernels: LocalArray, @immutable
+using GemmKernels: LocalArray, @immutable, AsyncCopy
 using Base.Cartesian: @ntuple
 
 # ---------------------
@@ -420,39 +420,11 @@ end
 # Asynchronous global-to-shared memory copy
 # ----------------------------------------
 
-# On sm_80+, cp.async copies 4, 8 or 16 bytes from global to shared memory without going
-# through registers. Copies are grouped per thread: `cp_async_commit()` closes the current
-# group, and `cp_async_wait(Val(N))` blocks until at most N of the calling thread's groups
-# are still in flight. Other threads' copies only become visible after a barrier.
-#
-# A layout supports asynchronous copies if each thread's tile is a contiguous, suitably
-# aligned piece of memory: such layouts implement `contiguous_tiles(L) = true` and
-# `tile_pointer(L, workspace, tile)`, which returns a pointer to the first element of the
-# tile, using the same address computation as their `load`/`store!`.
-
-@inline @generated function cp_async!(dst::Core.LLVMPtr{T, AS.Shared}, src::Core.LLVMPtr{T, AS.Global},
-                                      ::Val{Bytes}) where {T, Bytes}
-    Bytes in (4, 8, 16) || return :(error("cp.async can only copy 4, 8 or 16 bytes, not ", $Bytes))
-    # .cg bypasses L1, which is preferable for streaming GEMM operands, but only exists for
-    # 16-byte copies.
-    intr = Bytes == 16 ? "llvm.nvvm.cp.async.cg.shared.global.16" :
-                         "llvm.nvvm.cp.async.ca.shared.global.$Bytes"
-    quote
-        $(Expr(:meta, :inline))
-        ccall($intr, llvmcall, Cvoid,
-              (Core.LLVMPtr{UInt8, AS.Shared}, Core.LLVMPtr{UInt8, AS.Global}),
-              reinterpret(Core.LLVMPtr{UInt8, AS.Shared}, dst),
-              reinterpret(Core.LLVMPtr{UInt8, AS.Global}, src))
-    end
-end
-
-@inline cp_async_commit() = ccall("llvm.nvvm.cp.async.commit.group", llvmcall, Cvoid, ())
-
-# cp.async.wait_group takes an immediate operand, so N must be a compile-time constant.
-@inline cp_async_wait(::Val{N}) where {N} =
-    ccall("llvm.nvvm.cp.async.wait.group", llvmcall, Cvoid, (Int32,), Int32(N))
-
-@inline cp_async_wait_all() = ccall("llvm.nvvm.cp.async.wait.all", llvmcall, Cvoid, ())
+# On sm_80+, the kernels can copy A and B from global to shared memory asynchronously (the
+# AsyncCopy module wraps cp.async). A layout supports asynchronous copies if each thread's tile is
+# a contiguous, suitably aligned piece of memory: such layouts implement
+# `contiguous_tiles(L) = true` and `tile_pointer(L, workspace, tile)`, which returns a pointer to
+# the first element of the tile, using the same address computation as their `load`/`store!`.
 
 contiguous_tiles(::Type) = false
 contiguous_tiles(::Type{<:Padded{L, P}}) where {L, P} = contiguous_tiles(L)
@@ -492,7 +464,7 @@ end
 
 Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
 `shared_workspace`. Requires `can_copy_async(...)` to hold, and a later
-`cp_async_wait`/`cp_async_wait_all` and barrier before the data is read.
+`AsyncCopy.wait`/`AsyncCopy.wait_all` and a barrier before the data is read.
 """
 @inline Base.@propagate_inbounds function copy_async!(global_layout, shared_layout,
                                                       shared_workspace, global_workspace,
@@ -501,7 +473,7 @@ Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
     Bytes = sizeof(T) * size[1] * size[2]
     dst = tile_pointer(shared_layout, shared_workspace, shared_tile)
     src = tile_pointer(global_layout, global_workspace, global_tile)
-    cp_async!(dst, src, Val(Bytes))
+    AsyncCopy.copy!(dst, src, Val(Bytes))
 end
 
 end

@@ -3,6 +3,9 @@ module GemmKernels
 using CUDA
 using LinearAlgebra
 
+# device primitives: asynchronous copies
+include("async-copy.jl")
+
 # utilities
 include("tiling.jl")
 include("array.jl")
