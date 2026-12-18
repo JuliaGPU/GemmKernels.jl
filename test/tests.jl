@@ -18,6 +18,7 @@ try
         include("blas.jl")
         include("async-copy.jl")
         include("gett-layout.jl")
+        include("gett-modes.jl")
         include("examples.jl")
         include("contraction.jl")
         include("contraction-configs.jl")
