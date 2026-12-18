@@ -556,7 +556,7 @@ end
     @loopinfo unroll for i = 1 : num_fragments_m
         @loopinfo unroll for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
     end
 
@@ -591,17 +591,23 @@ end
 
     warp_tile_mn = subdivide(block_tile, Tile(conf.compute_warp), warpId, conf.warps_per_block)
 
-    # ld.global(0 : block_shape.K)
+    # this block's part of K (all of it without split-K); the loads below stay inside it, and a
+    # part without K-tiles loads nothing (its products stay those of C, or zero)
+    k_begin, k_end = k_range(conf, epilogue)
+
+    # ld.global(k_begin : k_begin + block_shape.K)
+    if k_begin < k_end
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major))
-            @inbounds @immutable a_fragment[i,j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = 0)))
+            @inbounds @immutable a_fragment[i,j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = k_begin)))
         end
     end
 
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.KN, Tile(conf.mem_b_warp), warpId, conf.warps_per_block, conf.is_b_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_b_thread), laneId, 32, conf.is_b_col_major))
-            @inbounds @immutable b_fragment[i,j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = 0, N = block_j)))
+            @inbounds @immutable b_fragment[i,j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = k_begin, N = block_j)))
         end
+    end
     end
 
     # st.shared()
@@ -634,20 +640,22 @@ end
         @inbounds @immutable b_frags[1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b, b_tile), b_tile)
     end
 
-    # ld.global(block_shape.K : 2 * block_shape.K)
+    # ld.global(k_begin + block_shape.K : k_begin + 2 * block_shape.K)
+    if k_begin + block_tile.size.K < k_end
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major))
-            @inbounds @immutable a_fragment[i, j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = block_tile.size.K)))
+            @inbounds @immutable a_fragment[i, j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = k_begin + block_tile.size.K)))
         end
     end
 
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.KN, Tile(conf.mem_b_warp), warpId, conf.warps_per_block, conf.is_b_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_b_thread), laneId, 32, conf.is_b_col_major))
-            @inbounds @immutable b_fragment[i, j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = block_tile.size.K, N = block_j)))
+            @inbounds @immutable b_fragment[i, j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = k_begin + block_tile.size.K, N = block_j)))
         end
     end
+    end
 
-    @loopinfo unrollcount=1 for block_k = 0 : block_tile.size.K : gemm_sz.size.K - 1
+    @loopinfo unrollcount=1 for block_k = k_begin : block_tile.size.K : k_end - 1
         @loopinfo unroll for (i, warp_k) = enumerate(0 : conf.compute_op_shape.K : block_tile.size.K - 1)
             cur_stage = mod1(i, 2)
             nxt_stage = mod1(i + 1, 2)
@@ -673,7 +681,7 @@ end
                 sync_threads()
 
                 # avoid out of bounds access for global memory
-                if block_k < (gemm_sz.size.K - 2 * block_tile.size.K)
+                if block_k < (k_end - 2 * block_tile.size.K)
                     # ld.global(block_k + 2 * block_shape.K : block_k + 3 * block_shape.K)
                     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major))
                         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major))
@@ -809,7 +817,7 @@ end
     @loopinfo unroll for i = 1 : num_fragments_m
         @loopinfo unroll for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
     end
 
@@ -848,17 +856,23 @@ end
 
     # Prologue.
 
+    # this block's part of K (all of it without split-K); the loads below stay inside it, and a
+    # part without K-tiles loads nothing (its products stay those of C, or zero)
+    k_begin, k_end = k_range(conf, epilogue)
+
     # ld_global(main_loop_it = 0)
+    if k_begin < k_end
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major))
-            @inbounds @immutable a_fragment[i, j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = 0)))
+            @inbounds @immutable a_fragment[i, j] = Layout.load(conf.global_a_layout, a, translate_base(thread_tile, (M = block_i, K = k_begin)))
         end
     end
 
     @tileloop conf for (i, warp_tile) = enumerate(parallelise(block_tile.KN, Tile(conf.mem_b_warp), warpId, conf.warps_per_block, conf.is_b_col_major))
         @tileloop conf for (j, thread_tile) = enumerate(parallelise(warp_tile, Tile(conf.mem_b_thread), laneId, 32, conf.is_b_col_major))
-            @inbounds @immutable b_fragment[i, j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = 0, N = block_j)))
+            @inbounds @immutable b_fragment[i, j] = Layout.load(conf.global_b_layout, b, translate_base(thread_tile, (K = k_begin, N = block_j)))
         end
+    end
     end
 
     # st_shared(main_loop_it = 0)
@@ -892,12 +906,12 @@ end
         @inbounds @immutable b_frags[warp_mma_k % 2 + 1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, 1), b_tile), b_tile)
     end
 
-    NUM_MAIN_LOOP_ITERS = cld(gemm_sz.size.K, block_tile.size.K)   # (partial K tiles: K need not be a multiple)
+    NUM_MAIN_LOOP_ITERS = cld(k_end - k_begin, block_tile.size.K)   # (partial K tiles: K need not be a multiple)
     @loopinfo unrollcount=2 for main_loop_it = 0 : NUM_MAIN_LOOP_ITERS - 1
-        block_k = main_loop_it * block_tile.size.K
+        block_k = k_begin + main_loop_it * block_tile.size.K
 
         main_loop_it_next = (main_loop_it + 1) % NUM_MAIN_LOOP_ITERS
-        block_k_next = main_loop_it_next * block_tile.size.K
+        block_k_next = k_begin + main_loop_it_next * block_tile.size.K
 
         NUM_WARP_MMA_K_ITERS = conf.block_shape.K ÷ conf.compute_op_shape.K
         @loopinfo unroll for warp_mma_k = 0 : NUM_WARP_MMA_K_ITERS - 1
