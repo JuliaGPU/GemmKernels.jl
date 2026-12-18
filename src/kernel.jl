@@ -27,6 +27,12 @@ end
     return blockIdx().z == 1 ? frag : Transform.Elementwise(zero)(frag, tile)
 end
 
+# The barriers around C's trip through shared memory. With β = 0, C's shared layout is
+# Layout.Zero: its stores do nothing and its loads return zeros, so there is nothing to wait
+# for, and the barriers would stand back to back at the kernel's start (two per slice).
+@inline sync_c(::Type{<:Layout.Zero}) = nothing
+@inline sync_c(::Type) = sync_threads()
+
 function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
@@ -68,7 +74,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
 
     # (2) Load a compute_warp.M x compute_warp.N tile of C from shared memory into registers
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -82,7 +88,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
     else
         # (1, 2) C from global memory straight into registers (see matmul_direct)
         c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
@@ -376,7 +382,7 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
             end
         end
 
-        sync_threads()
+        sync_c(conf.shared_c_layout)
 
         @loopinfo unroll for i = 1 : num_fragments_m
             @loopinfo unroll for j = 1 : num_fragments_n
@@ -388,7 +394,7 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
             end
         end
 
-        sync_threads()
+        sync_c(conf.shared_c_layout)
     end
 
     # (3) Compute a block_shape.M x block_shape.N x block_shape.K matrix product within one threadblock
@@ -540,7 +546,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
 
     # (2) Load a compute_warp.M x compute_warp.N tile of C from shared memory into registers
     warp_tile = subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -554,7 +560,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
     elseif SLICES == 0
         # (1, 2) C from global memory straight into registers (see matmul_direct)
         c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
@@ -793,7 +799,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
 
     # (2) Load a compute_warp.M x compute_warp.N tile of C from shared memory into registers
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -807,7 +813,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
     elseif SLICES == 0
         # (1, 2) C from global memory straight into registers (see matmul_direct)
         c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
@@ -1101,7 +1107,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
 
     # (2) Load a compute_warp.M x compute_warp.N tile of C from shared memory into registers
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -1115,7 +1121,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
     elseif SLICES == 0
         # (1, 2) C from global memory straight into registers (see matmul_direct)
         c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
@@ -1297,7 +1303,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
 
     # (2) Load a compute_warp.M x compute_warp.N tile of C from shared memory into registers
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
@@ -1311,7 +1317,7 @@ end
         end
     end
 
-    sync_threads()
+    sync_c(conf.shared_c_layout)
     elseif SLICES == 0
         # (1, 2) C from global memory straight into registers (see matmul_direct)
         c_frags = load_c_direct(conf, c, transf_gl2sh_c, transf_sh2rf_c, epilogue, block_i, block_j,
@@ -1589,7 +1595,7 @@ base_kernel(kernel) = kernel
             end
         end
 
-        sync_threads()
+        sync_c(conf.shared_c_layout)
 
         @loopinfo unroll for i = 1 : num_fragments_m
             @loopinfo unroll for j = 1 : num_fragments_n
@@ -1601,7 +1607,7 @@ base_kernel(kernel) = kernel
             end
         end
 
-        sync_threads()
+        sync_c(conf.shared_c_layout)
     end
 
     return c_frags
