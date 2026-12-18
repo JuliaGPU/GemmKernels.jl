@@ -497,6 +497,20 @@ const PHASE3_CONFIRM = parse(Int, get(ENV, "GK_PHASE3_CONFIRM", "0"))
 const PHASE3_CONFIRM_PROFILE = PHASE3_CONFIRM > 0 ? machine_profile(get(ENV, "GK_PHASE3_CONFIRM_PROFILE", "none")) :
                                                      Dict{String, String}()
 const PHASE3_CONFIRM_LOG = get(ENV, "GK_PHASE3_CONFIRM_LOG", "")
+
+# GK_PHASE3_WRITEBACK=N (15 December 2026; default 0, none), with GK_PHASE3_WRITEBACK_LOG=<file.csv>:
+# after phase 3, the best of our variants, cuTENSOR with GETT forced and cuTENSOR's own choice,
+# timed N rounds interleaved, each run on freshly filled tensors after a read-only pass over twice
+# the L2's size (see GK_FLUSH_L2=clean): alone ("clean"), and together with another such pass,
+# which forces what the run left modified in the L2 (its output) back to DRAM, less that pass
+# alone after the same (its median over the N rounds): the time including writing its output back
+# ("writeback"). Neither is the one right time: the clean time is what the kernel takes; the
+# write-back is paid by whatever runs next, so in a sequence of contractions each costs about its
+# writeback time. On the RTX 6000 Ada (96 MB of L2), TC31 (75 MB written): ours 48 us clean, 122 us
+# with the write-back, cuTENSOR's own choice 207 and 280 us; for large contractions the two
+# differ by 1-2%. One row per kernel and problem in the log, and a line in the output.
+const PHASE3_WRITEBACK = parse(Int, get(ENV, "GK_PHASE3_WRITEBACK", "0"))
+const PHASE3_WRITEBACK_LOG = get(ENV, "GK_PHASE3_WRITEBACK_LOG", "")
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
@@ -980,16 +994,37 @@ clock_of_best(times, clocks) = length(clocks) == length(times) && !isempty(times
 # others; on an RTX 2080 Ti and an RTX 4070 by at most 4 points. Each process allocates its own
 # buffer, the first time it flushes (call it once before the first CUDA.@profile of a function:
 # see the note on compiling after CUDA.@profile in measure_config).
-const FLUSH_L2 = get(ENV, "GK_FLUSH_L2", "0") == "1"
+# GK_FLUSH_L2=clean (15 December 2026): the buffer is only read (summed), not written. The flush
+# above (GK_FLUSH_L2=1, or dirty) leaves the L2 full of modified lines, which the next run has to
+# write back to DRAM as it writes its own output into the L2; when the L2 does that, and how much
+# of it it has already done by itself (it does, over some 100 ms), varies from run to run. On an
+# RTX 6000 Ada, whose 96 MB L2 can hold the 75 MB output of the small, write-bound TC31-48 (TC31
+# reads 0.7 MB), their times after the dirty flush spread from 66 to 90 us for one kernel, the
+# median up to 1.34 times the minimum, so that the minimum of a few runs (the sweep's time) was
+# mostly luck; after a read-only flush, which writes whatever the L2 holds modified back to DRAM
+# during the flush, 48 us and 1.01-1.03. The run's own output then stays in the L2 and is written
+# back after the run, untimed: see GK_PHASE3_WRITEBACK for the time including that. On an RTX 2080
+# Ti and an RTX 4070 the spread is 1.00-1.04 either way.
+const FLUSH_L2_MODE = get(ENV, "GK_FLUSH_L2", "0")
+FLUSH_L2_MODE in ("0", "1", "dirty", "clean") || error("GK_FLUSH_L2=$(FLUSH_L2_MODE): 0, 1 (the same as dirty) or clean")
+const FLUSH_L2 = FLUSH_L2_MODE != "0"
 const L2_FLUSH_BUFFER = Ref{Any}(nothing)
+function l2_flush_buffer()
+    if L2_FLUSH_BUFFER[] === nothing
+        l2 = CUDA.attribute(device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+        L2_FLUSH_BUFFER[] = CUDA.zeros(UInt32, 2 * l2 ÷ 4)
+    end
+    return L2_FLUSH_BUFFER[]
+end
+# a read-only pass over twice the L2's size (returns when it is done)
+l2_read_pass() = (sum(l2_flush_buffer()); nothing)
 function flush_l2()
     FLUSH_L2 || return
-    buf = L2_FLUSH_BUFFER[]
-    if buf === nothing
-        l2 = CUDA.attribute(device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
-        buf = L2_FLUSH_BUFFER[] = CUDA.zeros(UInt32, 2 * l2 ÷ 4)
+    if FLUSH_L2_MODE == "clean"
+        l2_read_pass()
+    else
+        l2_flush_buffer() .+= UInt32(1)
     end
-    buf .+= UInt32(1)
     synchronize()
     return
 end
@@ -1455,6 +1490,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     # limits made kernels 30 times slower (RTX 2080 Ti), and the pauses after them half an hour.
     dropped = []
     flush_l2()   # (compiles its kernel before the first CUDA.@profile below)
+    PHASE3_WRITEBACK > 0 && l2_read_pass()   # (likewise, for GK_PHASE3_WRITEBACK)
     for r in 1:BENCHMARK_SAMPLES
         for j in 0:length(variants)-1
             v = variants[mod1(r + j, length(variants))]
@@ -1574,6 +1610,50 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              DIRECT = effective_direct(config),
                              MAXREGS = (r = maxregs_of(config); r === nothing ? "" : string(r)))
         end
+    end
+
+    # GK_PHASE3_WRITEBACK (see there)
+    if PHASE3_WRITEBACK > 0
+        ours = [v for v in variants if v.kind == :ours && !isempty(v.times)]
+        picks = Any[]
+        isempty(ours) || push!(picks, ("ours", ours[argmin([minimum(v.times) for v in ours])]))
+        for v in variants
+            v.kind in (:gett, :own) && push!(picks, ("cutensor-$(v.kind)", v))
+        end
+        clean_l2 = () -> (l2_read_pass(); synchronize())
+        alone = Float64[]
+        clean_times = [Float64[] for _ in picks]
+        wb_times = [Float64[] for _ in picks]
+        for r in 1:PHASE3_WRITEBACK
+            clean_l2()
+            push!(alone, device_time(CUDA.@profile concurrent=false l2_read_pass()))
+            for j in 0:length(picks)-1
+                k = mod1(r + j, length(picks))
+                v = picks[k][2]
+                fill_phase3_data(v); wait_if_throttling(); clean_l2()
+                push!(clean_times[k], device_time(CUDA.@profile concurrent=false v.run()))
+                fill_phase3_data(v); wait_if_throttling(); clean_l2()
+                push!(wb_times[k], device_time(CUDA.@profile concurrent=false begin
+                    v.run()
+                    l2_read_pass()
+                end))
+            end
+        end
+        read_pass = median(alone)
+        us = t -> round(1e6 * t; digits = 2)
+        if !isempty(PHASE3_WRITEBACK_LOG)
+            open(PHASE3_WRITEBACK_LOG, "a") do io
+                filesize(PHASE3_WRITEBACK_LOG) == 0 &&
+                    println(io, "problem_idx,name,kind,clean_min_us,clean_median_us,writeback_min_us,writeback_median_us,read_pass_us,samples")
+                for (k, (kind, _)) in enumerate(picks)
+                    wb = wb_times[k] .- read_pass
+                    println(io, join((problem_idx, problem.name, kind, us(minimum(clean_times[k])), us(median(clean_times[k])),
+                                      us(minimum(wb)), us(median(wb)), us(read_pass), length(wb)), ","))
+                end
+            end
+        end
+        println("Phase 3: $(problem.name): with the output's write-back (GK_PHASE3_WRITEBACK, median): ",
+                join(["$kind $(us(median(clean_times[k]))) -> $(us(median(wb_times[k] .- read_pass))) us" for (k, (kind, _)) in enumerate(picks)], ", "))
     end
 
     return baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks
@@ -1699,7 +1779,9 @@ end
 
 function main()
     @info "Started tuning script."
-    FLUSH_L2 && println("GK_FLUSH_L2: the L2 is flushed before every timed execution")
+    FLUSH_L2 && println("GK_FLUSH_L2=$(FLUSH_L2_MODE): the L2 is flushed before every timed execution",
+                        FLUSH_L2_MODE == "clean" ? ", read-only (left with no modified lines)" : ", written (left full of modified lines)")
+    PHASE3_WRITEBACK > 0 && println("GK_PHASE3_WRITEBACK=$(PHASE3_WRITEBACK): phase 3 also times its best, cuTENSOR's GETT and its own choice with their output's write-back, into $(PHASE3_WRITEBACK_LOG)")
     @isdefined(MAX_TUPLE_SPLAT) &&
         @info "GPUCompiler's max_tuple_splat is $MAX_TUPLE_SPLAT: configurations with more accumulator fragments per warp are not compiled."
 
