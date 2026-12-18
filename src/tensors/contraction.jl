@@ -188,14 +188,43 @@ end
 # returns the arrays to run the GETT kernel on
 function permuted_operands!(plan::ContractionPlan, a, b)
     if plan.permA !== nothing
-        plan.bufA === nothing && (plan.bufA = CuArray{eltype(a)}(undef, permuted_size(a, plan.permA)))
-        a = permute_tensor!(plan.bufA, a, plan.permA)
+        a = permute_tensor!(operand_buffer!(plan, :A, a, plan.permA), a, plan.permA)
     end
     if plan.permB !== nothing
-        plan.bufB === nothing && (plan.bufB = CuArray{eltype(b)}(undef, permuted_size(b, plan.permB)))
-        b = permute_tensor!(plan.bufB, b, plan.permB)
+        b = permute_tensor!(operand_buffer!(plan, :B, b, plan.permB), b, plan.permB)
     end
     return a, b
+end
+
+function operand_buffer!(plan::ContractionPlan, operand::Symbol, x, perm)
+    dims = permuted_size(x, perm)
+    # (shared buffers are looked up every time: one that grows for another plan is a new one)
+    SHARE_PERMUTE_BUFFERS[] && return shared_permute_buffer(operand, eltype(x), dims)
+    if operand == :A
+        plan.bufA === nothing && (plan.bufA = CuArray{eltype(x)}(undef, dims))
+        return plan.bufA
+    else
+        plan.bufB === nothing && (plan.bufB = CuArray{eltype(x)}(undef, dims))
+        return plan.bufB
+    end
+end
+
+# With SHARE_PERMUTE_BUFFERS[] (off by default), all plans share one buffer per operand (and
+# element type), as large as the largest so far: for a process that runs many plans one after
+# the other on one stream, as the tuner's phase 3 does (11 December 2026: with all of its
+# options, hundreds of plans of one TC, each with 2 × 51 MB of buffers, ran an 11 GiB GPU out of
+# memory). Not for plans that run concurrently (on different streams or tasks), which would
+# overwrite each other's permuted operands.
+const SHARE_PERMUTE_BUFFERS = Ref(false)
+const PERMUTE_BUFFERS = Dict{Tuple{Symbol, DataType}, CuVector}()
+function shared_permute_buffer(operand::Symbol, ::Type{T}, dims) where T
+    n = prod(dims)
+    buf = get(PERMUTE_BUFFERS, (operand, T), nothing)
+    if buf === nothing || length(buf) < n
+        # (the smaller one is left to the garbage collector)
+        buf = PERMUTE_BUFFERS[(operand, T)] = CuVector{T}(undef, n)
+    end
+    return reshape(view(buf, 1:n), dims)
 end
 
 export contraction!
