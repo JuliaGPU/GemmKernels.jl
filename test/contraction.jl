@@ -25,7 +25,8 @@ end
 
 # Compute D = α ⋅ opA(A) ⋅ opB(B) + β ⋅ C with GemmKernels (using the default, heuristic
 # kernel parameters) and with cuTENSOR, and compare the results.
-function testContraction(extents, tensorModes; α = 1, β = 1, opA = identity, opB = CUDA.cos)
+function testContraction(extents, tensorModes; α = 1, β = 1, opA = identity, opB = CUDA.cos,
+                         alphaPlacement = Tensors.ALPHA_PLACEMENT[])
     padded_extents = pad_extents_512(extents, tensorModes)
 
     # Casting the extents to tuples.
@@ -71,7 +72,8 @@ function testContraction(extents, tensorModes; α = 1, β = 1, opA = identity, o
         D, TensorDescriptor(D), tensorModes[1];
         operator=operator,
         computeType=computeType,
-        accumulateType=accumulateType
+        accumulateType=accumulateType,
+        alphaPlacement=alphaPlacement
     )
 
     # Executing the tensor contraction.
@@ -152,6 +154,15 @@ end
         tensorModes = parse_modes("1.2.3-2.4.1-4.3")
         @test testContraction([312, 312, 24, 312], tensorModes;
                               α = 2, β = 1, opA = x -> x + one(x), opB = identity)
+    end
+
+    @testcase "α on the $placement, β = $β" for placement in [:fragments, :accumulators], β in [0, 1]
+        # alphaPlacement = :accumulators scales the accumulators instead of A's fragments where
+        # β = 0 (and without split-K); with β ≠ 0 it scales the fragments, as :fragments does.
+        # Either way after the elementwise operation on A, as in the test above.
+        tensorModes = parse_modes("1.2.3-2.4.1-4.3")
+        @test testContraction([312, 312, 24, 312], tensorModes;
+                              α = 2, β, opA = x -> x + one(x), opB = identity, alphaPlacement = placement)
     end
 
     @testcase "Tropical contraction" begin
