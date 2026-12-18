@@ -1,0 +1,419 @@
+# Tests of the kernels' flexibility with element-wise operations, and with another semiring,
+# against cuTENSOR:
+#
+#   A. Fusion: every TCCG contraction with the best configuration of a sweep, without an
+#      operation, with ReLU and with Leaky ReLU on A, B and D. Our kernels apply them as they go;
+#      cuTENSOR either fuses them into its contraction (where it can; tried, and recorded when it
+#      refuses) or runs them as separate element-wise kernels before and after it.
+#   B. A cost ladder: operations of increasing cost (ReLU, Leaky ReLU, ReLU6, SiLU, GELU) on A
+#      only (applied every time a warp loads a fragment) or on D only (once per output element),
+#      on a few contractions.
+#   C. Does the best configuration stay the best with an operation? The best GK_EW_TOP
+#      configurations of the sweep (by their time in it), timed without and with operations.
+#   D. Another semiring: the (+, max) contraction, D = max over k of A + B, with our kernels on
+#      CUDA cores (GemmKernels.Operator.TropicalFPUOp, a few block shapes), against a straightforward CUDA.jl
+#      implementation (the operands permuted into matrices, a kernel with a thread per output
+#      element, and the result permuted back). cuTENSOR has no such contraction.
+#
+# Every result is checked: against cuTENSOR applying the operations as separate kernels
+# (A, B, C), or against the CUDA.jl implementation (D).
+#
+# usage, from the tuning folder, with the GPU to itself (tune.sh locks the clocks):
+#     GK_SCRIPT=elementwise-tests.jl GK_EW_SWEEP=<sweep folder> GK_EW_OUT=<folder> bash tune.sh -s
+# GK_EW_SWEEP: a sweep's folder, with best-configs.bin (A, B, C) and configs.arrow (C).
+# GK_EW_TESTS: which tests (default A,B,C,D); GK_EW_TCS_A (default all), GK_EW_TCS_B and
+# GK_EW_TCS_C (default 1,9,12,20,31), GK_EW_TCS_D (default 1,9,12,13,31): TCCG numbers;
+# GK_EW_TOP: configurations per TC in C (default 10); GK_EW_OPS_C: the operations in C
+# (default none,silu@A,gelu@D); GK_EW_SAMPLES: timed runs per measurement (default 15).
+# Writes elementwise-<test>.csv per test and a summary (elementwise-summary.txt) in GK_EW_OUT.
+
+using Serialization, DataFrames, Printf, Statistics
+import Arrow
+
+# all 48 contractions, whatever GK_PROBLEMS says (the tests select their own)
+ENV["GK_PROBLEMS"] = ""
+
+# load tune.jl's functions without starting a sweep (as rebenchmark.jl does)
+src = read(joinpath(@__DIR__, "tune.jl"), String)
+call = "if !isinteractive() && myid() == 1\n    main()\nend"
+occursin(call, src) || error("tune.jl no longer ends with its usual call of main(): update elementwise-tests.jl")
+include_string(Main, replace(src, call => ""), joinpath(@__DIR__, "tune.jl"))
+
+# configs.jl's helpers (module Configs; prepare, verify and the like are exported, these are not)
+using .Configs: elementwise_functions, ew_relu, padded_view, pad_extents, padding_multiples
+const cuTENSOR = Configs.cuTENSOR
+
+const EW_OUT = get(ENV, "GK_EW_OUT", pwd())
+mkpath(EW_OUT)
+const EW_SWEEP = get(ENV, "GK_EW_SWEEP", "")
+const EW_TESTS = split(get(ENV, "GK_EW_TESTS", "A,B,C,D"), ',')
+const EW_SAMPLES = parse(Int, get(ENV, "GK_EW_SAMPLES", "15"))
+tc_list(var, default) = (s = strip(get(ENV, var, default)); s == "all" ? collect(1:48) : [parse(Int, x) for x in split(s, ',')])
+
+# a kernel cache of this run's own, deleted when Julia exits (every operation is another kernel)
+GemmKernels.KERNEL_CACHE_DIR[] = mktempdir()
+
+const PROBLEMS = generate_problems()
+const SUMMARY = open(joinpath(EW_OUT, "elementwise-summary.txt"), "a")
+say(msg) = (println(msg); println(SUMMARY, msg); flush(SUMMARY); flush(stdout))
+us(t) = t === nothing ? "-" : @sprintf("%.1f", 1e6 * t)
+pct(t, base) = (t === nothing || base === nothing) ? "-" : @sprintf("%+.1f%%", 100 * (t / base - 1))
+geopct(ratios) = isempty(ratios) ? "-" : @sprintf("%+.1f%%", 100 * (exp(mean(log.(ratios))) - 1))
+
+# the shortest time of the kernels f runs (CUDA.@profile, as the tuner), after a warm-up run
+function timeit(f)
+    f()
+    CUDA.synchronize()
+    times = Float64[]
+    for _ in 1:EW_SAMPLES
+        wait_if_throttling()
+        prof = CUDA.@profile concurrent=false f()
+        push!(times, device_time(prof))
+    end
+    return minimum(times)
+end
+
+operand_extents(problem, i) = problem.extents[problem.modes[i]]
+views(problem, data) = (padded_view(data[1], operand_extents(problem, 2)), padded_view(data[2], operand_extents(problem, 3)),
+                        padded_view(data[3], operand_extents(problem, 1)), padded_view(data[4], operand_extents(problem, 1)))
+
+# Inputs in [-1, 1] rather than initialize_data's [0, 1): on positive inputs ReLU and Leaky ReLU
+# change nothing, so neither the check nor the work they do would show whether they were applied
+# (p34's first run, 8 December 2026). `a` and `b`: the logical elements of A and B.
+center!(x) = (x .= 2 .* x .- 1)
+# the result against the expected one, over the whole tensor (with inputs of both signs, single
+# elements near zero differ by more than a relative tolerance between summation orders)
+close_enough(ref, result) = isapprox(Float32.(ref), Float32.(result); rtol = 1e-2)
+# initialize_data with a configuration's padding, then the logical elements of A and B centered
+function initialize_padded!(problem, data, params)
+    initialize_data(problem, data...; params...)
+    padded = pad_extents(problem.extents, problem.modes,
+                         padding_multiples(params.BLOCK_M, params.BLOCK_N, params.BLOCK_K, params.EDGE))
+    for (x, i) in ((data[1], 2), (data[2], 3))
+        v = padded_view(x, padded[problem.modes[i]])
+        center!(view(v, map(n -> 1:n, operand_extents(problem, i))...))
+    end
+end
+
+# the expected result: cuTENSOR (GETT), with the operations as separate element-wise kernels
+function reference(problem, data, spec)
+    op_a, op_b, _, op_d = elementwise_functions(spec)
+    a, b, c, d = views(problem, data)
+    initialize_data(problem, a, b, c, d)
+    center!(a); center!(b)
+    op_a === identity || (a .= op_a.(a))
+    op_b === identity || (b .= op_b.(b))
+    copy!(d, c)
+    plan = cuTENSOR.plan_contraction(a, problem.modes[2], cuTENSOR.CUTENSOR_OP_IDENTITY,
+                                     b, problem.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
+                                     d, problem.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY, cuTENSOR.CUTENSOR_OP_IDENTITY;
+                                     algo = cuTENSOR.CUTENSOR_ALGO_GETT, compute_type = problem.accumulate_type)
+    cuTENSOR.contract!(plan, problem.alpha, a, b, problem.beta, d)
+    op_d === identity || (d .= op_d.(d))
+    return Array(d)
+end
+
+# our kernel with a configuration and operations: (time, correct) or (nothing, error message)
+function time_ours(problem, data, config, spec, ref)
+    try
+        params = create_params(config)
+        initialize_padded!(problem, data, params)
+        args = prepare(problem, data...; params..., elementwise_op = spec)
+        run = () -> execute(problem, data...; args...)
+        run()
+        ok = close_enough(ref, Array(args.data_d))
+        return timeit(run), ok
+    catch err
+        return nothing, first(split(sprint(showerror, err), '\n'))
+    end
+end
+
+# cuTENSOR (its own choice of algorithm): fused, the operations inside the contraction (only
+# ReLU is a cuTENSOR operator; refused operations are recorded), or not, as separate
+# element-wise kernels before and after it (on copies of A and B, so that the inputs stay)
+function time_cutensor(problem, data, spec, ref; fused::Bool)
+    op_a, op_b, _, op_d = elementwise_functions(spec)
+    a, b, c, d = views(problem, data)
+    initialize_data(problem, a, b, c, d)
+    center!(a); center!(b)
+    copy!(d, c)
+    id = cuTENSOR.CUTENSOR_OP_IDENTITY
+    try
+        if fused
+            # (cuTENSOR's contractions have no operator on the output D: cuTENSOR.jl's opOut is
+            # not passed on to cutensorCreateContraction, so it would be silently ignored)
+            op_d === identity || error("cuTENSOR's contractions have no operator on D")
+            cut_op = f -> f === identity ? id : f === ew_relu ? cuTENSOR.CUTENSOR_OP_RELU :
+                          error("cuTENSOR has no operator for $f")
+            plan = cuTENSOR.plan_contraction(a, problem.modes[2], cut_op(op_a), b, problem.modes[3], cut_op(op_b),
+                                             d, problem.modes[1], id, id;
+                                             algo = cuTENSOR.CUTENSOR_ALGO_DEFAULT, compute_type = problem.accumulate_type)
+            run_fused = () -> cuTENSOR.contract!(plan, problem.alpha, a, b, problem.beta, d)
+            run_fused()
+            ok = close_enough(ref, Array(d))
+            return timeit(run_fused), ok
+        else
+            # the separate element-wise kernels run over the operands' memory as flat, contiguous
+            # vectors (a broadcast over the reshaped views runs several times slower than the
+            # memory allows: p34, 8 December 2026); copies of A and B have the same layout
+            flat = (x, v) -> view(x, 1:length(v))
+            buf_a = op_a === identity ? nothing : similar(data[1])
+            buf_b = op_b === identity ? nothing : similar(data[2])
+            a2 = buf_a === nothing ? a : padded_view(buf_a, operand_extents(problem, 2))
+            b2 = buf_b === nothing ? b : padded_view(buf_b, operand_extents(problem, 3))
+            af, bf, df = flat(data[1], a), flat(data[2], b), flat(data[4], d)
+            a2f = buf_a === nothing ? af : flat(buf_a, a)
+            b2f = buf_b === nothing ? bf : flat(buf_b, b)
+            plan = cuTENSOR.plan_contraction(a2, problem.modes[2], id, b2, problem.modes[3], id,
+                                             d, problem.modes[1], id, id;
+                                             algo = cuTENSOR.CUTENSOR_ALGO_DEFAULT, compute_type = problem.accumulate_type)
+            run_unfused = () -> begin
+                op_a === identity || (a2f .= op_a.(af))
+                op_b === identity || (b2f .= op_b.(bf))
+                cuTENSOR.contract!(plan, problem.alpha, a2, b2, problem.beta, d)
+                op_d === identity || (df .= op_d.(df))
+            end
+            run_unfused()
+            ok = close_enough(ref, Array(d))
+            t = timeit(run_unfused)
+            buf_a === nothing || CUDA.unsafe_free!(buf_a)
+            buf_b === nothing || CUDA.unsafe_free!(buf_b)
+            return t, ok
+        end
+    catch err
+        return nothing, first(split(sprint(showerror, err), '\n'))
+    end
+end
+
+function load_best_configs()
+    path = joinpath(EW_SWEEP, "best-configs.bin")
+    isfile(path) || error("$path not found: GK_EW_SWEEP must be a sweep's folder")
+    return deserialize(path)
+end
+best_config(best, problem) = (rows = select_configs(best, problem); nrow(rows) == 0 ? nothing : first(eachrow(rows)))
+free_data(data) = foreach(CUDA.unsafe_free!, data)
+
+# A and B: time our kernel and cuTENSOR for a list of operations, per TC
+function operations_test(name, tcs, specs; fused_cutensor::Bool)
+    best = load_best_configs()
+    rows = DataFrame(tc = Int[], spec = String[], ours_us = Union{Float64,Missing}[], ours_ok = String[],
+                     cut_unfused_us = Union{Float64,Missing}[], cut_unfused_ok = String[],
+                     cut_fused_us = Union{Float64,Missing}[], cut_fused_ok = String[])
+    tomissing(t) = t === nothing ? missing : 1e6 * t
+    for i in tcs
+        problem = PROBLEMS[i]
+        config = best_config(best, problem)
+        config === nothing && (say("   TC$i: no best configuration in the sweep"); continue)
+        data = allocate_data(problem)
+        base_ours = base_cut = nothing
+        for spec in specs
+            ref = reference(problem, data, spec)
+            t_ours, ok_ours = time_ours(problem, data, config, spec, ref)
+            t_cut, ok_cut = time_cutensor(problem, data, spec, ref; fused = false)
+            t_fused, ok_fused = fused_cutensor && spec != "none" ? time_cutensor(problem, data, spec, ref; fused = true) :
+                                                                  (nothing, "not tried")
+            spec == "none" && (base_ours = t_ours; base_cut = t_cut)
+            push!(rows, (i, spec, tomissing(t_ours), string(ok_ours), tomissing(t_cut), string(ok_cut),
+                         tomissing(t_fused), string(ok_fused)))
+            say(@sprintf("   TC%-2d %-16s ours %9s us %8s (%s) | cuTENSOR separate %9s us %8s (%s)%s", i, spec,
+                         us(t_ours), pct(t_ours, base_ours), ok_ours, us(t_cut), pct(t_cut, base_cut), ok_cut,
+                         fused_cutensor && spec != "none" ? " | fused $(us(t_fused)) us $(pct(t_fused, base_cut)) ($ok_fused)" : ""))
+        end
+        free_data(data)
+        CUDA.reclaim()
+    end
+    CSV_write(joinpath(EW_OUT, "elementwise-$name.csv"), rows)
+    # geometric means of the overhead of each operation, over the TCs where all of it worked
+    for spec in specs
+        spec == "none" && continue
+        r_ours, r_cut, r_fused = Float64[], Float64[], Float64[]
+        for i in unique(rows.tc)
+            base = rows[(rows.tc .== i) .& (rows.spec .== "none"), :]
+            this = rows[(rows.tc .== i) .& (rows.spec .== spec), :]
+            (nrow(base) == 1 && nrow(this) == 1) || continue
+            b, t = base[1, :], this[1, :]
+            !ismissing(b.ours_us) && !ismissing(t.ours_us) && t.ours_ok == "true" && push!(r_ours, t.ours_us / b.ours_us)
+            !ismissing(b.cut_unfused_us) && !ismissing(t.cut_unfused_us) && t.cut_unfused_ok == "true" &&
+                push!(r_cut, t.cut_unfused_us / b.cut_unfused_us)
+            !ismissing(b.cut_unfused_us) && !ismissing(t.cut_fused_us) && t.cut_fused_ok == "true" &&
+                push!(r_fused, t.cut_fused_us / b.cut_unfused_us)
+        end
+        say("   $name, $spec: ours $(geopct(r_ours)) ($(length(r_ours)) TCs), cuTENSOR with separate kernels " *
+            "$(geopct(r_cut)) ($(length(r_cut)))" * (fused_cutensor ? ", cuTENSOR fused $(geopct(r_fused)) ($(length(r_fused)))" : ""))
+    end
+    return rows
+end
+
+# a DataFrame as CSV, without a CSV package
+function CSV_write(path, df)
+    open(path, "w") do io
+        println(io, join(names(df), ','))
+        for row in eachrow(df)
+            println(io, join([ismissing(v) ? "" : (v isa AbstractString && occursin(r"[,\"]", v) ? "\"" * replace(v, "\"" => "'") * "\"" : string(v))
+                              for v in row], ','))
+        end
+    end
+end
+
+# C: the best configurations of the sweep, timed without and with operations
+function ranking_test(tcs, specs, top)
+    path = joinpath(EW_SWEEP, "configs.arrow")
+    isfile(path) || error("$path not found: GK_EW_SWEEP must be a sweep's folder")
+    configs = copy(DataFrame(Arrow.Table(path)))
+    for col in names(configs)
+        eltype(configs[!, col]) <: SubArray && (configs[!, col] = map(Vector, configs[!, col]))
+    end
+    configs = configs[configs.status .== "success", :]
+    configs.t = [v isa AbstractVector ? (isempty(v) ? Inf : minimum(v)) : Float64(v) for v in configs.time]
+    rows = DataFrame(tc = Int[], rank = Int[], config = String[], spec = String[], us = Union{Float64,Missing}[], ok = String[])
+    for i in tcs
+        problem = PROBLEMS[i]
+        candidates = sort(select_configs(configs, problem), :t)
+        nrow(candidates) == 0 && (say("   TC$i: no configurations in the sweep"); continue)
+        candidates = candidates[1:min(top, nrow(candidates)), :]
+        data = allocate_data(problem)
+        times = Dict{String, Vector{Union{Float64,Nothing}}}()
+        for spec in specs
+            ref = reference(problem, data, spec)
+            times[spec] = Union{Float64,Nothing}[]
+            for (rank, config) in enumerate(eachrow(candidates))
+                t, ok = time_ours(problem, data, config, spec, ref)
+                push!(times[spec], ok == true ? t : nothing)
+                push!(rows, (i, rank, repr_row(config), spec, t === nothing ? missing : 1e6 * t, string(ok)))
+            end
+        end
+        free_data(data)
+        CUDA.reclaim()
+        # per operation: which configuration is the best with it, and what the best without it loses
+        base = times["none"]
+        best_none = findmin(x -> x === nothing ? Inf : x, base)[2]
+        say("   TC$i: best without an operation: rank $best_none of the sweep ($(us(base[best_none])) us)")
+        for spec in specs
+            spec == "none" && continue
+            ts = times[spec]
+            best_spec = findmin(x -> x === nothing ? Inf : x, ts)[2]
+            valid = [k for k in eachindex(ts) if ts[k] !== nothing && base[k] !== nothing]
+            # Spearman's rank correlation of the times without and with the operation
+            rk = v -> invperm(sortperm(v))
+            ρ = length(valid) > 2 ? cor(Float64.(rk([base[k] for k in valid])), Float64.(rk([ts[k] for k in valid]))) : NaN
+            say(@sprintf("      %-10s best: rank %d (%s us); the best without the operation takes %s us with it (%s); rank correlation %.2f",
+                         spec, best_spec, us(ts[best_spec]), us(ts[best_none]), pct(ts[best_none], ts[best_spec]), ρ))
+        end
+    end
+    CSV_write(joinpath(EW_OUT, "elementwise-C.csv"), rows)
+    return rows
+end
+
+# D: the (+, max) contraction
+
+# D[m, n] = max over k of A[m, k] + B[k, n], a thread per output element
+function tropical_naive!(D, A, B)
+    m = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    n = (blockIdx().y - Int32(1)) * blockDim().y + threadIdx().y
+    if m <= size(D, 1) && n <= size(D, 2)
+        acc = -Inf32
+        for k in 1:size(A, 2)
+            @inbounds acc = max(acc, A[m, k] + B[k, n])
+        end
+        @inbounds D[m, n] = acc
+    end
+    return
+end
+
+function tropical_test(tcs)
+    shapes = [(M = 64, N = 64, K = 32), (M = 128, N = 64, K = 32), (M = 64, N = 128, K = 32), (M = 128, N = 128, K = 16),
+              (M = 128, N = 128, K = 32)]
+    rows = DataFrame(tc = Int[], impl = String[], us = Union{Float64,Missing}[], ok = String[])
+    for i in tcs
+        problem = PROBLEMS[i]
+        modes_d, modes_a, modes_b = problem.modes
+        ext = problem.extents
+        mm = [m for m in modes_d if m in modes_a]
+        nm = [m for m in modes_d if m in modes_b]
+        km = [m for m in modes_a if m in modes_b]
+        M, N, K = prod(ext[mm]; init = 1), prod(ext[nm]; init = 1), prod(ext[km]; init = 1)
+        a0 = CUDA.rand(Float32, ext[modes_a]...)
+        b0 = CUDA.rand(Float32, ext[modes_b]...)
+
+        # the CUDA.jl implementation: permute into matrices, multiply, permute back
+        perm_a = [findfirst(==(m), modes_a) for m in vcat(mm, km)]
+        perm_b = [findfirst(==(m), modes_b) for m in vcat(km, nm)]
+        perm_d = [findfirst(==(m), vcat(mm, nm)) for m in modes_d]
+        a_mk = CuArray{Float32}(undef, ext[vcat(mm, km)]...)
+        b_kn = CuArray{Float32}(undef, ext[vcat(km, nm)]...)
+        d_mn = CuArray{Float32}(undef, ext[vcat(mm, nm)]...)
+        d_ref = CuArray{Float32}(undef, ext[modes_d]...)
+        naive = () -> begin
+            permutedims!(a_mk, a0, perm_a)
+            permutedims!(b_kn, b0, perm_b)
+            @cuda threads = (32, 8) blocks = (cld(M, 32), cld(N, 8)) tropical_naive!(reshape(d_mn, M, N), reshape(a_mk, M, K), reshape(b_kn, K, N))
+            permutedims!(d_ref, d_mn, perm_d)
+        end
+        naive()
+        expected = Array(d_ref)
+        t_naive = timeit(naive)
+        push!(rows, (i, "CUDA.jl, a thread per output", 1e6 * t_naive, "true"))
+        say(@sprintf("   TC%-2d (M %d, N %d, K %d): CUDA.jl, a thread per output element: %s us", i, M, N, K, us(t_naive)))
+        for a in (a_mk, b_kn, d_mn) CUDA.unsafe_free!(a) end
+
+        # ours: the operands padded to the block shape (with -Inf, which a maximum ignores), C = -Inf
+        best = nothing
+        for shape in shapes
+            label = "ours, $(shape.M)x$(shape.N)x$(shape.K) block"
+            t, ok = try
+                padded = pad_extents(ext, problem.modes, padding_multiples(shape.M, shape.N, shape.K, "pad"))
+                a = CUDA.fill(-Inf32, padded[modes_a]...)
+                b = CUDA.fill(-Inf32, padded[modes_b]...)
+                c = CUDA.fill(-Inf32, padded[modes_d]...)
+                d = CUDA.zeros(Float32, padded[modes_d]...)
+                view(a, map(n -> 1:n, ext[modes_a])...) .= a0
+                view(b, map(n -> 1:n, ext[modes_b])...) .= b0
+                plan = GemmKernels.Tensors.ContractionPlan(1, a, GemmKernels.Tensors.TensorDescriptor(a), modes_a, b, GemmKernels.Tensors.TensorDescriptor(b), modes_b,
+                                               1, c, GemmKernels.Tensors.TensorDescriptor(c), modes_d, d, GemmKernels.Tensors.TensorDescriptor(d), modes_d;
+                                               operator = GemmKernels.Operator.TropicalFPUOp, computeType = Float32, accumulateType = Float32,
+                                               blockShape = shape)
+                run = () -> GemmKernels.Tensors.contraction!(plan, 1, a, b, 1, c, d)
+                run()
+                result = Array(view(d, map(n -> 1:n, ext[modes_d])...))
+                ok = isapprox(result, expected; rtol = 1e-6)
+                tt = timeit(run)
+                foreach(CUDA.unsafe_free!, (a, b, c, d))
+                tt, ok
+            catch err
+                nothing, first(split(sprint(showerror, err), '\n'))
+            end
+            push!(rows, (i, label, t === nothing ? missing : 1e6 * t, string(ok)))
+            say(@sprintf("      %-28s %s us (%s)%s", label, us(t), ok, t === nothing ? "" : @sprintf(", %.1fx the CUDA.jl version's speed", t_naive / t)))
+            ok == true && (best === nothing || t < best) && (best = t)
+        end
+        best === nothing || say(@sprintf("      best of ours: %.1fx the CUDA.jl version's speed", t_naive / best))
+        foreach(CUDA.unsafe_free!, (a0, b0, d_ref))
+        CUDA.reclaim()
+    end
+    CSV_write(joinpath(EW_OUT, "elementwise-D.csv"), rows)
+    return rows
+end
+
+say("== $(Dates.now()) element-wise tests $(join(EW_TESTS, ',')) on $(name(device())), sweep $(EW_SWEEP), $(EW_SAMPLES) timed runs each")
+if "A" in EW_TESTS
+    say("== A. fusion: no operation, ReLU and Leaky ReLU on A, B and D (cuTENSOR: separate kernels, and fused where it can)")
+    operations_test("A", tc_list("GK_EW_TCS_A", "all"), ["none", "relu@ABD", "leaky_relu@ABD"]; fused_cutensor = true)
+end
+if "B" in EW_TESTS
+    say("== B. cost ladder: operations on A only and on D only (cuTENSOR: separate kernels, and fused where it can)")
+    specs = ["none"; ["$op@$where" for op in ("relu", "leaky_relu", "relu6", "silu", "gelu") for where in ("A", "D")]]
+    operations_test("B", tc_list("GK_EW_TCS_B", "1,9,12,20,31"), specs; fused_cutensor = true)
+end
+if "C" in EW_TESTS
+    specs = split(get(ENV, "GK_EW_OPS_C", "none,silu@A,gelu@D"), ',')
+    "none" in specs || pushfirst!(specs, "none")
+    top = parse(Int, get(ENV, "GK_EW_TOP", "10"))
+    say("== C. the sweep's $top best configurations per TC, with $(join(specs, ", "))")
+    ranking_test(tc_list("GK_EW_TCS_C", "1,9,12,20,31"), specs, top)
+end
+if "D" in EW_TESTS
+    say("== D. the (+, max) contraction: ours (CUDA cores) against a CUDA.jl implementation")
+    tropical_test(tc_list("GK_EW_TCS_D", "1,9,12,13,31"))
+end
+say("== $(Dates.now()) done")
+close(SUMMARY)

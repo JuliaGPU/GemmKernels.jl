@@ -885,6 +885,33 @@ function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :get
     end
 end
 
+# Element-wise operations fused into our kernels (prepare's elementwise_op): "none"; "supported",
+# ReLU on A, B, C and D (cuTENSOR's API takes ReLU operators for a contraction, see
+# execute_baseline, but cuTENSOR 2 refuses them with CUTENSOR_STATUS_NOT_SUPPORTED: its unary
+# operators are for element-wise operations only);
+# "unsupported", Leaky ReLU on A, B, C and D (cuTENSOR cannot); or "<operation>@<operands>", an
+# operation of ELEMENTWISE_OPS on some of A, B and D, e.g. "silu@A", "gelu@D", "relu6@ABD"
+# (tuning/elementwise-tests.jl). The operations compute in Float32 where Float16 is too coarse.
+ew_relu(x) = x > zero(x) ? x : zero(x)
+ew_leaky_relu(x) = x > zero(x) ? x : oftype(x, 0.01) * x
+ew_relu6(x) = min(max(x, zero(x)), oftype(x, 6))
+ew_silu(x) = (y = Float32(x); oftype(x, y / (1f0 + exp(-y))))
+ew_gelu(x) = (y = Float32(x); oftype(x, 0.5f0 * y * (1f0 + tanh(0.7978846f0 * (y + 0.044715f0 * y * y * y)))))
+const ELEMENTWISE_OPS = Dict("identity" => identity, "relu" => ew_relu, "leaky_relu" => ew_leaky_relu,
+                             "relu6" => ew_relu6, "silu" => ew_silu, "gelu" => ew_gelu)
+# the operations on A, B, C and D
+function elementwise_functions(spec::AbstractString)
+    spec == "none" && return (identity, identity, identity, identity)
+    spec == "supported" && return (ew_relu, ew_relu, ew_relu, ew_relu)
+    spec == "unsupported" && return (ew_leaky_relu, ew_leaky_relu, ew_leaky_relu, ew_leaky_relu)
+    parts = split(spec, '@')
+    (length(parts) == 2 && haskey(ELEMENTWISE_OPS, parts[1]) && all(in("ABD"), parts[2])) ||
+        error("Unknown element-wise operation $spec: none, supported, unsupported or <operation>@<operands> " *
+              "(operations: $(join(sort(collect(keys(ELEMENTWISE_OPS))), ", ")); operands: some of A, B, D)")
+    f = ELEMENTWISE_OPS[parts[1]]
+    return ('A' in parts[2] ? f : identity, 'B' in parts[2] ? f : identity, identity, 'D' in parts[2] ? f : identity)
+end
+
 function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_op="none")
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
@@ -1122,30 +1149,23 @@ function prepare(tc::TensorContraction, a, b, c, d;
     # get underlying output data to return to the caller
     data_d = view(padded_d, ntuple(i->1:tc.extents[tc.modes[1]][i], ndims(d))...)
 
-    relu(x) = (x > 0) ? x : zero(x)
-    leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
-
-    op_function = if elementwise_op == "none"
-        identity
-    elseif elementwise_op == "supported"
-        relu
-    elseif elementwise_op == "unsupported"
-        leaky_relu
-    else
-        @error "Unknown elementwise operation for baseline."
-    end
+    # the element-wise operations on A, B, C and D (see elementwise_functions)
+    op_a, op_b, op_c, op_d = elementwise_functions(elementwise_op)
 
     a_extent = padded_extents[tc.modes[2]]
     a_desc = Tensors.TensorDescriptor(
-        length(a_extent), collect(Int, a_extent), collect(Int, cumprod((1, a_extent...))[1:end-1]), data_type, op_function
+        length(a_extent), collect(Int, a_extent), collect(Int, cumprod((1, a_extent...))[1:end-1]), data_type, op_a
     )
     b_extent = padded_extents[tc.modes[3]]
     b_desc = Tensors.TensorDescriptor(
-        length(b_extent), collect(Int, b_extent), collect(Int, cumprod((1, b_extent...))[1:end-1]), data_type, op_function
+        length(b_extent), collect(Int, b_extent), collect(Int, cumprod((1, b_extent...))[1:end-1]), data_type, op_b
     )
     c_extent = padded_extents[tc.modes[1]]
     c_desc = Tensors.TensorDescriptor(
-        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_function
+        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_c
+    )
+    d_desc = Tensors.TensorDescriptor(
+        length(c_extent), collect(Int, c_extent), collect(Int, cumprod((1, c_extent...))[1:end-1]), data_type, op_d
     )
 
     GemmKernels.Tensors.OVERRIDE_do_override = true
@@ -1166,7 +1186,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
             padded_b, b_desc, tc.modes[3],
             tc.beta,
             padded_c, c_desc, tc.modes[1],
-            padded_d, c_desc, tc.modes[1];
+            padded_d, d_desc, tc.modes[1];
             operator=operator_type(OPERATOR, OP_M, OP_N, OP_K, tc.compute_type, tc.accumulate_type),
             computeType=tc.compute_type,
             accumulateType=tc.accumulate_type,

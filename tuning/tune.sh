@@ -157,6 +157,10 @@ if [[ "$PERPETUAL" == "1" ]]; then
         echo "Sweep finished at $(date). Restarting sweep after 10 seconds..."
         sleep 10
     done
+elif [[ -n "${GK_SCRIPT:-}" ]]; then
+    # another script of this folder instead of the tuner, with the same set-up of the GPU (e.g.
+    # GK_SCRIPT=elementwise-tests.jl)
+    julia --project --heap-size-hint=5G "$GK_SCRIPT" "$@"
 else
     julia --project --threads=$THREADS --heap-size-hint=5G tune.jl "$@"
 fi
