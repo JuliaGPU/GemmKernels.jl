@@ -92,6 +92,20 @@ async_double_buffer(str) = startswith(str, "pipelined_async_db_")
 # support it; precheck_config rejects the other combinations without a worker.
 const SPLIT_K_VALUES = parse.(Int, split(get(ENV, "GK_SPLIT_K", "1,2,4,8,16"), ','))
 
+# GPU memory a configuration allocates on top of the problem's tensors (tune.jl adds it to the
+# measurement worker's memory limit): the split-K workspace, one partial tile per part and
+# output tile, in the accumulator type (Float32), for the largest padding (as sizeof(problem))
+# and the most parts; plus the counters, one Int32 per output tile of the smallest tile shape.
+function extra_gpu_memory(problem)
+    parts = maximum(split_k_values(problem))
+    parts == 1 && return 0
+    D, A, B = problem.modes
+    padded = Configs.pad_extents(problem.extents, problem.modes)
+    M = prod(padded[m] for m in intersect(D, A); init = 1)
+    N = prod(padded[n] for n in intersect(D, B); init = 1)
+    return parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
+end
+
 function split_k_values(problem)
     D, A, B = problem.modes
     extent(modes) = prod(problem.extents[m] for m in modes; init = 1)
@@ -209,11 +223,38 @@ function precheck_config(config; max_shmem)
         any(s -> 1 <= s < SPLIT_K && cld(k_tiles, s) == per_part, SPLIT_K_VALUES) &&
             return "duplicate"
     end
-    # plan_matmul: shared memory. A and B are Float16 (padding only adds), D is Float32.
+    # plan_matmul: shared memory. A and B are Float16, D is Float32. The shared layouts of A
+    # and B are padded by 8 elements along their contiguous dimension (M or K for A, K or N for
+    # B, as the tensor is column- or row-major); without the layout, a lower bound. (With the
+    # padding, this caught all 3,700 configurations rejected for their shared memory on a
+    # compilation worker in the 28 November sweep, and none of the 42,140 that compiled.)
     stages = kernel_str == "pipelined_ng" ? 2 :
              startswith(kernel_str, "pipelined_async_") ? async_stages(kernel_str) : 1
-    shmem_lower_bound = max(4 * BLOCK_M * BLOCK_N, stages * 2 * (BLOCK_M * BLOCK_K + BLOCK_K * BLOCK_N))
-    shmem_lower_bound > max_shmem && return rejected
+    pad_a, pad_b = 0, 0
+    if hasproperty(config, :is_A_col_major) && hasproperty(config, :is_B_col_major)
+        pad_a = 8 * (config.is_A_col_major ? BLOCK_K : BLOCK_M)
+        pad_b = 8 * (config.is_B_col_major ? BLOCK_N : BLOCK_K)
+    end
+    shmem = max(4 * BLOCK_M * BLOCK_N,
+                stages * 2 * (BLOCK_M * BLOCK_K + pad_a + BLOCK_K * BLOCK_N + pad_b))
+    shmem > max_shmem && return rejected
+
+    # plan_matmul: the async kernels copy A or B (at least one) with cp.async, which needs a
+    # non-strided GETT layout (the vectorised dimension starts with the tensor's stride-1 mode)
+    # and 4, 8 or 16 bytes per thread. (This caught 16,838 of the 19,158 configurations
+    # rejected on a compilation worker in the 28 November sweep, and none that compiled.)
+    if startswith(kernel_str, "pipelined_async_") && hasproperty(config, :PERM_M) && hasproperty(config, :name)
+        _, A, B = [parse.(Int, split(m, '.')) for m in split(config.name, '-')]
+        positions(tensor_modes, ordered_modes) = [findfirst(==(m), tensor_modes) for m in ordered_modes]
+        nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
+        dimsA = config.is_A_col_major ? positions(A, collect(config.PERM_M)) :
+                                        positions(A, collect(config.PERM_K))
+        dimsB = config.is_B_col_major ? positions(B, collect(config.PERM_K)) :
+                                        positions(B, collect(config.PERM_N))
+        async_a = dimsA[1] == 1 && nA in (2, 4, 8)
+        async_b = dimsB[1] == 1 && nB in (2, 4, 8)
+        (async_a || async_b) || return rejected
+    end
 
     # more accumulator fragments per warp than MAX_TUPLE_SPLAT do not compile
     (warp_m ÷ OP_M) * (warp_n ÷ OP_N) > MAX_TUPLE_SPLAT && return "compilation_error"
