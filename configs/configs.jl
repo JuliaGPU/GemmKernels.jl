@@ -862,7 +862,7 @@ end
 # algo: :gett forces cuTENSOR's GETT algorithm (the baseline of the paper); :default lets
 # cuTENSOR choose with its own heuristic (CUTENSOR_ALGO_DEFAULT), which may also pick TTGT
 # (transpose, GEMM, transpose). The plan allocates any workspace the algorithm needs.
-function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :gett)
+function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :gett, elementwise_op="none")
     algo in (:gett, :default) || throw(ArgumentError("algo must be :gett or :default, not :$algo"))
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
@@ -881,7 +881,19 @@ function prepare_baseline(tc::TensorContraction, a, b, c, d; algo::Symbol = :get
             compute_type=tc.accumulate_type
         )
 
-        (; plan)
+        # ReLU ("supported", see execute_baseline): cuTENSOR's element-wise permutations, out
+        # of place (cuTENSOR does not allow its output to overlap its input), into tensors
+        # with the layout of A, B and D
+        relu = nothing
+        if elementwise_op == "supported"
+            relu_a, relu_b, relu_d = similar(a), similar(b), similar(d)
+            relu_plan(x, modes, y) = cuTENSOR.plan_permutation(x, modes, cuTENSOR.CUTENSOR_OP_RELU, y, modes)
+            relu = (; a=relu_a, b=relu_b, d=relu_d,
+                      plans=(relu_plan(a, tc.modes[2], relu_a), relu_plan(b, tc.modes[3], relu_b),
+                             relu_plan(d, tc.modes[1], relu_d)))
+        end
+
+        (; plan, relu)
     end
 end
 
@@ -912,7 +924,7 @@ function elementwise_functions(spec::AbstractString)
     return ('A' in parts[2] ? f : identity, 'B' in parts[2] ? f : identity, identity, 'D' in parts[2] ? f : identity)
 end
 
-function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_op="none")
+function execute_baseline(tc::TensorContraction, a, b, c, d; plan, relu=nothing, elementwise_op="none")
     # use unpadded buffers
     let a = padded_view(a, tc.extents[tc.modes[2]]),
         b = padded_view(b, tc.extents[tc.modes[3]]),
@@ -931,25 +943,43 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_o
                 plan
             )
         elseif elementwise_op == "supported"
-            # ReLU
+            # ReLU, an operator in cuTENSOR's list. cuTENSOR cannot fuse it into a contraction:
+            # cuTENSOR 2 (2.8 and 2.9) refuses any unary operator but the identity on A and B of a
+            # contraction (CUTENSOR_STATUS_NOT_SUPPORTED), and has none on its output. (Passing
+            # CUTENSOR_OP_RELU to contract! with this identity plan, as this variant used to,
+            # computes the plain contraction: cuTENSOR.jl ignores the operators given with a plan,
+            # and always ignores opOut.) So cuTENSOR applies ReLU to A and B, and to D, in separate
+            # element-wise permutations, prepared by prepare_baseline. The result is in relu.d.
+            relu === nothing &&
+                error("the ReLU baseline needs prepare_baseline(...; elementwise_op=\"supported\")")
+            cuTENSOR.permute!(relu.plans[1], 1, a, relu.a)
+            cuTENSOR.permute!(relu.plans[2], 1, b, relu.b)
+
             cuTENSOR.contract!(
                 tc.alpha,
-                a, tc.modes[2], cuTENSOR.CUTENSOR_OP_RELU,
-                b, tc.modes[3], cuTENSOR.CUTENSOR_OP_RELU,
+                relu.a, tc.modes[2], cuTENSOR.CUTENSOR_OP_IDENTITY,
+                relu.b, tc.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
                 tc.beta,
                 d, tc.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY,
-                cuTENSOR.CUTENSOR_OP_RELU;
+                cuTENSOR.CUTENSOR_OP_IDENTITY;
                 compute_type=tc.accumulate_type,
                 plan
             )
+
+            cuTENSOR.permute!(relu.plans[3], 1, d, relu.d)
+            relu.d
         elseif elementwise_op == "unsupported"
             # Leaky ReLU
             leaky_relu(x) = (x > 0) ? x : convert(typeof(x), 0.01) * x
 
             # Apply the unfused elementwise operations in-place (assuming the inputs
-            # may be overwritten), and to the output buffer itself.
-            a .= leaky_relu.(a)
-            b .= leaky_relu.(b)
+            # may be overwritten), and to the output buffer itself. Each broadcast works on
+            # one 1-D view of the tensor: over the N-D tensor, it computes an N-D index per
+            # element, and with two views of the same memory as destination and argument,
+            # it first copies the argument.
+            va, vb, vd = vec(a), vec(b), vec(d)
+            va .= leaky_relu.(va)
+            vb .= leaky_relu.(vb)
 
             cuTENSOR.contract!(
                 tc.alpha,
@@ -962,7 +992,7 @@ function execute_baseline(tc::TensorContraction, a, b, c, d; plan, elementwise_o
                 plan
             )
 
-            d .= leaky_relu.(d)
+            vd .= leaky_relu.(vd)
         else
             @error "Unknown elementwise operation for cuTENSOR baseline."
         end
