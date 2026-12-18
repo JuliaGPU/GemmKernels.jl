@@ -310,6 +310,60 @@ shared_cd_padding(::Type{MMAOp{M, N, K, CT, AT}}, col_major::Bool) where {M, N, 
 @inline mma(::Type{MMAOp{M, N, K, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, CT, AT} =
     MMA.mma(a_frag, b_frag, c_frag, MMA.Config{M, N, K, AT})
 
+# C and D straight between the registers and global memory (Kernel.matmul_direct), element by
+# element: each of a thread's accumulator elements is a 1 × 1 tile of the global layout, at
+# the thread's position in the operator tile (MMA.accumulator_position, which depends on the
+# lane: in the tile's base) plus the element's constant offset (MMA.accumulator_offsets: in the
+# tile's offset). Layout.load and Layout.store_element! of the global layout then do the
+# addressing, so any global layout works: the plain and aligned ones (for ColMajor and RowMajor,
+# bounds checks per element), GETT (the masked variants for partial edge tiles: clamped loads,
+# predicated stores), Zero.
+#
+# `tile`: the operator tile, relative to the block (as the kernels pass it to load_c and
+# store_d); `block`: the block's offset in C and D, (M = block_i, N = block_j); `transform`: the
+# element-wise transform between global and shared memory that the shared-memory path applies
+# to C after loading (transf_gl2sh_c) and to D before storing (transf_sh2gl_d), called with a
+# 1-element tuple of VecElements and the element's tile, relative to the block, as there.
+"""
+    Operator.has_direct_cd(op) -> Bool
+
+Whether the operator can load C from and store D to global memory directly
+([`load_c_direct`](@ref), [`store_d_direct`](@ref)), as `Kernel.matmul_direct` requires.
+"""
+has_direct_cd(op) = false
+has_direct_cd(::Type{<:MMAOp}) = true
+
+@inline function element_tile(::Type{MMAOp{M, N, K, CT, AT}}, tile::Tile{size, names, T}, v) where {M, N, K, CT, AT, size, names, T}
+    config = MMA.Config{M, N, K, AT}
+    row, col = MMA.accumulator_position(config)
+    drow, dcol = @inbounds MMA.accumulator_offsets(config)[v]
+    return Tile{(M = 1, N = 1), names, T}(map(+, tile.base, NamedTuple{names}((row, col))),
+                                          map(+, tile.offset, NamedTuple{names}((drow, dcol))))
+end
+
+@inline function load_c_element(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, tile, block, transform, v) where {M, N, K, CT, AT}
+    el = element_tile(op, tile, v)
+    y = @inbounds Layout.load(layout, workspace, translate_base(el, block))
+    return @inbounds convert(AT, transform(y, el)[1].value)
+end
+
+@inline function load_c_direct(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, tile::Tile, block, transform) where {M, N, K, CT, AT}
+    x = (load_c_element(op, layout, workspace, tile, block, transform, 1),
+         load_c_element(op, layout, workspace, tile, block, transform, 2),
+         load_c_element(op, layout, workspace, tile, block, transform, 3),
+         load_c_element(op, layout, workspace, tile, block, transform, 4))
+    return MMA.Fragment{MMA.Accumulator, AT, 4}(x)
+end
+
+@inline function store_d_direct(op::Type{MMAOp{M, N, K, CT, AT}}, layout, workspace, frag, tile::Tile, block, transform) where {M, N, K, CT, AT}
+    @loopinfo unroll for v = 1 : 4
+        el = element_tile(op, tile, v)
+        y = transform((VecElement(@inbounds MMA.get_index(frag, v)),), el)
+        @inbounds Layout.store_element!(layout, workspace, y, translate_base(el, block))
+    end
+    return
+end
+
 # -----------
 # WMMAComplex
 # -----------
