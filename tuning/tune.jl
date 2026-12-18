@@ -1121,6 +1121,101 @@ function get_MNK(extents, modes)
     return MNK
 end
 
+# The kernels phase 3 prepares for a candidate configuration: per operator (OPERATOR_CHOICE)
+# and, for sliced kernels, per copy scheme (COPIES_CHOICE), the configuration with that
+# operator and scheme (`row`), and the placements of α to time it with: on A's fragments and,
+# where that applies (β = 0, no split-K), on the accumulators. Neither placement is faster
+# everywhere (p8, 3 December 2026: the accumulators made TC28, TC30 and TC20 6-8 points faster on
+# the RTX 2080 Ti, TC12 2-4 points slower on both GPUs), so phase 3 keeps the faster per
+# configuration (ALPHA). Used by benchmark_problem and by compile_phase3_ahead, which must
+# compile exactly the kernels benchmark_problem prepares.
+function phase3_variants(problem, config)
+    out = []
+    params = create_params(config)
+    placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
+                 ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
+    sliced = Kernel.slice_count(params.kernel) > 1
+    for op in OPERATOR_CHOICE
+        opconfig = with_operator(config, op)
+        opconfig === nothing && continue
+        for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
+            row = merge(as_namedtuple(opconfig), (; COPIES = string(copies)))
+            push!(out, (; op, opconfig, copies, row, placements, sliced))
+        end
+    end
+    return out
+end
+
+# Phase 3 compiles its kernels ahead (9 December 2026): benchmark_problem prepares every variant
+# of every candidate (operators, copy schemes, placements of α) one after the other in one
+# process, so with an empty kernel cache phase 3 was mostly compiling: rebenchmark.jl with 10
+# candidates per TC took about 50 minutes on the RTX 4070, nearly all of it compiling. Before
+# phase 3, the main process now has GK_PHASE3_COMPILE_WORKERS (default: as many as the sweep's
+# compilation workers, at most 8; 0: none) compile all of them in parallel, on fake data and
+# without a CUDA context as the sweep's compilation workers do, into each problem's kernel cache
+# folder, where benchmark_problem then finds them. Kernels that fail to compile there are simply
+# compiled (or rejected) by benchmark_problem, as before.
+const PHASE3_COMPILE_WORKERS = parse(Int, get(ENV, "GK_PHASE3_COMPILE_WORKERS", string(min(8, MAX_COMPILE_WORKERS))))
+
+# on a compilation worker: compile one variant (see phase3_variants) into `kernel_cache`
+function compile_phase3_variant(problem, row, alpha, kernel_cache)
+    try
+        set_kernel_cache(kernel_cache)
+        status = prepare_problem(problem, true)
+        status == "success" || return status
+        data = prepared_state[].data
+        prepare(problem, data...; create_params(row)..., ALPHA = alpha)
+        return "success"
+    catch err
+        return err isa GemmKernels.ConfigError ? "config_error" : "error: " * first(sprint(showerror, err), 200)
+    finally
+        GemmKernels.Tensors.OVERRIDE_do_override = false
+    end
+end
+
+function compile_phase3_ahead(all_configs; kernel_cache_run = nothing)
+    PHASE3_COMPILE_WORKERS > 0 || return
+    configs = all_configs[all_configs[!, "status"] .== "success", :]
+    jobs = Channel{Any}(Inf)
+    njobs = 0
+    for problem in generate_problems()
+        sel = select_configs(configs, problem)
+        sel === nothing && continue
+        cache = kernel_cache_dir(kernel_cache_run, problem)
+        for i in benchmark_candidates(sel), v in phase3_variants(problem, sel[i, :]), alpha in v.placements
+            put!(jobs, (problem, v.row, alpha, cache))
+            njobs += 1
+        end
+    end
+    close(jobs)
+    njobs == 0 && return
+    counts = Dict{String, Int}()
+    t = @elapsed begin
+        workers = addworkers(min(PHASE3_COMPILE_WORKERS, njobs); tag = "phase3-compiler")
+        try
+            @sync for w in workers
+                @async for (problem, row, alpha, cache) in jobs
+                    status = try
+                        remotecall_fetch(compile_phase3_variant, w, problem, row, alpha, cache)
+                    catch err
+                        # a worker that dies (e.g. ptxas crashing) is dropped; benchmark_problem
+                        # compiles what is left
+                        @warn "Phase 3 compilation worker $w failed: $(first(sprint(showerror, err), 200))"
+                        counts["worker lost"] = get(counts, "worker lost", 0) + 1
+                        break
+                    end
+                    key = startswith(status, "error") ? "error" : status
+                    counts[key] = get(counts, key, 0) + 1
+                end
+            end
+        finally
+            try rmprocs(workers; waitfor = 30) catch end
+        end
+    end
+    println("Phase 3: compiled $njobs kernel variants ahead on $(min(PHASE3_COMPILE_WORKERS, njobs)) workers in $(prettytime(t)): $(counts)")
+    return
+end
+
 # Phase 3 for one problem: measures cuTENSOR and our candidate configurations (see below) and
 # returns the cuTENSOR times and the best candidate. A function of its own, so that every
 # plan, prepared argument and workspace is unreachable once it returns, and phase 3 can free
@@ -1168,20 +1263,9 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         append!(baseline_own_clocks, fill(NaN, BENCHMARK_SAMPLES))
     end
     for config in eachrow(select_configs(candidate_configs, problem))
-        params = create_params(config)
-        # each candidate with α on A's fragments and, where that applies (β = 0, no split-K),
-        # on the accumulators: neither is faster everywhere (p8, 3 December 2026: the
-        # accumulators made TC28, TC30 and TC20 6-8 points faster on the RTX 2080 Ti, TC12 2-4
-        # points slower on both GPUs), so phase 3 keeps the faster per configuration (ALPHA)
-        placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
-                     ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
-        sliced = Kernel.slice_count(params.kernel) > 1
-        for op in OPERATOR_CHOICE
-        opconfig = with_operator(config, op)
-        opconfig === nothing && continue
-        schemes_timed = Set{Symbol}()
-        for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
-            row = merge(as_namedtuple(opconfig), (; COPIES = string(copies)))
+        schemes_timed = Dict{String, Set{Symbol}}()
+        for (; op, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, op)
             params = create_params(row)
             for alpha in placements
                 args = try
@@ -1196,12 +1280,11 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                     # a scheme doesn't fit the configuration): time each once
                     conf = args.plan.algorithmPlan.gemmConf
                     used = typeof(Kernel.slice_scheme(conf, Val(Kernel.slice_count(params.kernel)), Val(copies))).parameters[1]
-                    alpha == first(placements) && (used in schemes_timed ? break : push!(schemes_timed, used))
+                    alpha == first(placements) && (used in schemes_timed_op ? break : push!(schemes_timed_op, used))
                 end
                 push!(variants, (; kind = :ours, config = opconfig, alpha, copies = string(copies), times = Float64[], clocks = Float64[],
                                    run = () -> execute(problem, data...; args...)))
             end
-        end
         end
     end
 
@@ -3259,6 +3342,7 @@ function main()
     end
     if best_configs === nothing
         @info "Benchmarking configurations for plot..."
+        compile_phase3_ahead(all_configs; kernel_cache_run)
         best_configs = let
             worker = addworkers(1; tag="best-configs-benchmarker")[1]
             try
