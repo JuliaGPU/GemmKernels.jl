@@ -97,7 +97,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     # Split-K: split_k thread blocks per output tile (blockIdx().z), each computing part of
     # the K dimension, reduced by the split-K epilogue (see Epilogue.SplitK).
     if split_k != 1
-        k_tiles = conf.matmul_shape.K ÷ conf.block_shape.K
+        k_tiles = cld(conf.matmul_shape.K, conf.block_shape.K)
         1 ≤ split_k ≤ k_tiles ||
             throw(ConfigError("split_k must be between 1 and the number of K-tiles ($k_tiles), but is $split_k"))
         kernel isa typeof(Kernel.matmul_singlestage) || kernel isa Kernel.MatmulPipelinedAsync ||

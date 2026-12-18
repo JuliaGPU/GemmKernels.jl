@@ -688,8 +688,9 @@ function find_minimal_padding(extents, multiple)
 end
 
 # The multiples to pad the M, N and K dimensions to: the block shape, or with partial edge
-# tiles (EDGE = "partial") only K.
+# tiles (EDGE = "partial") only K, and with partial K tiles too (EDGE = "partialk") none.
 padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE) =
+    EDGE == "partialk" ? (M = 1, N = 1, K = 1) :
     EDGE == "partial" ? (M = 1, N = 1, K = BLOCK_K) : (M = BLOCK_M, N = BLOCK_N, K = BLOCK_K)
 
 function pad_extents(extents, modes, multiples=(M=512,N=512,K=128))
@@ -1080,7 +1081,8 @@ function prepare(tc::TensorContraction, a, b, c, d;
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
-    # get padded tensors (with partial edge tiles, EDGE = "partial", only K is padded)
+    # get padded tensors (with partial edge tiles, EDGE = "partial", only K is padded; with
+    # partial K tiles too, EDGE = "partialk", none)
     padded_extents = pad_extents(tc.extents, tc.modes, padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE))
     padded_a = padded_view(a, padded_extents[tc.modes[2]])
     padded_b = padded_view(b, padded_extents[tc.modes[3]])
