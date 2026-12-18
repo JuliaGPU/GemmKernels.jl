@@ -909,8 +909,14 @@ ew_leaky_relu(x) = x > zero(x) ? x : oftype(x, 0.01) * x
 ew_relu6(x) = min(max(x, zero(x)), oftype(x, 6))
 ew_silu(x) = (y = Float32(x); oftype(x, y / (1f0 + exp(-y))))
 ew_gelu(x) = (y = Float32(x); oftype(x, 0.5f0 * y * (1f0 + tanh(0.7978846f0 * (y + 0.044715f0 * y * y * y)))))
+# (17 December 2026, for the paper's ladder of operations) a cheap one, a scaling, and an
+# expensive one, an exponential: exp(-|x|), which cannot overflow (exp(x) does in Float16 for
+# x > 11, as the elements of D of most contractions do)
+ew_scale(x) = oftype(x, 0.5) * x
+ew_expneg(x) = oftype(x, exp(-abs(Float32(x))))
 const ELEMENTWISE_OPS = Dict("identity" => identity, "relu" => ew_relu, "leaky_relu" => ew_leaky_relu,
-                             "relu6" => ew_relu6, "silu" => ew_silu, "gelu" => ew_gelu)
+                             "relu6" => ew_relu6, "silu" => ew_silu, "gelu" => ew_gelu,
+                             "scale" => ew_scale, "expneg" => ew_expneg)
 # the operations on A, B, C and D
 function elementwise_functions(spec::AbstractString)
     spec == "none" && return (identity, identity, identity, identity)
