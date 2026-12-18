@@ -26,7 +26,8 @@ end
 # Compute D = α ⋅ opA(A) ⋅ opB(B) + β ⋅ C with GemmKernels (using the default, heuristic
 # kernel parameters) and with cuTENSOR, and compare the results.
 function testContraction(extents, tensorModes; α = 1, β = 1, opA = identity, opB = CUDA.cos,
-                         alphaPlacement = Tensors.ALPHA_PLACEMENT[])
+                         alphaPlacement = Tensors.ALPHA_PLACEMENT[],
+                         elementwisePlacement = :fragments, algo = Tensors.ALGO_GETT)
     padded_extents = pad_extents_512(extents, tensorModes)
 
     # Casting the extents to tuples.
@@ -73,7 +74,9 @@ function testContraction(extents, tensorModes; α = 1, β = 1, opA = identity, o
         operator=operator,
         computeType=computeType,
         accumulateType=accumulateType,
-        alphaPlacement=alphaPlacement
+        alphaPlacement=alphaPlacement,
+        elementwisePlacement=elementwisePlacement,
+        algo=algo
     )
 
     # Executing the tensor contraction.
@@ -163,6 +166,19 @@ end
         tensorModes = parse_modes("1.2.3-2.4.1-4.3")
         @test testContraction([312, 312, 24, 312], tensorModes;
                               α = 2, β, opA = x -> x + one(x), opB = identity, alphaPlacement = placement)
+    end
+
+    @testcase "operations applied $placement ($ops, $algo)" for placement in [:shared, :pass], ops in [:A, :B],
+                                                               algo in [Tensors.ALGO_GETT, Tensors.ALGO_TGETT]
+        # elementwisePlacement: the operations on A or B applied on the way into shared memory, or
+        # in separate passes before the contraction (in place in the buffers that ALGO_TGETT
+        # permutes A and B into), instead of to every fragment; with α ≠ 1, which applies after
+        # the operation. (An operation that maps 0 to a nonzero value on only one of A and B, as
+        # the padded k positions of the other are zero.)
+        tensorModes = parse_modes("1.2.3-2.4.1-4.3")
+        opA, opB = ops == :B ? (identity, CUDA.cos) : (x -> x + one(x), identity)
+        @test testContraction([312, 312, 24, 312], tensorModes;
+                              α = 2, β = 1, opA, opB, elementwisePlacement = placement, algo)
     end
 
     @testcase "Tropical contraction" begin

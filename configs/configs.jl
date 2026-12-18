@@ -1155,7 +1155,7 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
                                         SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
                                         ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing,
-                                        DIRECT=nothing, MAXREGS=nothing)
+                                        DIRECT=nothing, MAXREGS=nothing, EW_PLACE="fragments")
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1246,7 +1246,12 @@ function prepare(tc::TensorContraction, a, b, c, d;
             # the shared layout of A and B (Tensors.SHARED_PADDINGS: default, auto, swizzle,
             # swizzle_all); nothing: Tensors.SHARED_PADDING[]
             sharedPadding = SHARED === nothing ? Tensors.SHARED_PADDING[] : Symbol(SHARED),
-            directPointers = DIRECT === nothing ? GemmKernels.Layout.direct_pointers() : DIRECT == "on"
+            directPointers = DIRECT === nothing ? GemmKernels.Layout.direct_pointers() : DIRECT == "on",
+            # EW_PLACE: where the element-wise operations on A and B are applied: "fragments" (by the
+            # kernel, as each warp loads them from shared memory), "shared" (by the kernel, on their
+            # way into shared memory) or "pass" (in separate passes before the contraction); see
+            # Tensors.ContractionPlan's elementwisePlacement
+            elementwisePlacement = Symbol(EW_PLACE)
         )
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false

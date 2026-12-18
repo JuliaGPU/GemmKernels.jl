@@ -98,13 +98,17 @@ const Half2 = NTuple{2, VecElement{Float16}}
 # f on one element; on a pair of halves (A and B), on each half
 @inline half(x::NTuple{2, VecElement}, j) = x[j].value
 @inline half(x, j) = x
+# Inlined at every level: with an expensive f (GELU, SiLU, exp), Julia's inliner would leave the
+# per-element function of the ntuple below as a call of its own, which takes the fragment through
+# local memory and its index at run time, and makes the kernel save registers around every call
+# (up to two orders of magnitude slower).
 @inline elementwise(f, args...) = any(a -> a isa NTuple{2, VecElement}, args) ?
-    (VecElement(f(map(a -> half(a, 1), args)...)), VecElement(f(map(a -> half(a, 2), args)...))) :
-    f(args...)
+    (VecElement(@inline f(map(a -> half(a, 1), args)...)), VecElement(@inline f(map(a -> half(a, 2), args)...))) :
+    @inline f(args...)
 @inline function Base.copy(bc::Broadcast.Broadcasted{FragmentBroadcastStyle})
     frag = find_first_fragment(bc.args)
     N = length(frag.x)
-    x = ntuple(i -> elementwise(bc.f, map(arg -> get_index(arg, i), bc.args)...), Val(N))
+    x = ntuple(@inline(i -> elementwise(bc.f, map(arg -> get_index(arg, i), bc.args)...)), Val(N))
     return Fragment{fragment_use(frag), eltype(x), N}(x)
 end
 fragment_use(::Fragment{U}) where {U} = U
