@@ -81,8 +81,7 @@ isinteractive() || include("wmma-contraction.jl")
 ############################################################################################
 
 # Whether we stop after beating the baseline, or continue until we've tested every config
-# (or reached the time limit). GK_EXHAUSTIVE=1 continues, e.g. to find the best configuration
-# within a fixed time per problem (GK_PROBLEM_TIME_LIMIT).
+# (or reached the time limit). GK_EXHAUSTIVE=1 continues, e.g. to compare search orders.
 const EXHAUSTIVE = get(ENV, "GK_EXHAUSTIVE", "0") == "1"
 
 # The time limit for the entire sweep, in seconds.
@@ -90,14 +89,14 @@ const EXHAUSTIVE = get(ENV, "GK_EXHAUSTIVE", "0") == "1"
 const SWEEP_TIME_LIMIT = 24*3600
 
 # GK_PROBLEM_TIME_LIMIT (seconds), if set, gives every problem the same time limit instead,
-# e.g. to give every problem an equal budget.
+# e.g. to compare search orders with equal budgets.
 const PROBLEM_TIME_LIMIT = let v = strip(get(ENV, "GK_PROBLEM_TIME_LIMIT", ""))
     isempty(v) ? nothing : parse(Float64, v)
 end
 
-# GK_SEED (an integer), if set, seeds the random order of every problem, so that runs are
-# reproducible and repetitions with different seeds can be compared; unset, every run draws a
-# different random order, as before.
+# GK_SEED (an integer), if set, seeds the random order of every problem (and the model order's
+# random slots), so that runs are reproducible and repetitions with different seeds can be
+# compared; unset, every run draws a different random order, as before.
 const SEED = let v = strip(get(ENV, "GK_SEED", ""))
     isempty(v) ? nothing : parse(Int, v)
 end
@@ -804,7 +803,7 @@ function main()
     end
 
     # Load previous results from disk
-    # GK_CONFIGS: another file for the results, e.g. one per run when comparing runs
+    # GK_CONFIGS: another file for the results, e.g. one per search order when comparing them
     config_path = abspath(get(ENV, "GK_CONFIGS", joinpath(@__DIR__, "configs.arrow")))
     ## transition from Serialization to Arrow
     old_config_path = joinpath(@__DIR__, "configs.bin")
@@ -936,6 +935,9 @@ function main()
     # For precheck_config: the shared memory a kernel can use on this GPU.
     max_shmem = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
 
+    # The model-guided search order needs the GPU's properties, which it can only query now.
+    STRATEGY == "model" && model_gpu()
+
     # Get rid of the CUDA context on the master process
     # NOTE: don't use CUDA API's after this point!
     CUDA.device_reset!()
@@ -968,6 +970,10 @@ function main()
     for (problem_idx, problem) in enumerate(problems)
         println("\nProcessing $problem [$problem_idx/$(length(problems))]...")
         configs = select_configs(all_configs, problem)
+        if STRATEGY == "model"
+            candidates, t_model = model_order(problem)
+            println(" - cost model: $(length(candidates)) configurations in order, in $(round(t_model; digits = 1)) s")
+        end
         sweep_start = time()
         sweep_start_date = now()
 
@@ -1587,7 +1593,7 @@ function main()
     end
 
 
-    # GK_SWEEP_ONLY=1: stop after the sweep, e.g. when comparing runs (phase 3 would
+    # GK_SWEEP_ONLY=1: stop after the sweep, e.g. when comparing search orders (phase 3 would
     # benchmark the best configurations for plots, into files shared by all runs)
     if get(ENV, "GK_SWEEP_ONLY", "0") == "1"
         @info "GK_SWEEP_ONLY=1: skipping phase 3"

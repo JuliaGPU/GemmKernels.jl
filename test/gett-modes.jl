@@ -23,6 +23,16 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         # the second dimension
         @test GETTLayout.copy_tile_crossing((16,), (1,), (12, 24), (16, 1000), (M = 1, K = 8)) == (2, 8, 12)
         @test GETTLayout.copy_tile_crossing((16,), (1,), (12, 24), (16, 192), (M = 1, K = 8)) === nothing
+        # the lean and masked layouts are checked like the layouts they derive from
+        args = (Float16, [12, 312, 24], ([1, 2], [3]), true, false)
+        L = GETTLayout.createGETTLayout(args...)
+        @test GETTLayout.copy_tile_crossing(L, (M = 8, K = 1)) === nothing      # modes 1 and 2 are adjacent
+        args = (Float16, [12, 24, 312], ([1, 3], [2]), true, false)
+        for L in (GETTLayout.createGETTLayout(args...),
+                  GETTLayout.createGETTLayout(args...; indexing = :lean32),
+                  GETTLayout.createGETTLayout(args...; bounds = (3744, 0)))
+            @test GETTLayout.copy_tile_crossing(L, (M = 8, K = 1)) == (1, 8, 12)
+        end
     end
 
     if CUDA.functional()

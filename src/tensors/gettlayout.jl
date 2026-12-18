@@ -426,6 +426,17 @@ Base.@propagate_inbounds @inline function Layout.copy_async!(
                        clamp_tile(M, global_tile))
 end
 
+# copies across mode boundaries (see copy_tile_crossing): the lean layouts have the same
+# constants, and the masked ones copy like the layouts they wrap
+copy_tile_crossing(::Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+copy_tile_crossing(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                   tile_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
+copy_tile_crossing(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size) where {T, L, bound1, bound2} =
+    copy_tile_crossing(L, tile_size)
+
 # The address arithmetic of the GETT layouts (see GETTLayoutLean):
 #   :default   the original layouts
 #   :lean32    unsigned 32-bit, without the redundant modulos (tensors < 2^31 elements)
