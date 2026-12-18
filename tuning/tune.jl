@@ -452,8 +452,10 @@ RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 
 # Phase 3 times each candidate with α on A's fragments and on the accumulators (where that
 # applies) and keeps the faster (GK_ALPHA_CHOICE=1, the default; see benchmark_problem); with 0,
-# only GK_ALPHA's placement.
+# only GK_ALPHA's placement. With split-K, only with GK_ALPHA_SPLITK=1 (16 December 2026: the
+# accumulators of each part scaled before the parts are summed; off by default for now).
 const ALPHA_CHOICE = get(ENV, "GK_ALPHA_CHOICE", "1") == "1"
+const ALPHA_SPLITK = get(ENV, "GK_ALPHA_SPLITK", "0") == "1"
 # Likewise, phase 3 times each candidate whose kernel is sliced with each of these schemes of
 # passing C and D through shared memory (Kernel.SLICE_COPIES; GK_COPIES_CHOICE, default
 # block,slice,interleaved; block alone restores the earlier phase 3), skipping a scheme that
@@ -1325,7 +1327,7 @@ end
 function phase3_variants(problem, config)
     out = []
     params = create_params(config)
-    placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
+    placements = ALPHA_CHOICE && iszero(problem.beta) && (params.SPLIT_K == 1 || ALPHA_SPLITK) ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
     sliced = Kernel.slice_count(params.kernel) > 1
     for op in OPERATOR_CHOICE, loops in phase3_loops(config), shared in phase3_shared(config),
