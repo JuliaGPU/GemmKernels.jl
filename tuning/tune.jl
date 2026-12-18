@@ -33,7 +33,9 @@ if "GK_PEEK_DURATION" ∈ keys(ENV)
     Profile.init(; n = 10^7, delay = 0.001)
 end
 
-const PROGRESS_OUTPUT = if "GK_PROGRESS_OUTPUT" ∈ keys(ENV)
+# (only in the tuner's own process: every worker includes this file too, and opening the file
+# for writing there emptied it each time a worker started)
+const PROGRESS_OUTPUT = if "GK_PROGRESS_OUTPUT" ∈ keys(ENV) && myid() == 1
     io = open(ENV["GK_PROGRESS_OUTPUT"], "w")
     IOContext(io, :color => true)
 else
@@ -197,6 +199,10 @@ end
 # others used them (/proc/<pid>/schedstat).
 const TC_MAX_EXTENSION = parse(Float64, get(ENV, "GK_TC_MAX_EXTENSION", "3"))
 const TC_CPU_CONTENTION = get(ENV, "GK_TC_CPU_CONTENTION", "0") == "1"
+# a diagnostic: more checks of the results table for invalid entries (see check_table)
+const CHECK_TABLE = get(ENV, "GK_CHECK_TABLE", "0") == "1"
+const CHECK_TABLE_EVERY = parse(Float64, get(ENV, "GK_CHECK_TABLE_EVERY", "5"))
+const CHECK_TABLE_WINDOW = parse(Float64, get(ENV, "GK_CHECK_TABLE_WINDOW", "180"))
 # (a compilation worker is replaced during a problem once it has compiled this many
 # configurations in it and has grown beyond GK_COMPILE_WORKER_MAX_RSS)
 const RECYCLE_MIN_JOBS = parse(Int, get(ENV, "GK_RECYCLE_MIN_JOBS", "20"))
@@ -226,6 +232,86 @@ worker_ospid(w) = try Distributed.worker_from_id(w).config.ospid catch; nothing 
 # the memory of all of the tuner's processes: this one and its workers
 own_memory() = proc_rss(getpid()) +
     sum(w -> (pid = worker_ospid(w); pid === nothing ? 0 : proc_rss(pid)), filter(!=(1), workers()); init = 0)
+
+# A check of the results table before every checkpoint, for entries that would crash
+# Arrow.write: on ripper the tuner crashed twice (5 and 6 December 2026) with a segmentation fault
+# in Arrow.jl's ToList, on the length of a string or vector of the table's copy, i.e. on an entry
+# that does not point to a valid object. The check reads no entry it has not first found readable
+# (process_vm_readv), so that it cannot crash itself, and checks each object's type tag. Found
+# entries are logged (<configs>.invalid.log), and replaced in the table by a placeholder, with
+# the row's status set to invalid_entry, so that the checkpoint can be written.
+struct IOVec
+    base::Ptr{Cvoid}
+    len::Csize_t
+end
+const PROBE = zeros(UInt8, 64)
+# whether n bytes at p can be read, without touching them (process_vm_readv on this process
+# fails with EFAULT instead of a segmentation fault)
+function readable(p::Ptr{Cvoid}, n::Integer)
+    n <= length(PROBE) || throw(ArgumentError("at most $(length(PROBE)) bytes"))
+    GC.@preserve PROBE begin
+        here = Ref(IOVec(pointer(PROBE), n))
+        there = Ref(IOVec(p, n))
+        return ccall(:process_vm_readv, Cssize_t, (Cint, Ref{IOVec}, Culong, Ref{IOVec}, Culong, Culong),
+                     getpid(), here, 1, there, 1, 0) == n
+    end
+end
+function invalid_entries(df)
+    bad = Tuple{String, Int, UInt, String}[]   # column, row, pointer, what is wrong
+    for name in names(df)
+        col = df[!, name]
+        T = eltype(col)
+        (col isa Vector && !isbitstype(T) && !Base.isbitsunion(T)) || continue
+        types = Base.uniontypes(T)
+        # the type tags allowed (read from a fresh instance of each type: Julia stores small
+        # integer tags for some types, such as String, instead of a pointer to the type), and
+        # what each is: a string (its length, then its bytes), a vector (a pointer to its data,
+        # its memory, its length; Julia 1.11 and later) or something else (missing)
+        instances = Any[S === String ? String(UInt8['a']) : S === Missing ? missing :
+                        S isa DataType && S <: Vector && isconcretetype(S) ? S() : nothing for S in types]
+        kinds = any(isnothing, instances) ? nothing :
+            Dict{UInt, Tuple{Symbol, Int}}(
+                GC.@preserve(x, unsafe_load(Ptr{UInt}(pointer_from_objref(x)) - 8) & ~UInt(15)) =>
+                    (x isa String ? (:string, 1) :
+                     x isa Vector ? (:vector, isbitstype(eltype(x)) ? sizeof(eltype(x)) : sizeof(Ptr{Cvoid})) :
+                     (:other, 0))
+                for x in instances)
+        valid = Set{UInt}()
+        GC.@preserve col for i in eachindex(col)
+            p = unsafe_load(Ptr{Ptr{Cvoid}}(pointer(col)), i)
+            u = UInt(p)
+            u == 0 && (push!(bad, (name, i, u, "unassigned")); continue)
+            u in valid && continue
+            why = ""
+            if u % 8 != 0 || !readable(p - 8, 32)
+                why = "unreadable"
+            elseif kinds !== nothing
+                kind = get(kinds, unsafe_load(Ptr{UInt}(p - 8)) & ~UInt(15), nothing)
+                if kind === nothing
+                    why = "wrong type"
+                elseif kind[1] === :string
+                    len = unsafe_load(Ptr{UInt}(p))
+                    why = len > 1 << 16 ? "length $len" : len > 0 && !readable(p + 8, min(len, 64)) ? "unreadable bytes" : ""
+                elseif kind[1] === :vector
+                    data = unsafe_load(Ptr{Ptr{Cvoid}}(p))
+                    len = unsafe_load(Ptr{UInt}(p), 3)
+                    why = len > 1 << 16 ? "length $len" :
+                          len > 0 && !readable(data, min(len * kind[2], 64)) ? "unreadable data" : ""
+                end
+            end
+            isempty(why) ? push!(valid, u) : push!(bad, (name, i, u, why))
+        end
+    end
+    return bad
+end
+
+# whether a row of the results holds the placeholders of an invalid entry (see invalid_entries):
+# such a row is no configuration, and must never be prepared, refined or chosen (on ripper, on
+# 6 December 2026, a row whose status a measurement set after the repair was refined, and its
+# neighbours, with kernel "invalid", failed to prepare)
+placeholder_row(row) = row.status == "invalid_entry" ||
+    any(c -> (v = row[c]; (v isa AbstractString && v == "invalid") || (v isa AbstractVector && isempty(v))),
+        names(row))
 
 # the memory available now (MemAvailable), plus what the ZFS ARC cache can give back
 function memory_available()
@@ -689,6 +775,75 @@ function remove_worker(worker)
         log = sprint(Base.showerror, err) * sprint(Base.show_backtrace, catch_backtrace())
         @error "Failed to stop worker $worker\n$log"
     end
+end
+
+# Saving the results (the checkpoints) in a helper process: on ripper (RTX 4070, 64 CPU threads)
+# the tuner hung for good in Arrow.write (6 December 2026, 21:35, after 8 bytes of the file, with
+# all of its threads idle), as it seems to have hung before, and it crashed twice in Arrow.write.
+# With more than one thread, Arrow.write hands the writing to a task on another thread; the
+# helper process has one thread, so Arrow.write writes in the task that calls it. The tuner
+# waits for the helper at most GK_SAVE_TIMEOUT seconds (default 600): when the helper takes
+# longer, fails or crashes, it is stopped (a new one starts for the next save), the error is
+# logged, and the results stay in memory for the next checkpoint. GK_SAVE_HELPER=0 saves in the
+# tuner's own process, as before.
+const SAVE_HELPER = get(ENV, "GK_SAVE_HELPER", "1") == "1"
+const SAVE_TIMEOUT = parse(Float64, get(ENV, "GK_SAVE_TIMEOUT", "600"))
+const saver = Ref(0)
+# what the helper runs (defined there by start_saver; here so that a remote call can name it)
+save_arrow(table, path) = (Arrow.write(path, table); filesize(path))
+function start_saver()
+    exename = first(Base.julia_cmd().exec)
+    if isassigned(systemd_slice)
+        runner = `systemd-run --quiet --user --scope --slice $(systemd_slice[])`
+        exename = `$runner $exename`
+    end
+    w = only(addprocs(1; exename, exeflags = ["--project=$(Base.active_project())", "--threads=1"],
+                      env = ["JULIA_NUM_THREADS" => "1", "OPENBLAS_NUM_THREADS" => "1"]))
+    remotecall_eval(Main, w, quote
+        using DataFrames
+        import Arrow
+        save_arrow(table, path) = (Arrow.write(path, table); filesize(path))
+    end)
+    return w
+end
+function stop_saver()
+    saver[] == 0 && return
+    saver[] in workers() && remove_worker(saver[])
+    saver[] = 0
+end
+# write `table` to `path` (Arrow); whether it worked
+function save_table(table, path)
+    SAVE_HELPER || (Arrow.write(path, table); return true)
+    for attempt in 1:2
+        if saver[] == 0 || !(saver[] in workers())
+            saver[] = 0
+            t0 = time()
+            try
+                saver[] = start_saver()
+                println(" - started the helper process that saves the results (worker $(saver[])) in $(prettytime(time() - t0))")
+            catch err
+                @error "Could not start the helper process that saves the results: $(sprint(showerror, err))"
+                break
+            end
+        end
+        w = saver[]
+        task = @async remotecall_fetch(save_arrow, w, table, path)
+        if timedwait(() -> istaskdone(task), SAVE_TIMEOUT; pollint = 0.5) === :ok
+            try
+                fetch(task)
+                return true
+            catch err
+                msg = sprint(showerror, err isa TaskFailedException ? err.task.exception : err)
+                @error "Saving the results failed in the helper process (worker $w, attempt $attempt): " *
+                       join(first(split(msg, '\n'), 3), " | ")
+            end
+        else
+            @error "Saving the results took the helper process (worker $w, attempt $attempt) over " *
+                   "$(prettytime(SAVE_TIMEOUT)): stopping it"
+        end
+        stop_saver()
+    end
+    return false
 end
 
 # The resident memory of this process, in bytes: compilation workers serve several problems in
@@ -1492,24 +1647,128 @@ function main()
         # the SM clock (MHz) right after the configuration's fastest measurement (see sm_clock)
         all_configs.sm_clock = Float64[]
         # where the configuration came from (since 6 December 2026): model (the model's order),
-        # random, refine (refinement around a new best) or warm (GK_WARM_START); unknown for
-        # older results
+        # random, refine (refinement around a new best), warm (GK_WARM_START) or seed
+        # (GK_SEED_CONFIGS); unknown for older results
         all_configs.source = String[]
     end
+    # Where a row of the results comes from, for the log of invalid entries: loaded from disk
+    # (loaded_rows, set once the loaded table is cleaned up), added by an earlier problem of this
+    # run, or by the current problem (from problem_first_row on; warm start rows come first)
+    loaded_rows = Ref(0)
+    problem_first_row = Ref(typemax(Int))
+    row_origin(i) = i <= loaded_rows[] ? "loaded from disk" :
+                    i < problem_first_row[] ? "added by an earlier problem of this run" :
+                    "added by this problem, its row $(i - problem_first_row[] + 1)"
+    # the garbage collector's work so far (to tell whether a collection, and which kind, came
+    # between a clean check and one that finds invalid entries)
+    function table_context()
+        g = Base.gc_num()
+        "$(nrow(all_configs) - problem_first_row[] + 1 > 0 ? nrow(all_configs) - problem_first_row[] + 1 : 0) rows added by this problem; " *
+        "GC: $(g.pause) collections, $(g.full_sweep) full, $(round(Int, Base.gc_live_bytes() / 2^20)) MiB live"
+    end
+
+    # GK_CHECK_TABLE=1 (a diagnostic, off by default): the results table is checked for invalid
+    # entries (see invalid_entries) at more moments than the checkpoints, to find when entries
+    # turn invalid (on ripper, on 6 December 2026, between the end of the cost model's ranking
+    # and the first checkpoint 30 s later): before and after the cost model's ranking, and while
+    # rows are added and results come in, at most every GK_CHECK_TABLE_EVERY seconds (default 5)
+    # during the first GK_CHECK_TABLE_WINDOW seconds of each problem (default 180). The checks only
+    # read the table (the checkpoints repair it) and log to <configs>.invalid.log: a line per
+    # check, with the invalid entries the check found that the previous one had not. Their time
+    # is not counted on the problem's clock (see check_excluded).
+    check_last = Ref(-Inf)
+    check_start = Ref(-Inf)
+    check_known = Set{Tuple{String, Int, UInt}}()
+    function check_table(where; force = false)
+        CHECK_TABLE || return 0.0
+        t = time()
+        force || (t - check_start[] <= CHECK_TABLE_WINDOW && t - check_last[] >= CHECK_TABLE_EVERY) || return 0.0
+        bad = invalid_entries(all_configs)
+        d = time() - t
+        check_last[] = time()
+        new = filter(b -> !((b[1], b[2], b[3]) in check_known), bad)
+        open("$(config_path).invalid.log", "a") do io
+            println(io, "$(Dates.now()) check $where: $(length(bad)) invalid entries ($(length(new)) new) in " *
+                        "$(nrow(all_configs)) rows, in $(round(d; digits = 2)) s ($(table_context()))")
+            for (name, i, ptr, why) in new
+                println(io, "   row $i ($(row_origin(i))), column $name: $why ($(repr(ptr)))")
+                push!(check_known, (name, i, ptr))
+            end
+        end
+        return time() - t
+    end
+
     function checkpoint()
         temp_path = "$(config_path).$(getpid())"
         # write a copy: Arrow.write yields to other tasks, and the sweep's tasks add rows and
         # change statuses meanwhile, which left the column lengths in the file's metadata out
-        # of step with the data written (unreadable string and list columns).
-        # The copy is made column by column, in this task: DataFrames' copy, for 100,000 rows or
-        # more and with more than one thread (tune.sh starts Julia with several, for the cost
-        # model's ranking), copies the columns in tasks on other threads and waits for them,
-        # letting the sweep's tasks add rows meanwhile: the copy got columns of unequal lengths,
-        # or, when a column grew (and moved) while another thread copied it, entries pointing to
-        # freed memory (crashes in the garbage collector and in Arrow.write, and hangs).
+        # of step with the data written (unreadable string and list columns)
+        # The copy in one go, in this task: the job submitter and the result processing (tasks of
+        # this thread) change the table, and must not run during the copy. DataFrames' copy, for
+        # 100,000 rows or more and with more than one thread, copies the columns in tasks on other
+        # threads and waits for them, letting this thread's other tasks run meanwhile: rows were
+        # added during the copy, and the copy got columns of unequal lengths (ripper, 7 December
+        # 2026), or, when a column grew (and moved) while another thread copied it, entries
+        # pointing to freed memory. Those were the "invalid entries", and the crashes (in the
+        # garbage collector and in Arrow.write) and hangs that came with them, on ripper only
+        # (larger tables, more rows added per second); never in the table itself (GK_CHECK_TABLE).
         snapshot = DataFrame([copy(c) for c in eachcol(all_configs)], names(all_configs); copycols = false)
-        Arrow.write(temp_path, snapshot)
-        mv(temp_path, config_path; force=true)
+        # entries that would crash Arrow.write (see invalid_entries): replaced, in the copy and
+        # in the table (the same rows: nothing yields in between), before anything is logged
+        bad = invalid_entries(snapshot)
+        if !isempty(bad)
+            valid_cols = Dict(i => setdiff(names(snapshot), [b[1] for b in bad if b[2] == i]) for (_, i, _, _) in bad)
+            for (name, i, _, _) in bad
+                T = eltype(snapshot[!, name])
+                placeholder = String <: T ? "invalid" : Vector{Int} <: T ? Int[] : Missing <: T ? missing : nothing
+                if placeholder !== nothing
+                    snapshot[i, name] = placeholder
+                    all_configs[i, name] = placeholder
+                end
+            end
+            for i in unique(b[2] for b in bad)
+                snapshot[i, :status] = "invalid_entry"
+                all_configs[i, :status] = "invalid_entry"
+            end
+            open("$(config_path).invalid.log", "a") do io
+                println(io, "$(Dates.now()) checkpoint: $(length(bad)) invalid entries in $(nrow(snapshot)) rows ($(table_context()))")
+                # first what is wrong where, without touching anything else (on ripper, on
+                # 6 December 2026, logging the rest of the rows hung twice)
+                for (name, i, ptr, why) in bad
+                    println(io, "   row $i ($(row_origin(i))), column $name: $why ($(repr(ptr)))")
+                end
+                flush(io)
+                # then the rest of the rows: only the columns the check covers and passed (plain
+                # vectors), every value briefly, one at a time
+                checked = Set(c for c in names(snapshot) if snapshot[!, c] isa Vector)
+                brief(x) = x isa AbstractVector && length(x) > 32 ? "<$(length(x)) elements>" :
+                           x isa AbstractString && ncodeunits(x) > 200 ? "<$(ncodeunits(x)) bytes>" : repr(x)
+                for i in unique(b[2] for b in bad)
+                    print(io, "   row $i:")
+                    for c in valid_cols[i]
+                        (c == "status" || !(c in checked)) && continue
+                        print(io, " $c=", brief(snapshot[i, c]))
+                        flush(io)
+                    end
+                    println(io)
+                end
+            end
+            @error "Checkpoint: $(length(bad)) invalid entries in the results (memory corruption?), in column(s) " *
+                   "$(join(unique(first.(bad)), ", ")); replaced, see $(config_path).invalid.log"
+        end
+        if save_table(snapshot, temp_path)
+            mv(temp_path, config_path; force=true)
+        else
+            rm(temp_path; force = true)
+            @error "Checkpoint: the results could not be saved; they stay in memory, and the next checkpoint tries again"
+        end
+    end
+
+    # Rows with the placeholders of invalid entries are no configurations (see placeholder_row)
+    invalid_rows = [placeholder_row(r) for r in eachrow(all_configs)]
+    if any(invalid_rows)
+        @warn "Deleting $(count(invalid_rows)) rows with the placeholders of invalid entries (see invalid_entries)"
+        deleteat!(all_configs, invalid_rows)
     end
 
     # Give configurations that ran into an unknown error another chance
@@ -1518,6 +1777,7 @@ function main()
     deleteat!(all_configs, in.(all_configs.status,
                                Ref([["unknown_error_during_prepare", "unknown_error_during_measure", "pending", "promising"];
                                     RETRY_STATUSSES])))
+    loaded_rows[] = nrow(all_configs)
 
     # Warm start (GK_WARM_START: earlier results files of the same GPU, separated by commas):
     # every problem starts with the best configurations those found for it (the best
@@ -2093,12 +2353,18 @@ function main()
             println(" - starting the clock after $(prettytime(excluded_time)) of preparations, " *
                     "of which $(prettytime(startup_time)) starting and warming up workers")
             first_new_row = nrow(all_configs) + 1
+            problem_first_row[] = first_new_row
+            # the time of GK_CHECK_TABLE's checks (see check_table), not counted on the clock
+            check_start[] = sweep_start
+            check_excluded = Ref(0.0)
+            check_excluded[] += check_table("at the problem's start, before the cost model's ranking"; force = true)
 
             # the cost model's order: computed now, within the problem's time
             t_model = 0.0
             if STRATEGY == "model"
                 candidates, t_model = model_order(problem)
                 println(" - cost model: ranked $(length(candidates)) configurations in $(round(t_model; digits = 1)) s, within the problem's time")
+                check_excluded[] += check_table("after the cost model's ranking ($(round(t_model; digits = 1)) s)"; force = true)
             end
 
             # Process jobs!
@@ -2134,7 +2400,7 @@ function main()
             # for the problem's clock (see TC_MAX_EXTENSION), which counts compilation work
             slot_worker = Any[s <= length(compile_pool) ? compile_pool[s] : nothing for s in 1:compile_workers]
             tc_clock = Ref(Float64(time_spent_for_problem))
-            tc_clock_t = Ref(sweep_start)
+            tc_clock_t = Ref(sweep_start + check_excluded[])
             tc_clock_rate = Ref(1.0)
             run_delays = Dict{Int,Float64}()
             function advance_tc_clock()
@@ -2163,7 +2429,13 @@ function main()
             # clock since 5 December 2026: the same as the time, with all compilation workers)
             clock_now() = tc_clock[] + (time() - tc_clock_t[]) * tc_clock_rate[]
             time_up() = tc_clock[] > time_limits[problem] ||
-                        time_spent_for_problem + time() - sweep_start > TC_MAX_EXTENSION * time_limits[problem]
+                        time_spent_for_problem + time() - sweep_start - check_excluded[] > TC_MAX_EXTENSION * time_limits[problem]
+            # a check of GK_CHECK_TABLE (see check_table), off the problem's clock
+            function check_off_clock(where)
+                d = check_table(where)
+                d > 0 && (tc_clock_t[] += d; check_excluded[] += d)
+                return
+            end
             # compilation workers replaced during the problem (see compile_worker_max_rss): next
             # to the old one, or after stopping it (no memory for both)
             spares_running = Ref(0)
@@ -2196,6 +2468,7 @@ function main()
                                 push!(seen_configs, h)
                                 push!(all_configs, (config..., "pending", Inf, -Inf, NaN, source))
                                 i = size(all_configs, 1)
+                                CHECK_TABLE && check_off_clock("after adding row $i ($(row_origin(i)), $source)")
                                 # reject what is certain to fail here, without a worker
                                 prechecked = precheck_config(config; max_shmem)
                                 if prechecked === nothing
@@ -2576,6 +2849,9 @@ function main()
                             push!(new_configs, config)
                             nfinished += 1
 
+                            # (a row repaired since its job started: no configuration, see placeholder_row)
+                            placeholder_row(config) && (config.status = "invalid_entry")
+
                             # Update configuration
                             if config.status == "success"
                                 # a new best: try its neighbours next (GK_REFINE, see refine!)
@@ -2597,6 +2873,7 @@ function main()
                         # process results
                         if isready(results)
                             process_results()
+                            CHECK_TABLE && check_off_clock("after processing results")
 
                             # save results every minute
                             if time() - t_checkpoint > checkpoint_interval
@@ -2827,7 +3104,9 @@ function main()
                 end)
             end
 
-            swept = (isnan(stop_t0[]) ? time() : stop_t0[]) - sweep_start
+            # (less GK_CHECK_TABLE's checks)
+            swept = (isnan(stop_t0[]) ? time() : stop_t0[]) - sweep_start - check_excluded[]
+            CHECK_TABLE && println(" - GK_CHECK_TABLE: $(prettytime(check_excluded[])) of checks, not counted")
             stop_latency = isnan(stop_t0[]) ? NaN : time() - stop_t0[]
             isnan(stop_latency) || println(" - stopped $(prettytime(stop_latency)) after the time limit")
             new_rows = view(all_configs, first_new_row:nrow(all_configs), :status)
@@ -2889,15 +3168,15 @@ function main()
 
             # the time accounting (see above), one line per problem
             tc_times_header = join(["problem_idx", "name", "time_limit", "excluded",
-                "excluded_worker_startup", "model_ranking", "first_measured_after", "swept",
-                "stop_latency", "workers_stopped", "not_measured", "compile_workers",
-                "compile_workers_started_before", "compile_workers_started_during",
-                "compile_workers_replaced_for_memory", "compile_workers_rss_median_mib",
-                "measurement_workers_started_before", "measurement_workers_started_during",
-                "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
-                "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
-                "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib",
-                "warm_start_configs", "warm_start_best"], ",")
+                    "excluded_worker_startup", "model_ranking", "first_measured_after", "swept",
+                    "stop_latency", "workers_stopped", "not_measured", "compile_workers",
+                    "compile_workers_started_before", "compile_workers_started_during",
+                    "compile_workers_replaced_for_memory", "compile_workers_rss_median_mib",
+                    "measurement_workers_started_before", "measurement_workers_started_during",
+                    "compile_workers_stopped_for_memory", "measurement_worker_rss_mib",
+                    "main_rss_mib", "nominal_compile_workers", "tc_clock", "compile_workers_recycled",
+                    "compile_workers_recycled_in_place", "own_memory_mib", "measurement_growth_mib",
+                    "warm_start_configs", "warm_start_best"], ",")
             # (resuming on the CSV of an older tuner, with other columns: that one is moved aside)
             if isfile(tc_times_path) && readline(tc_times_path) != tc_times_header
                 mv(tc_times_path, "$(tc_times_path).other-columns"; force = true)
@@ -2927,7 +3206,7 @@ function main()
         # next problem too)
         if workers() != [myid()]
             for worker in workers()
-                (worker == measurement_worker[] || worker in compile_pool) && continue
+                (worker == measurement_worker[] || worker in compile_pool || worker == saver[]) && continue
                 try
                     rmprocs(worker; waitfor=30)
                 catch err
@@ -2939,6 +3218,7 @@ function main()
     end
 
     # the measurement and compilation workers outlived their problems: remove them now
+    stop_saver()
     leftover = filter(w -> w in workers(), vcat(compile_pool,
                       measurement_worker[] === nothing ? Int[] : [measurement_worker[]]))
     if !isempty(leftover)
