@@ -1549,6 +1549,7 @@ function matmul_sliced(kernel, slices::Integer; copies::Symbol = SLICE_COPIES[])
 end
 
 slice_count(::MatmulSliced{K, SLICES}) where {K, SLICES} = SLICES
+slice_count(kernel) = 1
 # the kernel whose main loop a kernel runs
 base_kernel(::MatmulSliced{K}) where {K} = K.instance
 base_kernel(kernel) = kernel

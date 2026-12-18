@@ -191,6 +191,20 @@ function mma_variants(tc, base)
     return vcat(list, [v(l.label * " (again)", l.split_k; l.overrides...) for l in list])
 end
 
+# set = direct (4 December 2026): a sweep's best configuration per TC with mma.sync, with C and D
+# through shared memory (as tuned) and straight between the registers and global memory
+# (Kernel.matmul_direct: <kernel>_direct, of the base kernel if the best is sliced), each also
+# with lean indexing (which the direct kernels' per-element addresses of D need more: TC9's
+# kernel with partial edge tiles has 5 instead of 15 instructions per element of D, sm_75); twice
+# each. A variant that does not fit (split-K, warp tile) is reported as rejected.
+function direct_variants(tc, base)
+    k = String(kernel_base(base.kernel_str)) * "_direct"
+    list = Any[v("best"), v("best, mma"; MMA_OP...), v("best, mma, $k"; MMA_OP..., kernel_str = k),
+               v("best, mma, lean32"; MMA_OP..., INDEXING = "lean32"),
+               v("best, mma, $k, lean32"; MMA_OP..., kernel_str = k, INDEXING = "lean32")]
+    return vcat(list, [v(l.label * " (again)", l.split_k; l.overrides...) for l in list])
+end
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -360,7 +374,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse", "copies", "mma") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse", "copies", "mma", "direct") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -378,6 +392,7 @@ function main()
                     SET == "fuse" ? fuse_variants(tc, thesis) :
                     SET == "copies" ? copies_variants(tc, thesis) :
                     SET == "mma" ? mma_variants(tc, thesis) :
+                    SET == "direct" ? direct_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

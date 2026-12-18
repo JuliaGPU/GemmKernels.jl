@@ -216,6 +216,38 @@ RANK in ("time", "cycles") || error("GK_RANK must be time or cycles, not $RANK")
 # applies) and keeps the faster (GK_ALPHA_CHOICE=1, the default; see benchmark_problem); with 0,
 # only GK_ALPHA's placement.
 const ALPHA_CHOICE = get(ENV, "GK_ALPHA_CHOICE", "1") == "1"
+# Likewise, phase 3 times each candidate whose kernel is sliced with each of these schemes of
+# passing C and D through shared memory (Kernel.SLICE_COPIES; GK_COPIES_CHOICE, default
+# block,slice,interleaved; block alone restores the earlier phase 3), skipping a scheme that
+# falls back to one already timed for the configuration (Kernel.slice_scheme), and keeps the
+# fastest (COPIES). None is faster everywhere: against block, slice and interleaved were 3-7%
+# faster for some TCs and up to 37% slower for others (p16, p17, 4 December 2026).
+const COPIES_CHOICE = Symbol.(split(get(ENV, "GK_COPIES_CHOICE", "block,slice,interleaved"), ','))
+# And with each of these tensor-core operators (GK_OPERATOR_CHOICE, default wmma: the configuration's
+# own operator only): wmma (as tuned), mma (Operator.MMAOp, 16 x 8 x 16) and mma8 (16 x 8 x 8),
+# skipping an operator that does not fit the configuration (warp tile not a multiple of 16 x 8,
+# too many fragments, or a ConfigError, e.g. too much shared memory with MMAOp's padding of C and
+# D). Neither operator is faster everywhere (p23: mma.sync 16 x 8 x 16 up to 4% faster than WMMA on
+# 7 TCs of an RTX 4070 and up to 7.7% on 8 of an RTX 2080 Ti, but up to 23-27% slower on others), so
+# phase 3 keeps the faster per configuration, in the OPERATOR and OP_* columns.
+const OPERATOR_CHOICE = String.(split(get(ENV, "GK_OPERATOR_CHOICE", "wmma"), ','))
+const OPERATOR_SHAPES = Dict("wmma" => nothing,
+                             "mma" => (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 16),
+                             "mma8" => (OPERATOR = "mma", OP_M = 16, OP_N = 8, OP_K = 8))
+all(in(keys(OPERATOR_SHAPES)), OPERATOR_CHOICE) ||
+    error("GK_OPERATOR_CHOICE: unknown operator in $(join(OPERATOR_CHOICE, ',')) (wmma, mma, mma8)")
+# a configuration (a DataFrame row, or a NamedTuple made from one) as a NamedTuple
+as_namedtuple(config::NamedTuple) = config
+as_namedtuple(config) = copy(config)
+# the configuration with the operator `op`, or nothing if it does not fit
+function with_operator(config, op)
+    shape = OPERATOR_SHAPES[op]
+    shape === nothing && return config
+    warp_m, warp_n = config.BLOCK_M ÷ config.WARPS_M, config.BLOCK_N ÷ config.WARPS_N
+    (warp_m % shape.OP_M == 0 && warp_n % shape.OP_N == 0 && config.BLOCK_K % shape.OP_K == 0) || return nothing
+    (warp_m ÷ shape.OP_M) * (warp_n ÷ shape.OP_N) > FRAGMENT_LIMIT && return nothing
+    return merge(as_namedtuple(config), shape)
+end
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
@@ -817,10 +849,33 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         # points slower on both GPUs), so phase 3 keeps the faster per configuration (ALPHA)
         placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
                      ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
-        for alpha in placements
-            args = prepare(problem, data...; params..., ALPHA = alpha)
-            push!(variants, (; kind = :ours, config, alpha, times = Float64[], clocks = Float64[],
-                               run = () -> execute(problem, data...; args...)))
+        sliced = Kernel.slice_count(params.kernel) > 1
+        for op in OPERATOR_CHOICE
+        opconfig = with_operator(config, op)
+        opconfig === nothing && continue
+        schemes_timed = Set{Symbol}()
+        for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
+            row = merge(as_namedtuple(opconfig), (; COPIES = string(copies)))
+            params = create_params(row)
+            for alpha in placements
+                args = try
+                    prepare(problem, data...; params..., ALPHA = alpha)
+                catch err
+                    # an operator other than the tuned one may not fit (e.g. shared memory)
+                    (op != "wmma" && err isa GemmKernels.ConfigError) || rethrow()
+                    break
+                end
+                if sliced
+                    # the scheme the kernel uses (Kernel.slice_scheme falls back to :block where
+                    # a scheme doesn't fit the configuration): time each once
+                    conf = args.plan.algorithmPlan.gemmConf
+                    used = typeof(Kernel.slice_scheme(conf, Val(Kernel.slice_count(params.kernel)), Val(copies))).parameters[1]
+                    alpha == first(placements) && (used in schemes_timed ? break : push!(schemes_timed, used))
+                end
+                push!(variants, (; kind = :ours, config = opconfig, alpha, copies = string(copies), times = Float64[], clocks = Float64[],
+                                   run = () -> execute(problem, data...; args...)))
+            end
+        end
         end
     end
 
@@ -858,8 +913,10 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              padded_extents = collect(padded_extents),
                              unpadded_MNK = unpadded_MNK,
                              padded_MNK = padded_MNK,
-                             copy(config)...,
-                             ALPHA = v.alpha)
+                             as_namedtuple(config)...,
+                             ALPHA = v.alpha,
+                             COPIES = v.copies,
+                             OPERATOR = operator_of(config))
         end
     end
 
@@ -899,6 +956,8 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     best_configs.baseline_own_clocks = Vector{Float64}[]
     best_configs.padded_extents = Vector{Int}[]
     hasproperty(best_configs, :ALPHA) || (best_configs.ALPHA = String[])
+    hasproperty(best_configs, :COPIES) || (best_configs.COPIES = String[])
+    hasproperty(best_configs, :OPERATOR) || (best_configs.OPERATOR = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
