@@ -1124,7 +1124,8 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         is_A_col_major, is_B_col_major, is_D_col_major,
                                         PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op="none",
                                         SPLIT_K=1, INDEXING="default", EDGE="pad", PERMUTE="none",
-                                        ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing)
+                                        ALPHA=nothing, OPERATOR="wmma", LOOPS="rolled", SHARED=nothing,
+                                        DIRECT=nothing)
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
 
@@ -1180,6 +1181,10 @@ function prepare(tc::TensorContraction, a, b, c, d;
     LOOPS in ("rolled", "counted") || throw(ArgumentError("LOOPS must be rolled or counted, not $LOOPS"))
     GemmKernels.Tensors.OVERRIDE_counted_tile_loops = LOOPS == "counted"
 
+    # DIRECT: "on" or "off" (direct pointers of the lean GETT layouts, see
+    # Layout.direct_pointers), or nothing: Layout.direct_pointers()
+    DIRECT in (nothing, "on", "off") || throw(ArgumentError("DIRECT must be on or off, not $DIRECT"))
+
     # The overrides are global state: reset them, so that they do not leak into
     # contraction plans created later in this process (e.g. by other tests).
     plan = try
@@ -1207,7 +1212,8 @@ function prepare(tc::TensorContraction, a, b, c, d;
             alphaPlacement = ALPHA === nothing ? Tensors.ALPHA_PLACEMENT[] : Symbol(ALPHA),
             # the shared layout of A and B (Tensors.SHARED_PADDINGS: default, auto, swizzle,
             # swizzle_all); nothing: Tensors.SHARED_PADDING[]
-            sharedPadding = SHARED === nothing ? Tensors.SHARED_PADDING[] : Symbol(SHARED)
+            sharedPadding = SHARED === nothing ? Tensors.SHARED_PADDING[] : Symbol(SHARED),
+            directPointers = DIRECT === nothing ? GemmKernels.Layout.direct_pointers() : DIRECT == "on"
         )
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false
