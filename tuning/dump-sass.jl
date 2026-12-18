@@ -11,7 +11,10 @@
 # sweep (with a status column), the fastest successful configuration per TC. With
 # GK_DUMP_EDGE=pad,partial, each is dumped with padding and with partial edge tiles
 # (tc<N>-<indexing>-<edge>.sass); with GK_DUMP_KERNELS (kernel strings as in the tuner), with
-# each of those kernels instead of the configuration's own (tc<N>-<kernel>-<indexing>.sass).
+# each of those kernels instead of the configuration's own (tc<N>-<kernel>-<indexing>.sass);
+# with GK_DUMP_FUSE=1, each also with fused modes (GETTLayout.FUSE_MODES; ...-fused.sass);
+# with GK_DUMP_COPIES=block,slice, the sliced kernels with each scheme of copies of C and D
+# (Kernel.SLICE_COPIES; ...-block.sass, ...-slice.sass).
 
 using CUDA, GemmKernels, DataFrames
 import Arrow
@@ -21,6 +24,8 @@ const TCS = parse.(Int, split(get(ARGS, 2, "12,20,22,24"), ','))
 const OUT = get(ARGS, 3, "sass")
 const EDGES = filter(!isempty, String.(strip.(split(get(ENV, "GK_DUMP_EDGE", ""), ','))))
 const KERNELS = filter(!isempty, String.(strip.(split(get(ENV, "GK_DUMP_KERNELS", ""), ','))))
+const FUSES = get(ENV, "GK_DUMP_FUSE", "0") == "1" ? (false, true) : (false,)
+const COPIES = filter(!isempty, String.(strip.(split(get(ENV, "GK_DUMP_COPIES", ""), ','))))
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 function nvdisasm()
@@ -30,10 +35,16 @@ function nvdisasm()
     return nothing
 end
 
-function dump(problem, config, prefix)
+function dump(problem, config, prefix; fuse = false, copies = nothing)
     data = allocate_data(problem)
-    params = create_params(config)
+    copies === nothing || (GemmKernels.Kernel.SLICE_COPIES[] = Symbol(copies))
+    params = try
+        create_params(config)
+    finally
+        GemmKernels.Kernel.SLICE_COPIES[] = :block
+    end
     args = try
+        GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = fuse
         prepare(problem, data...; params...)
     catch err
         err isa GemmKernels.ConfigError || rethrow()
@@ -41,6 +52,7 @@ function dump(problem, config, prefix)
         return
     finally
         GemmKernels.Tensors.OVERRIDE_do_override = false
+        GemmKernels.Tensors.GETTLayout.FUSE_MODES[] = false
     end
     plan = args.plan.matmulPlan
     sass = try
@@ -79,12 +91,13 @@ for tc in TCS
     thesis = NamedTuple(nrow(sel) == 1 ? first(sel) : sel[argmin(sel.time), :])
     println("TC$tc: $(repr_row(thesis))")
     for indexing in ("default", "lean32"), edge in (isempty(EDGES) ? [nothing] : EDGES),
-        kernel in (isempty(KERNELS) ? [nothing] : KERNELS)
+        kernel in (isempty(KERNELS) ? [nothing] : KERNELS), fuse in FUSES,
+        copies in (isempty(COPIES) ? [nothing] : COPIES)
         variant = merge(thesis, (; INDEXING = indexing))
         edge === nothing || (variant = merge(variant, (; EDGE = edge)))
         kernel === nothing || (variant = merge(variant, (; kernel_str = kernel)))
-        name = join(filter(!isnothing, ["tc$tc", kernel, indexing, edge]), '-')
-        dump(problem, variant, joinpath(OUT, name))
+        name = join(filter(!isnothing, ["tc$tc", kernel, indexing, edge, fuse ? "fused" : nothing, copies]), '-')
+        dump(problem, variant, joinpath(OUT, name); fuse, copies)
     end
 end
 println("written to $OUT/")

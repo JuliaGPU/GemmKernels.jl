@@ -172,6 +172,13 @@ end
 fuse_variants(tc, base) = Any[v("best"), v("best, modes fused"; FUSE = true),
                               v("best (again)"), v("best, modes fused (again)"; FUSE = true)]
 
+# set = copies (4 December 2026): a sweep's best configuration per TC with the sliced kernels'
+# schemes of passing C and D through shared memory (Kernel.SLICE_COPIES: GK_COPIES, default
+# block,slice), twice each, alternating
+copies_variants(tc, base) = Any[[v("best, $c copies"; COPIES = c) for c in COPY_SCHEMES];
+                                [v("best, $c copies (again)"; COPIES = c) for c in COPY_SCHEMES]]
+const COPY_SCHEMES = String.(split(get(ENV, "GK_COPIES", "block,slice"), ','))
+
 function gap_variants(tc, base)
     list = Any[v("best"), v("best, α on the accumulators"; ALPHA = "accumulators")]
     threads = 32 * base.WARPS_M * base.WARPS_N
@@ -213,7 +220,14 @@ const WORKER_CODE = quote
     function prepare_variant(config, split_k)
         (; problem, data, reference) = STATE[]
         VARIANT[] = nothing
-        params = create_params(merge(config, (; SPLIT_K = split_k)))
+        # the sliced kernels' copies of C and D (set = copies), for the kernel create_params creates
+        copies = isdefined(GemmKernels.Kernel, :SLICE_COPIES)
+        copies && (GemmKernels.Kernel.SLICE_COPIES[] = Symbol(get(config, :COPIES, "block")))
+        params = try
+            create_params(merge(config, (; SPLIT_K = split_k)))
+        finally
+            copies && (GemmKernels.Kernel.SLICE_COPIES[] = :block)
+        end
         # a register limit (set = gap), for the compilation only
         isdefined(GemmKernels, :MAXREGS) && (GemmKernels.MAXREGS[] = get(config, :MAXREGS, nothing))
         # mode fusion (set = fuse), for the layouts prepare creates
@@ -334,7 +348,7 @@ function main()
         sel = filter(:name => ==(problem.name), configs)
         # a sweep: its fastest successful configuration (set = gap)
         "status" in names(sel) && (sel = filter(:status => ==("success"), sel))
-        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse") && nrow(sel) > 1)) ||
+        (nrow(sel) == 1 || (SET in ("gap", "partialk", "permute", "edges", "fuse", "copies") && nrow(sel) > 1)) ||
             (@warn "TC$tc: $(nrow(sel)) configurations in $CONFIGS; skipped"; continue)
         thesis = NamedTuple(sel[argmin(sel.time), :])
         println("== TC$tc $(problem.name): thesis configuration $(repr_row(thesis)), $(round(thesis.time * 1e6; digits=1)) μs in the thesis")
@@ -350,6 +364,7 @@ function main()
                     SET == "permute" ? permute_variants(tc, thesis) :
                     SET == "edges" ? edge_variants(tc, thesis) :
                     SET == "fuse" ? fuse_variants(tc, thesis) :
+                    SET == "copies" ? copies_variants(tc, thesis) :
                     variants(tc))
             (; label, overrides) = var
             # a variant without its own number of parts keeps the configuration's (the sets

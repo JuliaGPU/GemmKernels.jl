@@ -164,14 +164,17 @@ function assemble(asm)
     end
 end
 
-const KERNELS = [
+# the asynchronous kernels need compute capability 8.0 or higher
+supported(kname) = CAP >= v"8.0" || !startswith(kname, "async")
+
+const KERNELS = filter(k -> supported(k[1]), [
     "singlestage" => Kernel.matmul_singlestage,
     "pipelined" => Kernel.matmul_pipelined,
     "pipelined_ng" => Kernel.matmul_pipelined_ng,
     "async_2" => Kernel.matmul_pipelined_async(2),
     "async_3" => Kernel.matmul_pipelined_async(3),
     "async_4" => Kernel.matmul_pipelined_async(4),
-]
+])
 
 println("== GPU code generation for sm_$(CAP.major)$(CAP.minor) (no driver needed",
         HAVE_CUDA_RUNTIME ? ")" : "; no CUDA runtime found: building the compiler configuration manually, not linking libdevice)")
@@ -241,6 +244,44 @@ let modes = ([1, 2, 3], [2, 4, 1], [4, 3]), extents = [320, 312, 32, 320]
             b = devarray(Float16, extents[modes[3]]...)
             d = devarray(Float16, extents[modes[1]]...)
             codegen(plan.gemmConf, a, b, d, d; kernel)
+        end
+    end
+end
+
+# The sliced kernels (C and D through shared memory in slices), with both schemes of copies of
+# C and D (over the slice only, or over the whole block tile) and D column- and row-major
+let modes = ([1, 2, 3], [2, 4, 1], [4, 3]), extents = [128, 64, 256, 64]
+    packed(ext) = cumprod([1; ext[1:end-1]])
+    desc_for(mode, T) = Tensors.TensorDescriptor(length(mode), extents[mode], packed(extents[mode]), T, identity)
+    descD = desc_for(modes[1], Float16)
+    desc = Tensors.ContractionDescriptor(desc_for(modes[2], Float16), modes[2],
+                                         desc_for(modes[3], Float16), modes[3],
+                                         descD, modes[1], descD, modes[1], Float16, Float32)
+    sliced = [("singlestage_sliced_4", c -> Kernel.matmul_singlestage_sliced(4; copies = c)),
+              ("pipelined_sliced_2", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined, 2; copies = c)),
+              ("async_3_sliced_4", c -> Kernel.matmul_sliced(Kernel.matmul_pipelined_async(3), 4; copies = c))]
+    filter!(s -> supported(s[1]), sliced)
+    for (kname, make) in sliced, copies in (:block, :slice, :interleaved), d_col in (true, false)
+        QUICK && kname == "pipelined_sliced_2" && continue
+        check("TC abc-bda-dc, $kname, copies over the $copies, D col-major $d_col") do
+            Tensors.OVERRIDE_do_override = true
+            Tensors.OVERRIDE_is_A_col_major = true
+            Tensors.OVERRIDE_is_B_col_major = true
+            Tensors.OVERRIDE_is_D_col_major = d_col
+            Tensors.OVERRIDE_perm_M = [2, 1]
+            Tensors.OVERRIDE_perm_N = [3]
+            Tensors.OVERRIDE_perm_K = [4]
+            Tensors.OVERRIDE_cta_swizzle = CTASwizzle.HorizontallyTiled{1}
+            plan = try
+                Tensors.setUpGETTKernel(desc, Operator.WMMAOp{16, 16, 16, Float16, Float32},
+                                        (M = 128, N = 128, K = 32), 8, (M = 64, N = 32, K = 32), 1, 0)
+            finally
+                Tensors.OVERRIDE_do_override = false
+            end
+            a = devarray(Float16, extents[modes[2]]...)
+            b = devarray(Float16, extents[modes[3]]...)
+            d = devarray(Float16, extents[modes[1]]...)
+            codegen(plan.gemmConf, a, b, d, d; kernel = make(copies))
         end
     end
 end
