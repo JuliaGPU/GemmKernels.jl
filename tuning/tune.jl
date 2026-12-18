@@ -1175,6 +1175,23 @@ function phase3_direct(config)
     indexing == "lean32" || return [own]
     return [own, own == "on" ? "off" : "on"]
 end
+# With GK_MAXREGS_TUNE, also with each of its register limits (12 December 2026): the
+# configuration's own (its MAXREGS, or none: "") and those limits that let more of its thread
+# blocks share an SM than 255 registers would, as registers alone decide (64K per SM; of the
+# limits that allow as many blocks, the largest). benchmark_problem drops a limited variant
+# whose kernel without the limit uses no more registers; phase 3 keeps the fastest (MAXREGS).
+function phase3_maxregs(config)
+    own = maxregs_of(config)
+    own_str = own === nothing ? "" : string(own)
+    isempty(MAXREGS_TUNE) && return [own_str]
+    threads = 32 * config.WARPS_M * config.WARPS_N
+    # (registers are allocated 8 at a time; the thread count alone limits them to 64K/threads)
+    blocks(r) = 65536 ÷ (cld(min(r, 65536 ÷ threads ÷ 8 * 8), 8) * 8 * threads)
+    caps = filter(r -> blocks(r) > max(blocks(255), own === nothing ? 0 : blocks(own)), MAXREGS_TUNE)
+    # (of limits that allow as many blocks, the largest)
+    caps = [maximum(filter(r -> blocks(r) == b, caps)) for b in unique(blocks.(caps))]
+    return unique([own_str; string.(caps)])
+end
 
 function phase3_variants(problem, config)
     out = []
@@ -1183,13 +1200,13 @@ function phase3_variants(problem, config)
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
     sliced = Kernel.slice_count(params.kernel) > 1
     for op in OPERATOR_CHOICE, loops in phase3_loops(config), shared in phase3_shared(config),
-        direct in phase3_direct(config)
+        direct in phase3_direct(config), maxregs in phase3_maxregs(config)
         opconfig = with_operator(config, op)
         opconfig === nothing && continue
-        opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops, SHARED = shared, DIRECT = direct))
+        opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops, SHARED = shared, DIRECT = direct, MAXREGS = maxregs))
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
             row = merge(opconfig, (; COPIES = string(copies)))
-            push!(out, (; op, loops, shared, direct, opconfig, copies, row, placements, sliced))
+            push!(out, (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced))
         end
     end
     return out
@@ -1313,8 +1330,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         schemes_timed = Dict{String, Set{Symbol}}()
-        for (; op, loops, shared, direct, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
-            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared/$direct")
+        for (; op, loops, shared, direct, maxregs, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops/$shared/$direct/$maxregs")
             params = create_params(row)
             for alpha in placements
                 args = try
@@ -1332,7 +1349,10 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                     alpha == first(placements) && (used in schemes_timed_op ? break : push!(schemes_timed_op, used))
                 end
                 push!(variants, (; kind = :ours, config = opconfig, alpha, copies = string(copies), times = Float64[], clocks = Float64[],
-                                   run = () -> execute(problem, data...; args...)))
+                                   run = () -> execute(problem, data...; args...), plan = args.plan,
+                                   # the same variant without a register limit (see phase3_maxregs)
+                                   maxregs = isempty(maxregs) ? nothing : parse(Int, maxregs),
+                                   twin = (objectid(config), op, loops, shared, direct, string(copies), alpha)))
             end
         end
     end
@@ -1342,6 +1362,18 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         v.run()
     end
     synchronize()
+
+    # a variant with a register limit whose kernel without it uses no more registers is the same
+    # kernel (GK_MAXREGS_TUNE, see phase3_maxregs): not timed
+    if !isempty(MAXREGS_TUNE)
+        kernel_registers = v -> try CUDA.registers(v.plan.matmulPlan.linked) catch; nothing end
+        unlimited = Dict(v.twin => kernel_registers(v) for v in variants if v.kind == :ours && v.maxregs === nothing)
+        filter!(variants) do v
+            v.kind == :ours && v.maxregs !== nothing || return true
+            r = get(unlimited, v.twin, nothing)
+            r === nothing || r > v.maxregs
+        end
+    end
 
     for r in 1:BENCHMARK_SAMPLES, j in 0:length(variants)-1
         v = variants[mod1(r + j, length(variants))]
@@ -1360,16 +1392,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     if !isempty(PHASE3_LOG)
         open(PHASE3_LOG, "a") do io
             filesize(PHASE3_LOG) == 0 &&
-                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,SHARED,DIRECT,ALPHA,COPIES,min_us")
+                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,SHARED,DIRECT,MAXREGS,ALPHA,COPIES,min_us")
             for v in variants
                 t = round(1e6 * minimum(v.times; init = Inf); digits = 2)
                 if v.kind == :ours
                     c = v.config
                     println(io, join((problem_idx, "ours", c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N,
                                       get(c, :SPLIT_K, 1), operator_of(c), c.LOOPS, get(c, :SHARED, ""), get(c, :DIRECT, ""),
-                                      v.alpha, v.copies, t), ","))
+                                      get(c, :MAXREGS, ""), v.alpha, v.copies, t), ","))
                 else
-                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 13)..., t), ","))
+                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 14)..., t), ","))
                 end
             end
         end
@@ -1397,7 +1429,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              OPERATOR = operator_of(config),
                              LOOPS = effective_loops(config),
                              SHARED = effective_shared(config),
-                             DIRECT = effective_direct(config))
+                             DIRECT = effective_direct(config),
+                             MAXREGS = (r = maxregs_of(config); r === nothing ? "" : string(r)))
         end
     end
 
@@ -1442,6 +1475,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     hasproperty(best_configs, :LOOPS) || (best_configs.LOOPS = String[])
     hasproperty(best_configs, :SHARED) || (best_configs.SHARED = String[])
     hasproperty(best_configs, :DIRECT) || (best_configs.DIRECT = String[])
+    hasproperty(best_configs, :MAXREGS) || (best_configs.MAXREGS = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
