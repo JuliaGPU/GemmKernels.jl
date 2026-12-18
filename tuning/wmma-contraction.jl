@@ -637,10 +637,19 @@ function write_best_configs_csv(best_configs, path)
     cols = [:kernel_str, :SPLIT_K, :INDEXING, :EDGE, :BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N]
     cols = filter(c -> hasproperty(best_configs, c), cols)
     own = hasproperty(best_configs, :baseline_own_times)
+    # the SM clock (MHz) right after the fastest run of each (results from before tune.jl
+    # recorded clocks: NaN)
+    clocked = hasproperty(best_configs, :gemmkernels_clocks)
+    function mhz(r, times, clocks)
+        (clocked && hasproperty(r, clocks)) || return NaN
+        t, c = r[times], r[clocks]
+        length(t) == length(c) && !isempty(t) ? c[argmin(t)] : NaN
+    end
     open(path, "w") do io
         println(io, join(["tc", "name", "ours_us", "cutensor_gett_us", "cutensor_own_us",
                           "pct_of_cutensor_gett", "pct_of_cutensor_own", "cutensor_own_pct_of_gett",
-                          string.(cols)...], ","))
+                          string.(cols)...,
+                          "ours_sm_clock_mhz", "cutensor_gett_sm_clock_mhz", "cutensor_own_sm_clock_mhz"], ","))
         for problem in generate_problems()
             i = findfirst(el -> el["parseableName"] == problem.name, jsonData)
             rows = select_configs(best_configs, problem)
@@ -651,7 +660,10 @@ function write_best_configs_csv(best_configs, path)
             own_gett_pct = own ? pct(r.baseline_own_times, r.baseline_times) : NaN
             println(io, join(Any[i, problem.name, us(r.gemmkernels_times), us(r.baseline_times), own_us,
                                  pct(r.gemmkernels_times, r.baseline_times), own_pct, own_gett_pct,
-                                 (r[c] for c in cols)...], ","))
+                                 (r[c] for c in cols)...,
+                                 mhz(r, :gemmkernels_times, :gemmkernels_clocks),
+                                 mhz(r, :baseline_times, :baseline_clocks),
+                                 mhz(r, :baseline_own_times, :baseline_own_clocks)], ","))
         end
     end
     @info "Wrote $path"
