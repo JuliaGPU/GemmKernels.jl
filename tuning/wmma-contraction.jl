@@ -406,6 +406,10 @@ const NEIGHBOUR_OPS = OP_SHAPES
 const REFINE_WIDE = get(ENV, "GK_REFINE_WIDE", "1") == "1"
 const REFINE_MAX = parse(Int, get(ENV, "GK_REFINE_MAX", "40"))
 const REFINE_SEED_HASHES = Dict{String, Set{UInt}}()
+# of those, the seeds from related problems (GK_SEED_RELATED): source "related" instead of "seed"
+const RELATED_SEED_HASHES = Dict{String, Set{UInt}}()
+seed_source(name, c) = hash(c) in get(RELATED_SEED_HASHES, name, ()) ? "related" :
+                       hash(c) in get(REFINE_SEED_HASHES, name, ()) ? "seed" : "refine"
 function refine!(problem, row)
     REFINE || return 0
     keys = Tuple(Symbol.(names(create_configs())))
@@ -487,7 +491,102 @@ function seed_configs(problem)
                                                 for k in keys)))
         end
     end
+    related = filter(!in(seeds), related_seed_configs(problem, keys))
+    RELATED_SEED_HASHES[problem.name] = Set(hash.(related))
+    append!(seeds, related)
     return unique(seeds)
+end
+
+# Seeds from related problems (GK_SEED_RELATED=1, with GK_SEED_CONFIGS; 9 December 2026): the
+# GK_SEED_RELATED_COUNT (default 2) fastest configurations of distinct shapes of every other
+# problem in the seed files with the same extents per GEMM dimension (the same extents of the
+# M, N and K modes, in any order), each with this problem's own layouts: per PERMUTE value, the
+# layout of this problem's fastest configuration with it in the seed files, or else the model's
+# best valid layout. At most GK_SEED_RELATED_MAX (default 12) of them, measured on the problem's
+# clock after its own seeds: shapes seen with another related problem count once, and they come
+# in the order of their time in the related problem, each shape's layouts in the order of this
+# problem's fastest time with them (the model's layouts last). Same-sized TCCG contractions differ only in their layouts, and the 8-minute
+# sweeps of p33 had not tried their siblings' best shapes: those transferred (p39) were 3-8%
+# faster for TC23, 26, 27 and 30 on the RTX 4070 and TC25-28 on the RTX 2080 Ti.
+const SEED_RELATED = get(ENV, "GK_SEED_RELATED", "0") == "1"
+const SEED_RELATED_COUNT = parse(Int, get(ENV, "GK_SEED_RELATED_COUNT", "2"))
+const SEED_RELATED_MAX = parse(Int, get(ENV, "GK_SEED_RELATED_MAX", "12"))
+const SHAPE_KEYS = (:BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :OP_M, :OP_N, :OP_K,
+                    :kernel_str, :SPLIT_K, :INDEXING, :EDGE, :cta_swizzle_str)
+const LAYOUT_KEYS = (:PERMUTE, :is_A_col_major, :is_B_col_major, :is_D_col_major, :PERM_M, :PERM_N, :PERM_K)
+
+# the extents of a problem's M, N and K modes, each sorted
+function size_signature(name, extents)
+    p = ModelOrder.Problem(name, collect(Int, extents))
+    Tuple(sort(p.extents[m]) for m in (p.Mmodes, p.Nmodes, p.Kmodes))
+end
+
+# this problem's layouts per PERMUTE value: from its own fastest configurations in the seed
+# rows, else the model's best layout that passes the pre-check with `shape`
+function problem_layouts(problem, own_rows, shape)
+    layouts = Dict{String, Any}()   # PERMUTE => (layout, this problem's time with it, or Inf)
+    for row in eachrow(sort(own_rows, :time))
+        haskey(layouts, row.PERMUTE) && continue
+        layouts[row.PERMUTE] = (NamedTuple{LAYOUT_KEYS}(Tuple(k in (:PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) : row[k]
+                                                            for k in LAYOUT_KEYS)), row.time)
+    end
+    p = ModelOrder.Problem(problem.name, collect(Int, problem.extents))
+    gpu = model_gpu()
+    for permute in permute_values(problem)
+        haskey(layouts, permute) && continue
+        best = nothing; best_score = Inf
+        for pm in ModelOrder.permutations_of(p.Mmodes), pn in ModelOrder.permutations_of(p.Nmodes),
+            pk in ModelOrder.permutations_of(p.Kmodes), a in (true, false), b in (true, false), d in (true, false)
+            lay = (; PERMUTE = permute, is_A_col_major = a, is_B_col_major = b, is_D_col_major = d,
+                     PERM_M = pm, PERM_N = pn, PERM_K = pk)
+            c = merge((; name = problem.name, extents = collect(Int, problem.extents)), shape, lay)
+            precheck_config(c; max_shmem = gpu.smem_per_block) == "config_error_during_prepare" && continue
+            sc = ModelOrder.score(c; gpu, problem = p)
+            sc < best_score && ((best, best_score) = (lay, sc))
+        end
+        best === nothing || (layouts[permute] = (best, Inf))
+    end
+    return layouts
+end
+
+function related_seed_configs(problem, keys)
+    (SEED_RELATED && !isempty(SEED_FILES)) || return Any[]
+    signature = size_signature(problem.name, problem.extents)
+    candidates = Any[]   # (time in the related problem, this problem's time with the layout, config)
+    for file in SEED_FILES
+        df = get(SEED_TABLES, file, nothing)
+        df === nothing && continue
+        ok = (df.status .== "success") .& isfinite.(df.time)
+        own = df[ok .& (df.name .== problem.name), :]
+        others = unique(df[ok .& (df.name .!= problem.name), [:name, :extents]], :name)
+        for donor in eachrow(others)
+            size_signature(donor.name, donor.extents) == signature || continue
+            rows = sort(df[ok .& (df.name .== donor.name), :], :time)
+            picked, seen = Any[], Set()
+            for row in eachrow(rows)
+                shape = NamedTuple{SHAPE_KEYS}(Tuple(row[k] for k in SHAPE_KEYS))
+                key = Base.structdiff(shape, NamedTuple{(:cta_swizzle_str,)})
+                key in seen && continue
+                push!(seen, key); push!(picked, (shape, row.time))
+                length(picked) == SEED_RELATED_COUNT && break
+            end
+            for (shape, t) in picked, (lay, own_time) in values(problem_layouts(problem, own, shape))
+                c = merge((; name = problem.name, extents = collect(Int, problem.extents)), shape, lay)
+                push!(candidates, (t, own_time, NamedTuple{keys}(Tuple(c[k] for k in keys))))
+            end
+        end
+    end
+    # shapes of several related problems once (the fastest), then capped
+    sort!(candidates; by = c -> (c[1], c[2]))
+    seeds, seen = Any[], Set{UInt}()
+    for (_, _, c) in candidates
+        h = hash(c)
+        h in seen && continue
+        push!(seen, h); push!(seeds, c)
+        length(seeds) == SEED_RELATED_MAX && break
+    end
+    isempty(seeds) || @info "Seeds for $(problem.name) from related problems: $(length(seeds)) (of $(length(candidates)) candidates)"
+    return seeds
 end
 
 function Base.iterate(it::ModelOrderIterator, state = nothing)
@@ -496,7 +595,7 @@ function Base.iterate(it::ModelOrderIterator, state = nothing)
         queue = get(REFINE_QUEUE, it.problem.name, nothing)
         if queue !== nothing && !isempty(queue)
             c = popfirst!(queue)
-            CONFIG_SOURCE[] = hash(c) in get(REFINE_SEED_HASHES, it.problem.name, ()) ? "seed" : "refine"
+            CONFIG_SOURCE[] = seed_source(it.problem.name, c)
             return c, state
         end
     end
@@ -520,7 +619,7 @@ function Base.iterate(it::ModelOrderIterator, state = nothing)
         queue = get(REFINE_QUEUE, it.problem.name, nothing)
         if queue !== nothing && !isempty(queue)
             c = popfirst!(queue)
-            CONFIG_SOURCE[] = hash(c) in get(REFINE_SEED_HASHES, it.problem.name, ()) ? "seed" : "refine"
+            CONFIG_SOURCE[] = seed_source(it.problem.name, c)
             return c, state
         end
     end
