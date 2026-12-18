@@ -1,6 +1,13 @@
 using GemmKernels: CTASwizzle
 using Serialization, Scratch
 
+# The folder plan_matmul caches compiled kernels in: by default the "matmul_cache" scratch
+# folder of GemmKernels (shared by all its users, and never cleaned up). The tuner sets a
+# folder per run and problem, so that it can delete the kernels it no longer needs.
+const KERNEL_CACHE_DIR = Ref{Union{Nothing,String}}(nothing)
+# the cache file of the kernel planned last (the tuner keeps those of its best configurations)
+const LAST_KERNEL_CACHE_PATH = Ref{String}("")
+
 #
 # low-level
 #
@@ -123,8 +130,9 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # changes whenever GemmKernels or one of its dependencies is recompiled).
         id = hash((Base.module_build_id(GemmKernels), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...))
-        tmpdir = get_scratch!(GemmKernels, "matmul_cache")
+        tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
+        LAST_KERNEL_CACHE_PATH[] = path
 
         # compile the kernel
         if isfile(path)

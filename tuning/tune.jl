@@ -147,6 +147,41 @@ const RETRY_STATUSSES = ["oom", "crashed_during_compile", "crashed_during_measur
 # that luck with the GPU clock decided, see GK_RANK).
 const BENCHMARK_CANDIDATES = parse(Int, get(ENV, "GK_BENCHMARK_CANDIDATES", "3"))
 
+# The compiled kernels (GemmKernels' kernel cache, see KERNEL_CACHE_DIR in src/matmul.jl): the
+# compilation workers store every configuration they compile there, and the measurement
+# worker loads it from there. With GK_KERNEL_CACHE_CLEANUP=1 (the default), each run uses a
+# folder of its own, with one per problem; at the end of a problem, its kernels are deleted
+# except those of its candidates for the final benchmarks (phase 3, which reuses them), and at
+# the end of the run the whole folder is deleted. Before (GK_KERNEL_CACHE_CLEANUP=0), all runs
+# shared one folder in the Julia depot that was never cleaned up: 8.8 GB on hydor after two
+# days of test sweeps (2 December), of kernels no later run could use (an entry is specific
+# to the GemmKernels build that compiled it).
+const KERNEL_CACHE_CLEANUP = get(ENV, "GK_KERNEL_CACHE_CLEANUP", "1") == "1"
+kernel_cache_dir(run, problem) = run === nothing ? nothing : joinpath(run, "tc-$(problem.name)")
+function set_kernel_cache(dir)
+    dir === nothing && return
+    mkpath(dir)
+    GemmKernels.KERNEL_CACHE_DIR[] = dir
+    return
+end
+kernel_cache_path() = GemmKernels.LAST_KERNEL_CACHE_PATH[]
+
+# the configurations of a problem that phase 3 benchmarks: the best BENCHMARK_CANDIDATES, by
+# time or, with GK_RANK=cycles, by cycles (a configuration without a clock counts at the
+# median clock, one with a clock below half the highest at the highest, see normalize_time);
+# returns their row numbers in `configs`
+function benchmark_candidates(configs)
+    key = if RANK == "cycles" && hasproperty(configs, :sm_clock) && any(!isnan, configs.sm_clock)
+        median_clock = median(filter(!isnan, configs.sm_clock))
+        max_clock = maximum(filter(!isnan, configs.sm_clock))
+        [t * (isnan(c) ? median_clock : c < max_clock / 2 ? max_clock : c)
+         for (t, c) in zip(configs.time, configs.sm_clock)]
+    else
+        configs.time
+    end
+    return first(sortperm(key), BENCHMARK_CANDIDATES)
+end
+
 # How configurations are ranked (GK_RANK):
 # - "time" (the default, as before): by their measured time.
 # - "cycles": by their measured time times the GPU's SM clock during the measurement (see
@@ -384,8 +419,9 @@ function prepare_problem(problem, fake=false, reference_path=nothing)
 end
 
 # allocate data (if not done yet for this problem) and compile kernels
-function prepare_config(problem, config, fake=false)
+function prepare_config(problem, config, fake=false, kernel_cache=nothing)
     @info "Preparing $(repr_row(config))"
+    set_kernel_cache(kernel_cache)
     status = prepare_problem(problem, fake)
     status == "success" || return status
     data = prepared_state[].data
@@ -804,7 +840,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     return baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks
 end
 
-function benchmark_configs(all_configs)
+function benchmark_configs(all_configs; kernel_cache_run=nothing)
     # we only care about successful configurations
     all_configs = all_configs[all_configs[!, "status"] .== "success", :]
     select!(all_configs, Not(:status))
@@ -816,18 +852,7 @@ function benchmark_configs(all_configs)
     for problem in problems
         configs = select_configs(all_configs, problem)
         configs ===  nothing && continue
-        # by time, or by cycles (see GK_RANK; a configuration without a clock counts at the
-        # median clock)
-        key = if RANK == "cycles" && hasproperty(configs, :sm_clock) && any(!isnan, configs.sm_clock)
-            median_clock = median(filter(!isnan, configs.sm_clock))
-            max_clock = maximum(filter(!isnan, configs.sm_clock))
-            # (a clock below half the highest counts as the highest, see normalize_time)
-            [t * (isnan(c) ? median_clock : c < max_clock / 2 ? max_clock : c)
-             for (t, c) in zip(configs.time, configs.sm_clock)]
-        else
-            configs.time
-        end
-        append!(candidate_configs, configs[first(sortperm(key), BENCHMARK_CANDIDATES), :])
+        append!(candidate_configs, configs[benchmark_candidates(configs), :])
     end
 
     # get rid of the old time measurements (and the clocks they ran at)
@@ -852,6 +877,8 @@ function benchmark_configs(all_configs)
 
     for (problem_idx, problem) in enumerate(problems)
         select_configs(candidate_configs, problem) === nothing && continue
+        # where phase 2 kept the compiled kernels of these candidates (see KERNEL_CACHE_CLEANUP)
+        set_kernel_cache(kernel_cache_dir(kernel_cache_run, problem))
 
         data = allocate_data(problem)
 
@@ -975,6 +1002,10 @@ function main()
     baseline_data = Dict()
     reference_result_dir = get_scratch!(GemmKernels, "reference_results")
     reference_results = Dict()
+    # this run's kernel cache (see KERNEL_CACHE_CLEANUP), deleted when the run ends
+    kernel_cache_run = KERNEL_CACHE_CLEANUP ?
+        joinpath(get_scratch!(GemmKernels, "matmul_cache"), "run-$(getpid())-$(round(Int, time()))") : nothing
+    kernel_cache_run === nothing || atexit(() -> rm(kernel_cache_run; recursive=true, force=true))
     let
         worker = addworkers(1; tag="baseline")[1]
         @showprogress desc="Measuring baselines:" for problem in problems
@@ -1329,7 +1360,8 @@ function main()
     function warm_up(worker, problem, candidates; measure)
         for config in candidates
             _, status = @something(
-                remotecall_until(prepare_config, worker, problem, config, !measure; timeout=COMPILE_TIME_LIMIT),
+                remotecall_until(prepare_config, worker, problem, config, !measure,
+                                 kernel_cache_dir(kernel_cache_run, problem); timeout=COMPILE_TIME_LIMIT),
                 error("Time-out preparing a configuration to warm up worker $worker"))
             status == "success" || continue
             if measure
@@ -1383,6 +1415,10 @@ function main()
         if (njobs > 0) && (parse(Int, get(ENV, "GK_PLOT_ONLY", "0")) == 0)
             # everything up to the start of the problem's clock is excluded from its time
             prep_t0 = time()
+            # this problem's kernel cache (see KERNEL_CACHE_CLEANUP), and the cache files of the
+            # configurations measured successfully (row => file)
+            kernel_cache_tc = kernel_cache_dir(kernel_cache_run, problem)
+            kernel_cache_files = Dict{Int,String}()
 
             # Determine memory requirement
             println(" - problem memory requirement: $(Base.format_bytes(sizeof(problem)))")
@@ -1680,7 +1716,8 @@ function main()
                                 # prepare
                                 worker === nothing || (busy[worker] = time())
                                 r = try
-                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config), true; timeout=COMPILE_TIME_LIMIT)
+                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config), true,
+                                                     kernel_cache_tc; timeout=COMPILE_TIME_LIMIT)
                                 finally
                                     worker === nothing || delete!(busy, worker)
                                 end
@@ -1785,7 +1822,8 @@ function main()
                             try
                                 # prepare
                                 preparing, status = @something(
-                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config)),
+                                    remotecall_until(prepare_config, worker, problem, NamedTuple(config), false,
+                                                     kernel_cache_tc),
                                     error("Time-out preparing configuration")
                                 )
                                 worker_elapsed += note_time(measurement_times_worker, :preparing, preparing)
@@ -1795,6 +1833,8 @@ function main()
                                     config.status = status
                                     continue
                                 end
+                                kernel_cache_tc === nothing ||
+                                    (kernel_cache_files[i] = remotecall_fetch(kernel_cache_path, worker))
 
                                 # measure
                                 max_time = 3 * target_time
@@ -2069,7 +2109,9 @@ function main()
                             finish!(p)
                             "found a configuration that beats the baseline"
                         elseif (time() - sweep_start) > time_limits[problem]
-                            cancel(p)
+                            # (not ProgressMeter's default "Aborted before all tasks were
+                            # completed" in red: stopping at the time limit is the normal end)
+                            cancel(p, "Time limit reached after $nfinished of $njobs configurations", :normal)
                             "reached time limit"
                         else
                             nothing
@@ -2118,6 +2160,30 @@ function main()
             new_rows = view(all_configs, first_new_row:nrow(all_configs), :status)
             num_not_measured = count(in(("pending", "promising")), new_rows)
             println(" - $num_not_measured configurations queued or in progress were not measured")
+
+            # the kernel cache: keep the kernels of this problem's candidates for phase 3 (among
+            # the configurations measured in this run), delete the rest (see KERNEL_CACHE_CLEANUP)
+            if kernel_cache_tc !== nothing && isdir(kernel_cache_tc)
+                measured = [i for i in keys(kernel_cache_files) if all_configs[i, :status] == "success"]
+                keep = Set{String}()
+                if !isempty(measured)
+                    rows = all_configs[measured, :]
+                    # (phase 3 chooses among all of the problem's configurations, also those of
+                    # earlier runs, and recompiles any whose kernel is not kept)
+                    for j in benchmark_candidates(rows)
+                        push!(keep, kernel_cache_files[measured[j]])
+                    end
+                end
+                removed, freed = 0, 0
+                for f in readdir(kernel_cache_tc; join=true)
+                    f in keep && continue
+                    freed += filesize(f)
+                    rm(f; force=true)
+                    removed += 1
+                end
+                println(" - kernel cache: deleted $removed kernels ($(Base.format_bytes(freed))), " *
+                        "kept $(length(keep)) for the final benchmarks")
+            end
 
             checkpoint()
 
@@ -2218,7 +2284,7 @@ function main()
             worker = addworkers(1; tag="best-configs-benchmarker")[1]
             try
                 remotecall_fetch(worker) do
-                    benchmark_configs(all_configs)
+                    benchmark_configs(all_configs; kernel_cache_run)
                 end
             finally
                 try
