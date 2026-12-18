@@ -10,6 +10,9 @@ OVERRIDE_perm_M = nothing
 OVERRIDE_perm_N = nothing
 OVERRIDE_perm_K = nothing
 OVERRIDE_cta_swizzle = nothing
+# counted tile loops (GemmKernels.Config's counted_tile_loops, which Tiling.@tileloop follows
+# when Tiling.tile_loop_mode() is :tunable)
+OVERRIDE_counted_tile_loops = false
 
 # the masked layouts handle dimensions that are not multiples of the block shape
 GemmKernels.require_tile_sized_global(::Type{<:GETTLayout.GETTLayoutMasked}) = false
@@ -440,7 +443,9 @@ function setUpGETTKernel(desc::ContractionDescriptor, operator,
         is_b_col_major = isColMajorB,
         is_cd_col_major = isColMajorD,
 
-        cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity
+        cta_swizzle = OVERRIDE_do_override ? OVERRIDE_cta_swizzle : CTASwizzle.Identity,
+
+        counted_tile_loops = OVERRIDE_do_override ? OVERRIDE_counted_tile_loops : false
     )
 
     # Partial edge tiles: get_config does not check the masked layouts' dimensions. With

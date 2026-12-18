@@ -489,6 +489,7 @@ end
 
 # When benchmarking the best configurations, how many samples to take.
 const BENCHMARK_SAMPLES = 5
+const PHASE3_LOG = get(ENV, "GK_PHASE3_LOG", "")
 # phases 1 and 3 (cuTENSOR, and the benchmarks for the plot): pause before every profiled run,
 # GK_BENCHMARK_PAUSE seconds plus GK_BENCHMARK_COOLING times the variant's previous run time.
 # Meant to keep the GPU as cool as during the sweep, but the medians did not change with them
@@ -1151,18 +1152,28 @@ end
 # the RTX 2080 Ti, TC12 2-4 points slower on both GPUs), so phase 3 keeps the faster per
 # configuration (ALPHA). Used by benchmark_problem and by compile_phase3_ahead, which must
 # compile exactly the kernels benchmark_problem prepares.
+#
+# With GK_TILE_LOOPS=tunable, also per form of the tile loops (10 December 2026): the
+# configuration's own (its LOOPS, or the sweep's, TILE_LOOPS_SWEEP) and the other one, and
+# phase 3 keeps the faster (LOOPS). After the retune with counted loops (p50), a few TCs'
+# configurations were faster rolled: TC7 on the RTX 4070 (+3.3% counted), TC19's BLOCK_K 32
+# kernels on the RTX 2080 Ti (+28%).
+phase3_loops(config) = TILE_LOOPS === :tunable ?
+    (loops_of(config), loops_of(config) == "counted" ? "rolled" : "counted") : (effective_loops(config),)
+
 function phase3_variants(problem, config)
     out = []
     params = create_params(config)
     placements = ALPHA_CHOICE && iszero(problem.beta) && params.SPLIT_K == 1 ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
     sliced = Kernel.slice_count(params.kernel) > 1
-    for op in OPERATOR_CHOICE
+    for op in OPERATOR_CHOICE, loops in phase3_loops(config)
         opconfig = with_operator(config, op)
         opconfig === nothing && continue
+        opconfig = merge(as_namedtuple(opconfig), (; LOOPS = loops))
         for copies in (sliced ? COPIES_CHOICE : [Kernel.SLICE_COPIES[]])
-            row = merge(as_namedtuple(opconfig), (; COPIES = string(copies)))
-            push!(out, (; op, opconfig, copies, row, placements, sliced))
+            row = merge(opconfig, (; COPIES = string(copies)))
+            push!(out, (; op, loops, opconfig, copies, row, placements, sliced))
         end
     end
     return out
@@ -1286,8 +1297,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     for config in eachrow(select_configs(candidate_configs, problem))
         schemes_timed = Dict{String, Set{Symbol}}()
-        for (; op, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
-            schemes_timed_op = get!(Set{Symbol}, schemes_timed, op)
+        for (; op, loops, opconfig, copies, row, placements, sliced) in phase3_variants(problem, config)
+            schemes_timed_op = get!(Set{Symbol}, schemes_timed, "$op/$loops")
             params = create_params(row)
             for alpha in placements
                 args = try
@@ -1328,6 +1339,25 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         next!(p)
     end
 
+    # GK_PHASE3_LOG=<file.csv>: every variant phase 3 timed, with its best time (10 December
+    # 2026: with GK_TILE_LOOPS=tunable, both forms of the tile loops of every candidate)
+    if !isempty(PHASE3_LOG)
+        open(PHASE3_LOG, "a") do io
+            filesize(PHASE3_LOG) == 0 &&
+                println(io, "problem_idx,kind,kernel,BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,SPLIT_K,OPERATOR,LOOPS,ALPHA,COPIES,min_us")
+            for v in variants
+                t = round(1e6 * minimum(v.times; init = Inf); digits = 2)
+                if v.kind == :ours
+                    c = v.config
+                    println(io, join((problem_idx, "ours", c.kernel_str, c.BLOCK_M, c.BLOCK_N, c.BLOCK_K, c.WARPS_M, c.WARPS_N,
+                                      get(c, :SPLIT_K, 1), operator_of(c), c.LOOPS, v.alpha, v.copies, t), ","))
+                else
+                    println(io, join((problem_idx, "cutensor-$(v.kind)", fill("", 11)..., t), ","))
+                end
+            end
+        end
+    end
+
     # the best of our candidates
     best_config = nothing
     for v in variants
@@ -1347,7 +1377,8 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                              as_namedtuple(config)...,
                              ALPHA = v.alpha,
                              COPIES = v.copies,
-                             OPERATOR = operator_of(config))
+                             OPERATOR = operator_of(config),
+                             LOOPS = effective_loops(config))
         end
     end
 
@@ -1389,6 +1420,7 @@ function benchmark_configs(all_configs; kernel_cache_run=nothing)
     hasproperty(best_configs, :ALPHA) || (best_configs.ALPHA = String[])
     hasproperty(best_configs, :COPIES) || (best_configs.COPIES = String[])
     hasproperty(best_configs, :OPERATOR) || (best_configs.OPERATOR = String[])
+    hasproperty(best_configs, :LOOPS) || (best_configs.LOOPS = String[])
     best_configs.padded_MNK = Vector{Int}[]
     best_configs.unpadded_MNK = Vector{Int}[]
 
