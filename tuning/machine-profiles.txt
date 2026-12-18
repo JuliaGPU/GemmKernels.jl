@@ -1,0 +1,30 @@
+# Machine profiles: per GPU, the tuner's phase-3 options worth trying (see machine-profile.jl;
+# used with GK_MACHINE_PROFILE=auto). Each from a training run: phase 3 with all of the options
+# on the 48 TCCG contractions (p59-train.sh, 11 December 2026, on p50's sweeps), and
+# phase3opts.py's summary: how much slower each TC's fastest kernel without an option or value.
+# A value is dropped when no TC would be more than about 1% slower without it, which is within
+# the noise between runs (up to 2% for the same kernel).
+
+[NVIDIA GeForce RTX 2080 Ti]
+# hydor. Shared layouts: without them 12 TCs more than 1% slower (TC32 4.1%, TC18 3.7%, TC33
+# 2.7%, TC36 2.2%, TC39 2.1%); without swizzle at most 0.5%, without swizzle_all 1.5% (TC10).
+GK_SHARED_PADDING = tunable
+GK_SHARED_PADDING_SWEEP = default
+GK_SHARED_PADDING_TUNE = default,swizzle_all
+# Direct pointers: at most 0.7% (TC23).
+GK_DIRECT_POINTERS = off
+# 128 registers: TC18 3.0% (singlestage_sliced_2, 256 threads); with 128 threads, single-stage
+# kernels about as fast, the pipelined ones 7 to 39 times slower.
+GK_MAXREGS_TUNE = 128
+GK_MAXREGS_KERNELS = singlestage
+
+[NVIDIA GeForce RTX 4070]
+# ripper. Shared layouts: at most 1.0% (TC26).
+GK_SHARED_PADDING = default
+# Direct pointers: TC15 1.8%, TC17 1.1%.
+GK_DIRECT_POINTERS = tunable
+GK_DIRECT_POINTERS_SWEEP = off
+# 128 registers: TC26 2.0%, TC17 1.1%; single-stage kernels with 256 threads 17-20% faster, with
+# 128 0-9%; pipelined ones 2.3 to 3.4 times slower.
+GK_MAXREGS_TUNE = 128
+GK_MAXREGS_KERNELS = singlestage

@@ -24,6 +24,10 @@ const jsonData = JSON.parse(read(fp, String))
 
 include("../configs/configs.jl")
 
+# a machine profile's settings (GK_MACHINE_PROFILE), before any of them is read
+include(joinpath(@__DIR__, "machine-profile.jl"))
+apply_machine_profile!()
+
 # GK_PROBLEMS selects contractions by their number in the TCCG suite (1-48, the order of
 # test/benchmark-suite.json), e.g. GK_PROBLEMS=13,14,20; unset or empty means all of them.
 function generate_problems()
@@ -1048,6 +1052,10 @@ effective_direct(row) = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : str
 const MAXREGS_TUNE = let v = filter(!isempty, strip.(split(get(ENV, "GK_MAXREGS_TUNE", ""), ',')))
     parse.(Int, v)
 end
+# GK_MAXREGS_KERNELS: only for the kernels whose names start with one of these (e.g. singlestage:
+# also singlestage_sliced_2 and _4); default all. (p59: with 128 registers, the pipelined kernels
+# were 2 to 39 times slower, the single-stage ones up to 29% faster.)
+const MAXREGS_KERNELS = String.(filter(!isempty, strip.(split(get(ENV, "GK_MAXREGS_KERNELS", ""), ','))))
 # The tuner runs its plans one after the other: they share their permuted operands' buffers
 # (11 December 2026; see GemmKernels.Tensors.SHARE_PERMUTE_BUFFERS). GK_SHARE_PERMUTE_BUFFERS=0:
 # a buffer per plan, as before (phase 3 with all of its options then ran out of GPU memory).
