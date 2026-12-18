@@ -32,7 +32,7 @@ function benchmark_cutensor(problem; elementwise_op)
     times = []
 
     data = allocate_data(problem)
-    args = prepare_baseline(problem, data...)
+    args = prepare_baseline(problem, data...; elementwise_op)
     execute_baseline(problem, data...; args..., elementwise_op)
     wait_if_throttling()
 
@@ -78,8 +78,9 @@ function generate_data()
     #   1.1) cuTENSOR
     #   1.2) GemmKernels
     #
-    # 2) supported elementwise operation
-    #   2.1) cuTENSOR (fused)
+    # 2) an elementwise operation in cuTENSOR's list of unary operators (ReLU)
+    #   2.1) cuTENSOR (not fused: cuTENSOR accepts unary operators for element-wise operations
+    #        only, not in contractions, so it applies ReLU in separate element-wise permutations)
     #   2.2) GemmKernels (fused)
     #
     # 3) non-supported elementwise operations
