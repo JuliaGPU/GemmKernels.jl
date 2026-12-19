@@ -13,7 +13,19 @@
 #
 # usage (from the repository root, on the GPU machine, with nothing else on the GPU):
 #   julia --project=tuning tuning/cutensor-candidates.jl [out.csv] [samples] [max rank]
-# GK_PROBLEMS selects contractions by their TCCG number, as in tune.jl.
+# GK_PROBLEMS selects contractions by their TCCG number, as in tune.jl. GK_FLUSH_L2=1 flushes the
+# L2 before every timed run, as tune.jl does then (13 December 2026).
+#
+# cuTENSOR at its best (p78, 13 December 2026): besides its own choice as a user gets it (the
+# default workspace preference, no JIT: variant "default"), every plan with the largest
+# workspace preference (CUTENSOR_WORKSPACE_MAX: "all algorithms will be available"; where that
+# workspace cannot be allocated, the default one, and the workspace_pref column says so): its own
+# choice ("default-max") and GETT, TGETT and TTGT at every kernel rank; on GPUs of compute
+# capability 8.0 and up also all of those with just-in-time compiled kernels (CUTENSOR_JIT_MODE_DEFAULT,
+# variants "*-jit"; their compilation happens while planning, which is not timed). cuTENSOR's
+# incremental autotuning picks among the same ranked candidates, each timed once, so the fastest
+# plan here bounds what it can find. The plan cache is off for every plan here, so that no plan
+# comes from another's cache entry. GK_SAMPLES (default 5) runs per plan, the minimum counts.
 #
 # The kernel rank is set by redefining cuTENSOR.jl's cutensorCreatePlanPreference (which
 # plan_contraction calls) to also set that attribute, and the plan cache off for those plans,
@@ -23,7 +35,7 @@
 using Distributed
 
 const OUT = get(ARGS, 1, "cutensor-candidates.csv")
-const SAMPLES = parse(Int, get(ARGS, 2, "3"))
+const SAMPLES = parse(Int, get(ARGS, 2, get(ENV, "GK_SAMPLES", "5")))
 const MAX_RANK = parse(Int, get(ARGS, 3, "16"))
 const RANK_SECONDS = parse(Float64, get(ENV, "GK_RANK_SECONDS", "45"))
 const DIR = @__DIR__
@@ -49,12 +61,14 @@ const WORKER_CODE = quote
                            (cutensorHandle_t, cutensorPlanPreference_t, cutensorPlanPreferenceAttribute_t, Ptr{Cvoid}, Csize_t),
                            handle, pref[], CUTENSOR_PLAN_PREFERENCE_KERNEL_RANK, Ref{Int32}(r), sizeof(Int32))
                 st == CUTENSOR_STATUS_SUCCESS || error("kernel rank $r: $st")
-                # no plan cache for these plans (else a rank could come back as another's plan)
-                ccall((:cutensorPlanPreferenceSetAttribute, libcutensor), cutensorStatus_t,
-                      (cutensorHandle_t, cutensorPlanPreference_t, cutensorPlanPreferenceAttribute_t, Ptr{Cvoid}, Csize_t),
-                      handle, pref[], CUTENSOR_PLAN_PREFERENCE_CACHE_MODE, Ref(CUTENSOR_CACHE_MODE_NONE),
-                      sizeof(CUTENSOR_CACHE_MODE_NONE))
             end
+            # no plan cache for any plan here (else a rank, a workspace preference or a JIT
+            # plan could come back as another's plan)
+            st = ccall((:cutensorPlanPreferenceSetAttribute, libcutensor), cutensorStatus_t,
+                       (cutensorHandle_t, cutensorPlanPreference_t, cutensorPlanPreferenceAttribute_t, Ptr{Cvoid}, Csize_t),
+                       handle, pref[], CUTENSOR_PLAN_PREFERENCE_CACHE_MODE, Ref(CUTENSOR_CACHE_MODE_NONE),
+                       sizeof(CUTENSOR_CACHE_MODE_NONE))
+            st == CUTENSOR_STATUS_SUCCESS || error("plan cache off: $st")
             return nothing
         end
         RANK_OK[] = true
@@ -64,18 +78,48 @@ const WORKER_CODE = quote
 
     const ALGOS = Dict("default" => cuTENSOR.CUTENSOR_ALGO_DEFAULT, "gett" => cuTENSOR.CUTENSOR_ALGO_GETT,
                        "tgett" => cuTENSOR.CUTENSOR_ALGO_TGETT, "ttgt" => cuTENSOR.CUTENSOR_ALGO_TTGT)
+    const WORKSPACES = Dict("default" => cuTENSOR.CUTENSOR_WORKSPACE_DEFAULT, "max" => cuTENSOR.CUTENSOR_WORKSPACE_MAX)
+    const JITS = Dict(false => cuTENSOR.CUTENSOR_JIT_MODE_NONE, true => cuTENSOR.CUTENSOR_JIT_MODE_DEFAULT)
+    # JIT: compute capability 8.0 and up only
+    jit_supported() = CUDA.capability(device()) >= v"8.0"
+
+    # GK_FLUSH_L2=1 (or dirty): twice the L2's size of other data read and written before every
+    # timed run; GK_FLUSH_L2=clean: only read, leaving no modified lines in the L2 (see tune.jl)
+    const FLUSH_L2_MODE = get(ENV, "GK_FLUSH_L2", "0")
+    const FLUSH_L2 = FLUSH_L2_MODE != "0"
+    const L2_FLUSH_BUFFER = Ref{Any}(nothing)
+    function l2_flush_buffer()
+        if L2_FLUSH_BUFFER[] === nothing
+            l2 = CUDA.attribute(device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+            L2_FLUSH_BUFFER[] = CUDA.zeros(UInt32, 2 * l2 ÷ 4)
+        end
+        return L2_FLUSH_BUFFER[]
+    end
+    l2_read_pass() = (sum(l2_flush_buffer()); nothing)
+    function flush_l2()
+        FLUSH_L2 || return
+        FLUSH_L2_MODE == "clean" ? l2_read_pass() : (l2_flush_buffer() .+= UInt32(1))
+        synchronize()
+        return
+    end
+    # GK_WRITEBACK=1 (15 December 2026): per plan also its time including writing its output back
+    # to DRAM, as tune.jl's GK_PHASE3_WRITEBACK: after a read-only pass, the run and another read-only
+    # pass together, less that pass alone (the minimum of each over the samples)
+    const WRITEBACK = get(ENV, "GK_WRITEBACK", "0") == "1"
 
     const STATE = Ref{Any}(nothing)
     function setup_problem(problem)
         data = allocate_data(problem)
         initialize_data(problem, data...)
+        flush_l2()   # (compiles its kernel before any CUDA.@profile)
+        WRITEBACK && l2_read_pass()
         synchronize()
         STATE[] = (; problem, data)
         return
     end
 
     # as configs.jl's prepare_baseline, with any algorithm and kernel rank
-    function plan_for(algo, rank)
+    function plan_for(algo, rank, ws, jit)
         (; problem, data) = STATE[]
         tc = problem
         a, b, c, d = data
@@ -91,32 +135,42 @@ const WORKER_CODE = quote
                 b, tc.modes[3], cuTENSOR.CUTENSOR_OP_IDENTITY,
                 d, tc.modes[1], cuTENSOR.CUTENSOR_OP_IDENTITY,
                 cuTENSOR.CUTENSOR_OP_IDENTITY;
-                algo = ALGOS[algo], compute_type = tc.accumulate_type)
+                algo = ALGOS[algo], compute_type = tc.accumulate_type,
+                workspace = WORKSPACES[ws], jit = JITS[jit])
         finally
             KERNEL_RANK[] = -1
         end
     end
 
     const PLAN = Ref{Any}(nothing)
-    # plan and warm up (compilation and planning outside any CUDA.@profile): (:ok, workspace
-    # bytes) or (:failed, message)
-    function prepare_plan(algo, rank)
+    # plan and warm up (compilation and planning outside any CUDA.@profile): (:ok, (workspace
+    # bytes, the workspace preference used, seconds of planning)) or (:failed, message). With
+    # the largest workspace preference, where that plan fails (e.g. its workspace does not fit),
+    # the default one.
+    function prepare_plan(algo, rank, ws, jit)
         (; problem, data) = STATE[]
         PLAN[] = nothing
-        plan = try
-            plan_for(algo, rank < 0 ? -1 : rank)
-        catch err
-            return (:failed, first(replace(sprint(showerror, err), r"\s+" => " "), 200))
+        msg(err) = first(replace(sprint(showerror, err), r"\s+" => " "), 200)
+        plan = nothing; used = ws; secs = 0.0; failure = ""
+        for w in (ws == "max" ? ("max", "default") : (ws,))
+            PLAN[] = nothing; GC.gc(false); CUDA.reclaim()
+            try
+                t0 = time()
+                plan = plan_for(algo, rank < 0 ? -1 : rank, w, jit)
+                secs = time() - t0
+                execute_baseline(problem, data...; plan)
+                synchronize()
+                used = w
+                break
+            catch err
+                plan = nothing
+                failure = isempty(failure) ? msg(err) : failure
+            end
         end
-        try
-            execute_baseline(problem, data...; plan)
-            synchronize()
-        catch err
-            return (:failed, first(replace(sprint(showerror, err), r"\s+" => " "), 200))
-        end
+        plan === nothing && return (:failed, failure)
         PLAN[] = plan
-        ws = try length(plan.workspace) catch; -1 end
-        return (:ok, ws)
+        bytes = try length(plan.workspace) catch; -1 end
+        return (:ok, (bytes, used, secs))
     end
 
     col(df, c) = c in names(df) ? string.(df[!, c]) : fill("", nrow(df))
@@ -127,15 +181,30 @@ const WORKER_CODE = quote
         best = Inf
         lastdf = nothing
         for _ in 1:samples
+            flush_l2()
             prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; plan)
             df = DataFrame(prof.device)
             best = min(best, sum(df.stop .- df.start))
             lastdf = df
         end
+        wb = NaN
+        if WRITEBACK
+            alone, together = Inf, Inf
+            for _ in 1:samples
+                l2_read_pass(); synchronize()
+                alone = min(alone, sum(begin df = DataFrame((CUDA.@profile concurrent=false l2_read_pass()).device); df.stop .- df.start end))
+                l2_read_pass(); synchronize()
+                together = min(together, sum(begin df = DataFrame((CUDA.@profile concurrent=false begin
+                    execute_baseline(problem, data...; plan)
+                    l2_read_pass()
+                end).device); df.stop .- df.start end))
+            end
+            wb = together - alone
+        end
         g, bl, r, s = col(lastdf, "grid"), col(lastdf, "block"), col(lastdf, "registers"), col(lastdf, "shared_mem")
         kernels = [replace(string(lastdf.name[i]), r"\s+" => " ") *
                    " [grid=$(g[i]); block=$(bl[i]); registers=$(r[i]); shared=$(s[i])]" for i in 1:nrow(lastdf)]
-        return best, join(kernels, " || "), join(names(lastdf), " ")
+        return best, join(kernels, " || "), join(names(lastdf), " "), wb
     end
 
     function release_problem()
@@ -170,7 +239,14 @@ eval(WORKER_CODE)
 
 function main()
     w = start_worker()
-    println("cuTENSOR $(remotecall_fetch(cutensor_version, w)), kernel rank settable: $(remotecall_fetch(() -> RANK_OK[], w))")
+    jit_ok = remotecall_fetch(jit_supported, w)
+    println("cuTENSOR $(remotecall_fetch(cutensor_version, w)), kernel rank settable: $(remotecall_fetch(() -> RANK_OK[], w)), " *
+            "JIT: $(jit_ok ? "yes" : "no (compute capability below 8.0)"), $SAMPLES runs per plan")
+    # (variant, algorithm, workspace preference, JIT): its own choice as a user gets it first
+    variants = [("default", "default", "default", false), ("default-max", "default", "max", false),
+                ("gett", "gett", "max", false), ("tgett", "tgett", "max", false), ("ttgt", "ttgt", "max", false)]
+    jit_ok && append!(variants, [("default-jit", "default", "max", true), ("gett-jit", "gett", "max", true),
+                                 ("tgett-jit", "tgett", "max", true), ("ttgt-jit", "ttgt", "max", true)])
     rows = []
     shown_columns = false
     for problem in generate_problems()
@@ -183,33 +259,36 @@ function main()
             w in workers() && rmprocs(w); w = start_worker()
             continue
         end
-        for algo in ("default", "gett", "tgett", "ttgt")
+        for (variant, algo, ws, jit) in variants
             seen = Set{String}()
             t0 = time()
             for rank in (algo == "default" ? (-1:-1) : (0:MAX_RANK-1))
                 row = (; tc, name = problem.name, algo, rank, status = "", time_us = NaN, workspace = -1,
-                         kernels = "", message = "")
+                         kernels = "", message = "", variant, workspace_pref = ws, jit, plan_s = NaN, time_wb_us = NaN)
                 status, info = try
-                    remotecall_fetch(prepare_plan, w, algo, rank)
+                    remotecall_fetch(prepare_plan, w, algo, rank, ws, jit)
                 catch err
                     (:failed, first(replace(sprint(showerror, err), r"\s+" => " "), 200))
                 end
                 if status == :ok
-                    t, kernels, cols = remotecall_fetch(measure_plan, w, SAMPLES)
+                    t, kernels, cols, wb = remotecall_fetch(measure_plan, w, SAMPLES)
                     shown_columns || (println("   (profile columns: $cols)"); shown_columns = true)
                     # the kernel names without the launch shapes, to see a repeat
                     sig = join(sort([first(split(k, " [")) * "|" * split(k, " [")[end] for k in split(kernels, " || ")]), ";")
                     repeat = sig in seen
                     push!(seen, sig)
+                    bytes, used, secs = info
                     row = merge(row, (; status = repeat ? "repeat" : "ok", time_us = round(1e6 * t; digits = 1),
-                                        workspace = info, kernels, message = repeat ? "same kernels as an earlier rank" : ""))
-                    println("   $algo rank $rank: $(round(1e6 * t; digits = 1)) μs, $(length(split(kernels, " || "))) kernel(s)",
+                                        workspace = bytes, kernels, message = repeat ? "same kernels as an earlier rank" : "",
+                                        workspace_pref = used, plan_s = round(secs; digits = 3), time_wb_us = round(1e6 * wb; digits = 1)))
+                    println("   $variant rank $rank: $(round(1e6 * t; digits = 1)) μs, $(length(split(kernels, " || "))) kernel(s)",
+                            used == ws ? "" : " (workspace $used)", secs > 1 ? " (planned in $(round(secs; digits = 1)) s)" : "",
                             repeat ? " (repeat)" : "", rank <= 0 ? ": " * first(kernels, 160) : "")
                     push!(rows, row)
                     repeat && break
                 else
                     push!(rows, merge(row, (; status = "failed", message = info)))
-                    println("   $algo rank $rank: $(first(info, 120))")
+                    println("   $variant rank $rank: $(first(info, 120))")
                     # the worker may be in a bad state after a CUDA error
                     if occursin("CUDA error", info) || !(w in workers())
                         w in workers() && rmprocs(w); w = start_worker()
@@ -217,7 +296,7 @@ function main()
                     end
                     break
                 end
-                time() - t0 > RANK_SECONDS && (println("   $algo: stopped after $(round(time() - t0; digits = 0)) s"); break)
+                time() - t0 > RANK_SECONDS && (println("   $variant: stopped after $(round(time() - t0; digits = 0)) s"); break)
                 remotecall_fetch(() -> RANK_OK[], w) || break
             end
         end
