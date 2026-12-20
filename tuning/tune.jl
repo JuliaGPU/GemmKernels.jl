@@ -2368,7 +2368,11 @@ function main()
     max_shmem = attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
 
     # The model-guided search order needs the GPU's properties, which it can only query now.
-    STRATEGY == "model" && model_gpu()
+    if STRATEGY == "model"
+        g = model_gpu()
+        println("The cost model's GPU: $(g.sms) SMs; per SM and cycle $(g.tensor_macs) multiply-adds, $(g.shared_bytes) bytes " *
+                "from shared memory, $(g.global_bytes) from the L2$(MODEL_THROUGHPUTS === nothing ? " (an Ada SM's)" : " (GK_MODEL_THROUGHPUTS)")")
+    end
 
     # Ranking by cycles (GK_RANK=cycles): times are normalized to the GPU's maximum SM clock,
     # cuTENSOR's target time included (the fastest of its measurements, each at its own clock;

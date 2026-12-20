@@ -240,6 +240,18 @@ const SWIZZLES = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8"
                   "vertical-1", "vertical-2", "vertical-4", "vertical-8", "vertical-16"]
 
 # the GPU, as the cost model sees it (queried once, before tune.jl gives up the GPU)
+# GK_MODEL_THROUGHPUTS=tensor,shared,global (20 December 2026): the three throughputs per SM and
+# cycle (FP16 multiply-adds with FP32 accumulation, bytes from shared memory, bytes from the L2) of
+# this GPU, as tuning/gpu-throughputs.jl measures them, instead of an Ada SM's (256, 128, 14), with
+# which the model rates nearly every configuration as limited by computation on an A100 or H100
+# (their SMs do about 1,024 multiply-adds per cycle). Unset: an Ada SM's, as before.
+const MODEL_THROUGHPUTS = let s = get(ENV, "GK_MODEL_THROUGHPUTS", "")
+    isempty(s) ? nothing : begin
+        v = parse.(Float64, split(s, ','))
+        (length(v) == 3 && all(>(0), v)) || error("GK_MODEL_THROUGHPUTS: three positive numbers (tensor,shared,global), not $s")
+        (; tensor_macs = v[1], shared_bytes = v[2], global_bytes = v[3])
+    end
+end
 const MODEL_GPU = Ref{Any}(nothing)
 function model_gpu()
     MODEL_GPU[] === nothing || return MODEL_GPU[]
@@ -256,7 +268,8 @@ function model_gpu()
                          # gives 10501 MHz for the RTX 4070's 504 GB/s), at the highest SM clock
                          dram_bytes = 2 * attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
                                       attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH) / 8 /
-                                      attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_CLOCK_RATE))
+                                      attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_CLOCK_RATE),
+                         (MODEL_THROUGHPUTS === nothing ? (;) : MODEL_THROUGHPUTS)...)
     MODEL_GPU[] = gpu
 end
 
