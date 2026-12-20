@@ -327,6 +327,17 @@ random share of the order, refinement and seeding.
    prints the first version's fit and the fit per source, and how widely each kernel's
    configurations scatter around the fit: a factor per kernel can only rank well if that
    scatter is small, and a wide one points at a property of the configuration the model lacks.
+   *Too few unbiased configurations.* On the H100's sweep (job 43139898) that leaves 3,738
+   configurations of the design TCs (model 3,565, random 173; refine 2,961 and related 145 left
+   out), and nearly all of them singlestage: the sweep followed revision 2's order, which puts the
+   asynchronous kernels last, so they come almost only from the random share, 27-32 per kernel
+   (the double-buffered ones and pipelined_ng 2-18, too few to fit). Their factors came out at
+   0.88-1.08, with a scatter of 0.72-1.42 times the fit (10th to 90th percentile), and the
+   winners still missed the first 200,000 for 40 of 48 TCs. The random share alone gives
+   1.21-1.36, refinement 1.17-1.25. So a sweep's leftovers cannot calibrate the kernels its order
+   ranks low; a calibration per GPU needs a sample of its own, uniform over the configurations
+   (as revision 2's 8,936 on the RTX 6000 Ada), a few hours of measurement per GPU. Not done yet:
+   on the H100 the wgmma kernels will change the kernel set first.
 3. **Check** (`tuning/model-rank.jl`): the ranks of the sweep's winners in the full order with
    the GPU's throughputs and factors, against those the sweep ran with; the held-out TCs show
    whether the factors generalise.
