@@ -19,17 +19,18 @@ using Core: LLVMPtr
     AsyncCopy.prefetch_size()
 
 The L2 prefetch size the copies ask for (`cp.async`'s `.L2::64B`, `.L2::128B` or `.L2::256B`
-qualifier): 64, 128 or 256 bytes, or 0 (the default) for none, as before, leaving it to ptxas.
-ptxas adds a 128-byte prefetch (LDGSTS.LTC128B) to some kernels' copies by itself, depending on
-how the PTX computes their addresses (20 December 2026, p158: TCCG TC2's best kernel lost it with
-the PTX of CUDA.jl 6.6's LLVM 23 back-end, and took 20% longer on an RTX 4070, 94% longer on an
-RTX 6000 Ada). Or `:auto`: per operand, as its layout suggests (`Layout.prefetch_size`: 128 bytes
-where a block's tile of the operand reads runs of at least 64 contiguous bytes, as ptxas decides
-when it can see the addresses; none for shorter runs: TCCG TC9's tiles read runs of 32 bytes, and
-its best kernels took 4-7% longer with a forced 128-byte prefetch). Set it with
-[`set_prefetch_size!`](@ref), before any kernel is compiled; part of the kernel cache's key.
+qualifier). By default `:auto`: per operand, as its layout suggests (`Layout.prefetch_size`: 128
+bytes where a block's tile of the operand reads runs of at least 64 contiguous bytes, none for
+shorter runs), which is where ptxas adds a 128-byte prefetch (LDGSTS.LTC128B) by itself when it can
+see how the addresses are computed. It cannot always: TCCG TC2's best kernel lost the prefetch with
+the PTX of CUDA.jl 6.6's LLVM 23 back-end and took 20% longer on an RTX 4070, 94% longer on an RTX
+6000 Ada; with `:auto` it is within 1.1% of CUDA.jl 5.11 again, and 5.11's kernels are unchanged
+(p158, 20 December 2026). A fixed 64, 128 or 256 for every copy, or 0 for none (leaving it to ptxas,
+as before): TCCG TC9's tiles read runs of 32 bytes, and its best kernels took 4-7% longer with a
+forced 128-byte prefetch. Set it with [`set_prefetch_size!`](@ref), before any kernel is compiled;
+part of the kernel cache's key.
 """
-@inline prefetch_size() = 0
+@inline prefetch_size() = :auto
 
 const PREFETCH_SIZES = (0, 64, 128, 256, :auto)
 
