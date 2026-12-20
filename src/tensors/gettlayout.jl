@@ -177,15 +177,15 @@ copy_tile_crossing(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2,
                    tile_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
     copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
 
-# The L2 prefetch size of a block's asynchronous copies (Layout.prefetch_size; 20 December 2026):
-# 128 bytes when a block's tile of `block_size` reads runs of at least 128 contiguous bytes, from
-# the tile's first element: the modes of both dimensions in the order of their strides, as long as
+# The contiguous bytes a block's tile reads (Layout.contiguous_run_bytes, for the L2 prefetch of
+# its asynchronous copies; 20 December 2026), from the tile's first element: the modes of both
+# dimensions in the order of their strides, as long as
 # each continues the run (its stride is the run so far) and the tile spans every value of it but
 # the last one counted (a mode of `extent` values with divisor `div` in a dimension of which the
 # tile spans `n` indices: min(extent, n / div) values). TCCG TC2's A, its K mode contiguous and
 # BLOCK_K = 64: 128 bytes; its B, whose contiguous N mode (24) the tile spans whole, continued by
 # the K mode: one run over the tile. TC9's tiles, BLOCK_K = 16 along its contiguous K mode: 32
-# bytes (ptxas prefetches the former by itself, not the latter, where a forced prefetch cost 4-7%).
+# bytes.
 function contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
     modes = [(strides1[i], divT1[i], modT1[i], block_size[1]) for i in eachindex(modT1)]
     append!(modes, [(strides2[i], divT2[i], modT2[i], block_size[2]) for i in eachindex(modT2)])
@@ -199,13 +199,12 @@ function contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_si
     end
     return run
 end
-prefetch_for(T, run) = sizeof(T) * run >= 128 ? 128 : 0
-Layout.prefetch_size(::Type{<:GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
                      block_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
-    prefetch_for(T, contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size))
-Layout.prefetch_size(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
                      block_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
-    prefetch_for(T, contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size))
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
 
 # Mode fusion (opt-in, FUSE_MODES[]; 4 December 2026). A tensor's offset is the sum over the
 # modes of a GEMM dimension of `(G ÷ div) % extent * stride`. Two modes that are consecutive in
@@ -641,14 +640,14 @@ copy_tile_crossing(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1
     copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
 copy_tile_crossing(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size) where {T, L, bound1, bound2} =
     copy_tile_crossing(L, tile_size)
-Layout.prefetch_size(::Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
                      block_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
-    prefetch_for(T, contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size))
-Layout.prefetch_size(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
                      block_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
-    prefetch_for(T, contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size))
-Layout.prefetch_size(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, block_size) where {T, L, bound1, bound2} =
-    Layout.prefetch_size(L, block_size)
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, block_size) where {T, L, bound1, bound2} =
+    Layout.contiguous_run_bytes(L, block_size)
 
 # Partial K tiles (opt-in, see `createGETTLayout`'s `kmask`; the configs' EDGE = "partialk"):
 # K need not be a multiple of BLOCK_K either, so the tensors are not padded along K at all. Unlike
@@ -718,8 +717,8 @@ end
 
 copy_tile_crossing(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size) where {T, L, kdim, kbound} =
     copy_tile_crossing(L, tile_size)
-Layout.prefetch_size(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, block_size) where {T, L, kdim, kbound} =
-    Layout.prefetch_size(L, block_size)
+Layout.contiguous_run_bytes(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, block_size) where {T, L, kdim, kbound} =
+    Layout.contiguous_run_bytes(L, block_size)
 
 # The address arithmetic of the GETT layouts (see GETTLayoutLean):
 #   :default   the original layouts

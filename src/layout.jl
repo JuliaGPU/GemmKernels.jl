@@ -509,16 +509,27 @@ function can_copy_async(global_layout, shared_layout, thread_tile_size)
 end
 
 """
+    contiguous_run_bytes(global_layout, block_size)
+
+The bytes a block's tile of `block_size` (a tuple, in the layout's dimension order) reads
+contiguously from `global_layout`, from its first element; 0 where the layout does not know
+(layouts that know their strides implement it: the GETT layouts). Evaluated at compile time.
+"""
+contiguous_run_bytes(L, block_size) = 0
+contiguous_run_bytes(::Type{<:Padded{L, P}}, block_size) where {L, P} = contiguous_run_bytes(L, block_size)
+
+"""
     prefetch_size(global_layout, block_size)
 
-The L2 prefetch size (0 or 128 bytes) the asynchronous copies of a block's tile of
-`block_size` (a tuple, in the layout's dimension order) from `global_layout` should ask for, as
-`AsyncCopy.prefetch_size() == :auto` uses it: 128 where the tile reads runs of at least 128
-contiguous bytes, so that a prefetched line is used whole. Evaluated at compile time; layouts that
-know their strides implement it (the GETT layouts), the others suggest none.
+The L2 prefetch size (0 or 128 bytes) the asynchronous copies of a block's tile should ask for, as
+`AsyncCopy.prefetch_size() == :auto` uses it: 128 where the tile reads runs of at least
+`PREFETCH_MIN_RUN` (64) contiguous bytes, so that the rest of a prefetched line is read by the
+block's next tiles along K or by its neighbours, none for shorter runs. ptxas makes the same
+choice by itself where it can see the addresses (20 December 2026, p158): TCCG TC2's runs of 64
+and 128 bytes prefetched, TC9's of 32 bytes not (and a forced prefetch cost it 4-7%).
 """
-prefetch_size(L, block_size) = 0
-prefetch_size(::Type{<:Padded{L, P}}, block_size) where {L, P} = prefetch_size(L, block_size)
+const PREFETCH_MIN_RUN = 64
+prefetch_size(L, block_size) = contiguous_run_bytes(L, block_size) >= PREFETCH_MIN_RUN ? 128 : 0
 
 """
     copy_async!(global_layout, shared_layout, shared_workspace, global_workspace,
