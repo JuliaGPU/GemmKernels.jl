@@ -50,30 +50,43 @@ delete!(ENV, "GK_PROBLEMS")
 problems = Dict(p.name => p for p in generate_problems())
 suite = Dict(p.name => i for (i, p) in enumerate(generate_problems()))
 
+const SHAPE = (:BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :OP_M, :OP_N, :OP_K, :kernel_str)
+shape(c) = Tuple(getproperty(c, f) for f in SHAPE)
+# the winner's rank, its tile shape's first rank (any layout, swizzle, split-K, ...), the order's
+# length, and the winner's estimate over the order's best (how much slower the model thinks it is)
 function rank_of(name, winner, gpu)
     problem = problems[name]
     order = ModelOrder.ordered_candidates(name, collect(problem.extents);
         kernels = KERNEL_STRINGS, split_k_values = split_k_values(problem),
         indexing_values = INDEXING_VALUES, edge_values = EDGE_VALUES,
         permute_values = permute_values(problem), swizzles = SWIZZLES, op_shapes = OP_SHAPES,
-        gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
-    k = key(winner)
-    something(findfirst(c -> key(c) == k, order), 0), length(order)
+        gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing, with_estimates = true)
+    k = key(winner); sh = shape(winner)
+    r = something(findfirst(x -> key(x[2]) == k, order), 0)
+    rs = something(findfirst(x -> shape(x[2]) == sh, order), 0)
+    e = ModelOrder.score(winner; gpu, problem = ModelOrder.Problem(name, collect(problem.extents)))
+    r, rs, length(order), isempty(order) ? NaN : e / first(order)[1]
 end
+rankstr(r, n) = r == 0 ? ">$n" : string(r)
 
-@printf("%-5s %-28s %10s %10s  %s\n", "TC", "contraction", "rank Ada", "rank own", "winner")
-ra, ro = Int[], Int[]
+@printf("%-5s %-26s %9s %9s %6s %9s %9s %6s  %s\n", "TC", "contraction", "Ada rank", "shape", "est", "own rank", "shape", "est", "winner")
+ra, ro, sa, so = Int[], Int[], Int[], Int[]
 for r in sort(eachrow(best), by = r -> get(suite, r.name, 0))
-    a, na = rank_of(r.name, r, ada)
-    o, no = rank_of(r.name, r, measured)
-    push!(ra, a); push!(ro, o)
-    @printf("TC%-3d %-28s %10s %10s  %s %dx%dx%d %dx%d\n", get(suite, r.name, 0), first(r.name, 28),
-            a == 0 ? ">$na" : string(a), o == 0 ? ">$no" : string(o), r.kernel_str, r.BLOCK_M, r.BLOCK_N, r.BLOCK_K, r.WARPS_M, r.WARPS_N)
+    a, as, na, ea = rank_of(r.name, r, ada)
+    o, os, no, eo = rank_of(r.name, r, measured)
+    push!(ra, a); push!(ro, o); push!(sa, as); push!(so, os)
+    @printf("TC%-3d %-26s %9s %9s %6.2f %9s %9s %6.2f  %s %dx%dx%d %dx%d op %dx%dx%d\n", get(suite, r.name, 0), first(r.name, 26),
+            rankstr(a, na), rankstr(as, na), ea, rankstr(o, no), rankstr(os, no), eo,
+            r.kernel_str, r.BLOCK_M, r.BLOCK_N, r.BLOCK_K, r.WARPS_M, r.WARPS_N, r.OP_M, r.OP_N, r.OP_K)
     flush(stdout)
 end
+println("(rank: the winner's; shape: the first configuration of its tile shape and kernel; est: the model's estimate of the winner over its best)")
 both = [(a, o) for (a, o) in zip(ra, ro) if a > 0 && o > 0]
 gm(x) = exp(mean(log.(x)))
 println()
 @printf("over %d TCs ranked by both: geometric mean rank %.0f with Ada's throughputs, %.0f with this GPU's; earlier for %d TCs, later for %d\n",
         length(both), gm(first.(both)), gm(last.(both)), count(x -> x[2] < x[1], both), count(x -> x[2] > x[1], both))
-@printf("not in the first 200,000: %d with Ada's, %d with this GPU's\n", count(==(0), ra), count(==(0), ro))
+@printf("not in the first 200,000: %d with Ada's, %d with this GPU's; their tile shapes not: %d and %d\n", count(==(0), ra), count(==(0), ro), count(==(0), sa), count(==(0), so))
+bs = [(a, o) for (a, o) in zip(sa, so) if a > 0 && o > 0]
+isempty(bs) || @printf("the winners' tile shapes, over %d TCs ranked by both: geometric mean rank %.0f with Ada's throughputs, %.0f with this GPU's; earlier for %d TCs, later for %d\n",
+                       length(bs), gm(first.(bs)), gm(last.(bs)), count(x -> x[2] < x[1], bs), count(x -> x[2] > x[1], bs))
