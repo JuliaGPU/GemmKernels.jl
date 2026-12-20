@@ -271,14 +271,34 @@ const KERNEL_FACTOR_REV2 = Dict("singlestage" => 1.0, "pipelined" => 1.938, "pip
                                 "pipelined_async_2" => 1.788, "pipelined_async_3" => 1.788, "pipelined_async_4" => 1.788,
                                 "pipelined_async_db_2" => 2.370, "pipelined_async_db_3" => 2.370, "pipelined_async_db_4" => 2.370)
 const PARTIAL_FACTOR_REV2 = 0.868
-kernel_factor(k) = REVISION == 1 ? 1.0 : KERNEL_FACTOR_REV2[base_kernel(k)]
+# GK_MODEL_FACTORS=file (20 December 2026): these factors for another GPU, from a file of
+# `name = value` lines (a kernel as in KERNEL_FACTOR_REV2, or `partial`), as
+# tuning/calibrate-factors.jl writes them; kernels the file leaves out keep revision 2's factor.
+const MODEL_FACTORS = let f = get(ENV, "GK_MODEL_FACTORS", ""), d = copy(KERNEL_FACTOR_REV2), pf = PARTIAL_FACTOR_REV2
+    if !isempty(f)
+        for l in eachline(f)
+            m = match(r"^\s*([A-Za-z0-9_]+)\s*=\s*([0-9.eE+-]+)\s*$", l)
+            m === nothing && continue
+            v = parse(Float64, m[2])
+            v > 0 || error("GK_MODEL_FACTORS: $(m[1]) = $v in $f")
+            if m[1] == "partial"
+                pf = v
+            else
+                haskey(d, m[1]) || error("GK_MODEL_FACTORS: no kernel $(m[1]) (in $f)")
+                d[m[1]] = v
+            end
+        end
+    end
+    (; kernel = d, partial = pf)
+end
+kernel_factor(k) = REVISION == 1 ? 1.0 : MODEL_FACTORS.kernel[base_kernel(k)]
 
 # Revision 3: the estimate of registers per thread no longer rejects a structure (it rejected
 # TCCG TC28's two fastest structures, with 4 x 8 warps, which run fine); a structure over it
 # is estimated as if one block fits per SM, and 20% slower.
 const SOFT_REGISTER_FACTOR = 1.2
 register_soft(s, gpu) = registers(s) > 255 || registers(s) * 32 * s.WM * s.WN > gpu.regs_per_sm
-partial_factor(edge) = REVISION == 1 || edge == "pad" ? 1.0 : PARTIAL_FACTOR_REV2
+partial_factor(edge) = REVISION == 1 || edge == "pad" ? 1.0 : MODEL_FACTORS.partial
 # the multiples the tensors are padded to (as configs.jl's padding_multiples)
 edge_multiples(edge, BM, BN, BK) = edge == "partialk" ? (M = 1, N = 1, K = 1) :
                                    edge == "partial" ? (M = 1, N = 1, K = BK) : (M = BM, N = BN, K = BK)

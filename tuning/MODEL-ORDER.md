@@ -270,3 +270,48 @@ padding) instead of the estimate. The estimate remains where nothing was measure
 2. **GPU runs** (`tuning/compare-orders.sh`, `tuning/compare-orders.jl`): every held-out TC is
    tuned once per strategy with the same time budget, in alternating order, with the full,
    current search space; the measure is the best time found after a given time.
+
+## Calibration per GPU (20 December 2026)
+
+Revision 2's factors and the throughputs in `GPUInfo` (256 FP16 multiply-adds with FP32
+accumulation, 128 bytes from shared memory and 14 from the L2 per SM and cycle) were taken on
+the RTX 6000 Ada. On an A100 and an H100 the order misses most winners: of the 48 TCs of each
+GPU's first sweep (22 minutes per TC, phase 3; `hpc/gk-sweep.pbs`), phase 3's winner is among
+the model's first 200,000 configurations for 16 (A100) and 10 (H100), and its tile shape for 22
+and 13 (`tuning/model-rank.jl`). Nearly all the others are pipelined kernels with asynchronous
+copies, which the model estimates at 1.5-3.2 times its best. The sweeps found them through the
+random share of the order, refinement and seeding.
+
+1. **Throughputs, measured** (`tuning/gpu-throughputs.jl`, about a minute): per SM, on the SM's
+   own cycle counter (so independent of the clock the GPU runs at), with 2 blocks of 8 warps per
+   SM on all SMs at once: WMMA 16x16x16 FP16 -> FP32 on four independent accumulators;
+   conflict-free 32-bit shared-memory loads, eight per iteration; 16-byte L2 loads that bypass
+   the L1 (`ld.global.cg`) from a buffer that fits in the L2, two per iteration. The median over
+   the SMs, which agree within 2%:
+
+   | GPU | tensor | shared | L2 |
+   |---|---|---|---|
+   | (RTX 6000 Ada, the model's values) | 256 | 128 | 14 |
+   | A100-SXM4-80GB | 1,023 | 126 | 15.6 |
+   | H100 NVL | 1,353 | 126 | 17.4 |
+
+   The A100's 1,023 matches its theoretical 1,024 (312 TFLOPS / 108 SMs / 1.41 GHz / 2); the
+   H100's is about two thirds of its 2,048, the share `mma.sync` reaches (`wgmma` reaches the
+   rest). `GK_MODEL_THROUGHPUTS=tensor,shared,global` gives them to the model (unset: the Ada
+   values). Alone they do not bring the winners forward: on the A100 the winners' tile shapes
+   come later (geometric mean rank 116 against 58, over the 19 TCs ranked either way), on the
+   H100 about as late (1,177 against 1,113); the per-kernel factors dominate.
+2. **Factors, fitted per GPU** (`tuning/calibrate-factors.jl`): for every configuration a sweep on
+   that GPU timed in the design TCs (8-14, 19-30, as revision 3; the held-out TCs stay out) and
+   within 3 times its TC's fastest (`GK_CALIB_WITHIN`; the order matters near the top), the
+   model's estimate without the factors (with the GPU's own throughputs), and log(measured /
+   estimated time) = TC + kernel + edge, fitted by median polish (robust like revision 2's Huber
+   regression, but on the configurations near each TC's best rather than all). The kernel terms,
+   relative to singlestage, and the partial edge term become the factors, written to a file
+   that `GK_MODEL_FACTORS` reads (unset: revision 2's). Unlike revision 2's sweep, which tried a
+   uniform random sample, a sweep in the model's order samples the configurations the model
+   favours more densely; the fit per kernel stays unbiased as long as each kernel has enough
+   configurations near the top (the script reports how many).
+3. **Check** (`tuning/model-rank.jl`): the ranks of the sweep's winners in the full order with
+   the GPU's throughputs and factors, against those the sweep ran with; the held-out TCs show
+   whether the factors generalise.
