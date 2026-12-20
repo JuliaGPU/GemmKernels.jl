@@ -302,16 +302,31 @@ random share of the order, refinement and seeding.
    come later (geometric mean rank 116 against 58, over the 19 TCs ranked either way), on the
    H100 about as late (1,177 against 1,113); the per-kernel factors dominate.
 2. **Factors, fitted per GPU** (`tuning/calibrate-factors.jl`): for every configuration a sweep on
-   that GPU timed in the design TCs (8-14, 19-30, as revision 3; the held-out TCs stay out) and
-   within 3 times its TC's fastest (`GK_CALIB_WITHIN`; the order matters near the top), the
+   that GPU timed in the design TCs (8-14, 19-30, as revision 3; the held-out TCs stay out), the
    model's estimate without the factors (with the GPU's own throughputs), and log(measured /
-   estimated time) = TC + kernel + edge, fitted by median polish (robust like revision 2's Huber
-   regression, but on the configurations near each TC's best rather than all). The kernel terms,
-   relative to singlestage, and the partial edge term become the factors, written to a file
-   that `GK_MODEL_FACTORS` reads (unset: revision 2's). Unlike revision 2's sweep, which tried a
-   uniform random sample, a sweep in the model's order samples the configurations the model
-   favours more densely; the fit per kernel stays unbiased as long as each kernel has enough
-   configurations near the top (the script reports how many).
+   estimated time) = TC + kernel + edge, fitted by median polish (robust, like revision 2's Huber
+   regression). The kernel terms, relative to singlestage, and the partial edge term become the
+   factors, written to a file that `GK_MODEL_FACTORS` reads (unset: revision 2's).
+
+   *Which configurations.* Revision 2 fitted on a uniform random sample. A sweep in the model's
+   order times configurations for different reasons, recorded in its `source` column: the model's
+   order and its random share (chosen without knowing how anything like them ran), and refinement
+   and seeding (the neighbours and earlier winners of configurations that ran fast). The first
+   version fitted on all of them within 3 times each TC's fastest, and gave factors near 1 (A100:
+   0.95-1.14, H100: 1.02-1.20, against revision 2's 1.79-2.37), which made the order worse, not
+   better: the winners' tile shapes ranked at a geometric mean of about 30,000 instead of 116
+   (A100) and 14,000 instead of 1,177 (H100), and the winners themselves missed the first 200,000
+   for 38 and 41 of 48 TCs, design and held-out TCs alike. Both choices select on the outcome:
+   refinement adds the fast neighbours of fast configurations, and the cut at 3 times keeps only
+   the fast ones of each kernel. For the kernels whose configurations vary most, the asynchronous
+   ones, that leaves their best, which then look as fast as singlestage's typical configuration,
+   and the order puts thousands of their untimed (and mostly slow) configurations ahead of the
+   winners. So the fit now takes only the model's order and its random share
+   (`GK_CALIB_SOURCES=model,random`) and no cut on the time (`GK_CALIB_WITHIN`): a choice by the
+   model's estimate is a cut on the predictor, which leaves the fit unbiased. The script also
+   prints the first version's fit and the fit per source, and how widely each kernel's
+   configurations scatter around the fit: a factor per kernel can only rank well if that
+   scatter is small, and a wide one points at a property of the configuration the model lacks.
 3. **Check** (`tuning/model-rank.jl`): the ranks of the sweep's winners in the full order with
    the GPU's throughputs and factors, against those the sweep ran with; the held-out TCs show
    whether the factors generalise.
