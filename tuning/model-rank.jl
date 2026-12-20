@@ -45,6 +45,9 @@ ada = ModelOrder.GPUInfo(; (f => getfield(measured, f) for f in fieldnames(Model
 println("the GPU: $(CUDA.name(device())), $(measured.sms) SMs")
 println("Ada's throughputs:  $(ada.tensor_macs), $(ada.shared_bytes), $(ada.global_bytes)")
 println("this GPU's:         $(measured.tensor_macs), $(measured.shared_bytes), $(measured.global_bytes)")
+println("per-kernel factors: ", isempty(get(ENV, "GK_MODEL_FACTORS", "")) ? "revision 2's (the RTX 6000 Ada's)" : ENV["GK_MODEL_FACTORS"],
+        " (", join(("$k $(round(v; digits = 3))" for (k, v) in sort(collect(ModelOrder.MODEL_FACTORS.kernel))), ", "),
+        "; partial $(round(ModelOrder.MODEL_FACTORS.partial; digits = 3)))")
 println("kernels: $KERNEL_STRINGS; indexing: $INDEXING_VALUES; edge: $EDGE_VALUES")
 delete!(ENV, "GK_PROBLEMS")
 problems = Dict(p.name => p for p in generate_problems())
@@ -70,11 +73,11 @@ end
 rankstr(r, n) = r == 0 ? ">$n" : string(r)
 
 @printf("%-5s %-26s %9s %9s %6s %9s %9s %6s  %s\n", "TC", "contraction", "Ada rank", "shape", "est", "own rank", "shape", "est", "winner")
-ra, ro, sa, so = Int[], Int[], Int[], Int[]
+ra, ro, sa, so, tcn = Int[], Int[], Int[], Int[], Int[]
 for r in sort(eachrow(best), by = r -> get(suite, r.name, 0))
     a, as, na, ea = rank_of(r.name, r, ada)
     o, os, no, eo = rank_of(r.name, r, measured)
-    push!(ra, a); push!(ro, o); push!(sa, as); push!(so, os)
+    push!(ra, a); push!(ro, o); push!(sa, as); push!(so, os); push!(tcn, get(suite, r.name, 0))
     @printf("TC%-3d %-26s %9s %9s %6.2f %9s %9s %6.2f  %s %dx%dx%d %dx%d op %dx%dx%d\n", get(suite, r.name, 0), first(r.name, 26),
             rankstr(a, na), rankstr(as, na), ea, rankstr(o, no), rankstr(os, no), eo,
             r.kernel_str, r.BLOCK_M, r.BLOCK_N, r.BLOCK_K, r.WARPS_M, r.WARPS_N, r.OP_M, r.OP_N, r.OP_K)
@@ -90,3 +93,12 @@ println()
 bs = [(a, o) for (a, o) in zip(sa, so) if a > 0 && o > 0]
 isempty(bs) || @printf("the winners' tile shapes, over %d TCs ranked by both: geometric mean rank %.0f with Ada's throughputs, %.0f with this GPU's; earlier for %d TCs, later for %d\n",
                        length(bs), gm(first.(bs)), gm(last.(bs)), count(x -> x[2] < x[1], bs), count(x -> x[2] > x[1], bs))
+
+# the design TCs (8-14, 19-30, on which calibrate-factors.jl fits) and the held-out ones apart
+for (label, sel) in (("design TCs (8-14, 19-30)", t -> t in 8:14 || t in 19:30), ("held-out TCs", t -> !(t in 8:14 || t in 19:30)))
+    idx = findall(sel, tcn)
+    @printf("%s: winners not in the first 200,000: %d with Ada's throughputs, %d with this GPU's; tile shapes not: %d and %d",
+            label, count(i -> ra[i] == 0, idx), count(i -> ro[i] == 0, idx), count(i -> sa[i] == 0, idx), count(i -> so[i] == 0, idx))
+    b2 = [(sa[i], so[i]) for i in idx if sa[i] > 0 && so[i] > 0]
+    isempty(b2) ? println() : @printf("; tile shapes ranked by both (%d): geometric mean %.0f and %.0f\n", length(b2), gm(first.(b2)), gm(last.(b2)))
+end
