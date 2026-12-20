@@ -16,12 +16,74 @@ using CUDA
 using Core: LLVMPtr
 
 """
+    AsyncCopy.prefetch_size()
+
+The L2 prefetch size the copies ask for (`cp.async`'s `.L2::64B`, `.L2::128B` or `.L2::256B`
+qualifier): 64, 128 or 256 bytes, or 0 (the default) for none, as before, leaving it to ptxas.
+ptxas adds a 128-byte prefetch (LDGSTS.LTC128B) to some kernels' copies by itself, depending on
+how the PTX computes their addresses (20 December 2026, p158: TCCG TC2's best kernel lost it with
+the PTX of CUDA.jl 6.6's LLVM 23 back-end, and took 20% longer on an RTX 4070, 94% longer on an
+RTX 6000 Ada). Set it with [`set_prefetch_size!`](@ref), before any kernel is compiled; part of
+the kernel cache's key.
+"""
+@inline prefetch_size() = 0
+
+const PREFETCH_SIZES = (0, 64, 128, 256)
+
+"""
+    AsyncCopy.set_prefetch_size!(bytes)
+
+Sets [`prefetch_size`](@ref) to 0, 64, 128 or 256, by redefining it (so that kernels compiled
+afterwards use it as a constant).
+"""
+function set_prefetch_size!(bytes::Integer)
+    bytes in PREFETCH_SIZES || throw(ArgumentError("L2 prefetch size $bytes: not one of $PREFETCH_SIZES"))
+    prefetch_size() == bytes && return bytes
+    @eval AsyncCopy prefetch_size() = $(Int(bytes))
+    return bytes
+end
+
+# a copy with an L2 prefetch size, as inline PTX (LLVM's cp.async intrinsics have no such
+# qualifier): the shared address as PTX's 32-bit shared state space has it
+@inline shared_u32(p::LLVMPtr) = reinterpret(UInt, p) % UInt32
+@inline global_u64(p::LLVMPtr) = reinterpret(UInt64, p)
+@inline @generated function copy_hinted!(dst::UInt32, src::UInt64, ::Val{Bytes}, ::Val{Prefetch}) where {Bytes, Prefetch}
+    op = Bytes == 16 ? "cg" : "ca"
+    ir = """
+        define void @entry(i32 %d, i64 %s) #0 {
+          call void asm sideeffect "cp.async.$op.shared.global.L2::$(Prefetch)B [\$0], [\$1], $Bytes;", "r,l"(i32 %d, i64 %s)
+          ret void
+        }
+        attributes #0 = { alwaysinline }"""
+    :(Base.llvmcall(($ir, "entry"), Cvoid, Tuple{UInt32, UInt64}, dst, src))
+end
+@inline @generated function copy_zfill_hinted!(dst::UInt32, src::UInt64, ::Val{Bytes}, ::Val{Prefetch},
+                                       src_bytes::Int32) where {Bytes, Prefetch}
+    op = Bytes == 16 ? "cg" : "ca"
+    ir = """
+        define void @entry(i32 %d, i64 %s, i32 %n) #0 {
+          call void asm sideeffect "cp.async.$op.shared.global.L2::$(Prefetch)B [\$0], [\$1], $Bytes, \$2;", "r,l,r"(i32 %d, i64 %s, i32 %n)
+          ret void
+        }
+        attributes #0 = { alwaysinline }"""
+    :(Base.llvmcall(($ir, "entry"), Cvoid, Tuple{UInt32, UInt64, Int32}, dst, src, src_bytes))
+end
+
+"""
     AsyncCopy.copy!(dst, src, Val(bytes))
 
 Copy 4, 8 or 16 bytes from global memory at `src` to shared memory at `dst`, asynchronously.
 """
-@inline @generated function copy!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
-                                  ::Val{Bytes}) where {T, Bytes}
+@inline function copy!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global}, ::Val{Bytes}) where {T, Bytes}
+    if prefetch_size() == 0
+        copy_plain!(dst, src, Val(Bytes))
+    else
+        Bytes in (4, 8, 16) || error("cp.async can only copy 4, 8 or 16 bytes, not ", Bytes)
+        copy_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(prefetch_size()))
+    end
+end
+@inline @generated function copy_plain!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
+                                        ::Val{Bytes}) where {T, Bytes}
     Bytes in (4, 8, 16) || return :(error("cp.async can only copy 4, 8 or 16 bytes, not ", $Bytes))
     # .cg bypasses L1, which is preferable for streaming GEMM operands, but only exists for
     # 16-byte copies.
@@ -44,8 +106,17 @@ at `dst` with zeros (`cp.async`'s source size; 16 December 2026): with `src_byte
 read from global memory, so that a copy beyond a tensor's edge costs neither L2 nor DRAM traffic.
 `src` must still be a valid address.
 """
-@inline @generated function copy_zfill!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
-                                        ::Val{Bytes}, src_bytes) where {T, Bytes}
+@inline function copy_zfill!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
+                             ::Val{Bytes}, src_bytes) where {T, Bytes}
+    if prefetch_size() == 0
+        copy_zfill_plain!(dst, src, Val(Bytes), src_bytes)
+    else
+        Bytes in (4, 8, 16) || error("cp.async can only copy 4, 8 or 16 bytes, not ", Bytes)
+        copy_zfill_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(prefetch_size()), src_bytes % Int32)
+    end
+end
+@inline @generated function copy_zfill_plain!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
+                                              ::Val{Bytes}, src_bytes) where {T, Bytes}
     Bytes in (4, 8, 16) || return :(error("cp.async can only copy 4, 8 or 16 bytes, not ", $Bytes))
     intr = Bytes == 16 ? "llvm.nvvm.cp.async.cg.shared.global.16.s" :
                          "llvm.nvvm.cp.async.ca.shared.global.$Bytes.s"

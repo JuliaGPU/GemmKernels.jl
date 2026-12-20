@@ -185,7 +185,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         id = hash((Base.module_build_id(GemmKernels), pkgversion(CUDA), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
                    maxregs === nothing ? () : (:maxregs, maxregs),
-                   (:tile_loops, loop_mode)))
+                   (:tile_loops, loop_mode), (:prefetch, AsyncCopy.prefetch_size())))
         tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path
