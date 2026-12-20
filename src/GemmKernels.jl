@@ -33,4 +33,10 @@ include("matmul.jl")
 
 include("tensors/Tensors.jl")
 
+# The L2 prefetch size a global layout suggests for the asynchronous copies of a block's tile of
+# `block_size` (Layout.prefetch_size), as a compile-time constant for the kernels. Defined after
+# the layouts, the GETT layouts included: a generator only sees the methods defined before it.
+@generated layout_prefetch(::Type{L}, ::Val{block_size}) where {L, block_size} =
+    :(Val($(Layout.prefetch_size(L, block_size))))
+
 end

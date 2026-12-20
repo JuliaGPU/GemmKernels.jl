@@ -23,25 +23,32 @@ qualifier): 64, 128 or 256 bytes, or 0 (the default) for none, as before, leavin
 ptxas adds a 128-byte prefetch (LDGSTS.LTC128B) to some kernels' copies by itself, depending on
 how the PTX computes their addresses (20 December 2026, p158: TCCG TC2's best kernel lost it with
 the PTX of CUDA.jl 6.6's LLVM 23 back-end, and took 20% longer on an RTX 4070, 94% longer on an
-RTX 6000 Ada). Set it with [`set_prefetch_size!`](@ref), before any kernel is compiled; part of
-the kernel cache's key.
+RTX 6000 Ada). Or `:auto`: per operand, as its layout suggests (`Layout.prefetch_size`: 128 bytes
+where a block's tile of the operand reads runs of at least 128 contiguous bytes, as ptxas decides
+when it can see the addresses; none otherwise, where a prefetched line would be partly unused:
+TCCG TC9's tiles read runs of 32 bytes, and its best kernels took 4-7% longer with a forced
+128-byte prefetch). Set it with [`set_prefetch_size!`](@ref), before any kernel is compiled; part
+of the kernel cache's key.
 """
 @inline prefetch_size() = 0
 
-const PREFETCH_SIZES = (0, 64, 128, 256)
+const PREFETCH_SIZES = (0, 64, 128, 256, :auto)
 
 """
     AsyncCopy.set_prefetch_size!(bytes)
 
-Sets [`prefetch_size`](@ref) to 0, 64, 128 or 256, by redefining it (so that kernels compiled
-afterwards use it as a constant).
+Sets [`prefetch_size`](@ref) to 0, 64, 128, 256 or `:auto`, by redefining it (so that kernels
+compiled afterwards use it as a constant).
 """
-function set_prefetch_size!(bytes::Integer)
+function set_prefetch_size!(bytes::Union{Integer, Symbol})
     bytes in PREFETCH_SIZES || throw(ArgumentError("L2 prefetch size $bytes: not one of $PREFETCH_SIZES"))
-    prefetch_size() == bytes && return bytes
-    @eval AsyncCopy prefetch_size() = $(Int(bytes))
+    prefetch_size() === bytes && return bytes
+    @eval AsyncCopy prefetch_size() = $(QuoteNode(bytes isa Integer ? Int(bytes) : bytes))
     return bytes
 end
+
+# the prefetch size of a copy: the setting, or with :auto the one its layout suggests
+@inline effective_prefetch(suggested) = prefetch_size() === :auto ? suggested : prefetch_size()
 
 # a copy with an L2 prefetch size, as inline PTX (LLVM's cp.async intrinsics have no such
 # qualifier): the shared address as PTX's 32-bit shared state space has it
@@ -70,16 +77,18 @@ end
 end
 
 """
-    AsyncCopy.copy!(dst, src, Val(bytes))
+    AsyncCopy.copy!(dst, src, Val(bytes)[, Val(prefetch)])
 
-Copy 4, 8 or 16 bytes from global memory at `src` to shared memory at `dst`, asynchronously.
+Copy 4, 8 or 16 bytes from global memory at `src` to shared memory at `dst`, asynchronously;
+`prefetch`: the L2 prefetch size the layout suggests (used with `prefetch_size() == :auto`).
 """
-@inline function copy!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global}, ::Val{Bytes}) where {T, Bytes}
-    if prefetch_size() == 0
+@inline function copy!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global}, ::Val{Bytes},
+                       ::Val{Suggested} = Val(0)) where {T, Bytes, Suggested}
+    if effective_prefetch(Suggested) == 0
         copy_plain!(dst, src, Val(Bytes))
     else
         Bytes in (4, 8, 16) || error("cp.async can only copy 4, 8 or 16 bytes, not ", Bytes)
-        copy_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(prefetch_size()))
+        copy_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(effective_prefetch(Suggested)))
     end
 end
 @inline @generated function copy_plain!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
@@ -107,12 +116,12 @@ read from global memory, so that a copy beyond a tensor's edge costs neither L2 
 `src` must still be a valid address.
 """
 @inline function copy_zfill!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
-                             ::Val{Bytes}, src_bytes) where {T, Bytes}
-    if prefetch_size() == 0
+                             ::Val{Bytes}, src_bytes, ::Val{Suggested} = Val(0)) where {T, Bytes, Suggested}
+    if effective_prefetch(Suggested) == 0
         copy_zfill_plain!(dst, src, Val(Bytes), src_bytes)
     else
         Bytes in (4, 8, 16) || error("cp.async can only copy 4, 8 or 16 bytes, not ", Bytes)
-        copy_zfill_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(prefetch_size()), src_bytes % Int32)
+        copy_zfill_hinted!(shared_u32(dst), global_u64(src), Val(Bytes), Val(effective_prefetch(Suggested)), src_bytes % Int32)
     end
 end
 @inline @generated function copy_zfill_plain!(dst::LLVMPtr{T, AS.Shared}, src::LLVMPtr{T, AS.Global},
