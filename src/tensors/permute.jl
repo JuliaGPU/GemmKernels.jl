@@ -302,6 +302,79 @@ function permute_rows_kernel(dst, src, ext::NTuple{N,Int32}, sstride::NTuple{N,I
     return
 end
 
+# The first case in words of WS bytes (16, 8 or 4) instead of elements (21 December 2026): when
+# a row of mode 1 is a whole number of words (and both tensors so aligned), a thread copies a
+# word at a time, and a warp copies 32 ÷ W rows of W words at once (W ≤ 32: lane k ÷ W ... of
+# rows r, r + 1, ...; each row's offset in dst worked out by one lane and shared through shared
+# memory), or loops over a longer row 32 words at a time. permute_rows_kernel copies one
+# element per thread and a row per warp: for rows of 72 FP16 elements (144 bytes; the
+# permutations of TCCG TC20-30 that keep src's stride-1 mode first, as the H100's GEMM with
+# MN-major operands takes them), 2-byte accesses with 32 - 8 lanes idle in every third step:
+# 164 us for the two operands of TC20 on an H100 NVL, against 93 for cuTENSOR's and 71 for a
+# plain copy (hopper-ttgt job 43140108).
+function permute_rows_vec_kernel(dstp::Core.LLVMPtr{V,1}, srcp::Core.LLVMPtr{V,1}, ext::NTuple{N,Int32},
+                                 sstride::NTuple{N,Int32}, dstride::NTuple{N,Int32}, rows::Int32,
+                                 W::Int32, epw::Int32) where {V,N}
+    lane = threadIdx().x - 1I32           # 0:31
+    wy = threadIdx().y                    # 1:PERMUTE_ROWS
+    warp = (blockIdx().x - 1I32) * Int32(PERMUTE_ROWS) + wy - 1I32
+    nwarps = gridDim().x * Int32(PERMUTE_ROWS)
+    skip1 = ntuple(i -> i == 1, Val(N))
+    if W <= 32I32
+        offs = CuStaticSharedArray(Int32, (32, PERMUTE_ROWS))
+        R = 32I32 ÷ W                     # rows per warp and step
+        k = lane ÷ W
+        w = lane - k * W
+        r = warp * R
+        while r < rows                    # (the same for the whole warp)
+            if lane < R && r + lane < rows
+                _, o = permute_base_masked(r + lane, ext, sstride, dstride, skip1)
+                @inbounds offs[lane + 1I32, wy] = o ÷ epw
+            end
+            sync_warp()
+            row = r + k
+            if k < R && row < rows
+                x = unsafe_load(srcp, row * W + w + 1I32, Val(sizeof(V)))
+                unsafe_store!(dstp, x, @inbounds(offs[k + 1I32, wy]) + w + 1I32, Val(sizeof(V)))
+            end
+            sync_warp()
+            r += nwarps * R
+        end
+    else
+        r = warp
+        while r < rows
+            _, o = permute_base_masked(r, ext, sstride, dstride, skip1)
+            dw = o ÷ epw
+            w = lane
+            while w < W
+                x = unsafe_load(srcp, r * W + w + 1I32, Val(sizeof(V)))
+                unsafe_store!(dstp, x, dw + w + 1I32, Val(sizeof(V)))
+                w += 32I32
+            end
+            r += nwarps
+        end
+    end
+    return
+end
+
+# the word size (bytes) permute_rows_vec_kernel can use for rows of e1 elements, or 0
+function permute_word_bytes(dst, src, e1)
+    bytes = e1 * sizeof(eltype(src))
+    a = try
+        gcd(reinterpret(UInt, pointer(src)) % 16, reinterpret(UInt, pointer(dst)) % 16, 16)
+    catch
+        return 0
+    end
+    a = a == 0 ? 16 : a
+    for ws in (16, 8, 4)
+        ws <= a && bytes % ws == 0 && return ws
+    end
+    return 0
+end
+const PERMUTE_WORD_TYPES = Dict(16 => NTuple{4,VecElement{UInt32}}, 8 => NTuple{2,VecElement{UInt32}}, 4 => UInt32)
+# (off: permute_rows_kernel as before; GemmKernels.Tensors.PERMUTE_ROWS_VECTOR[] = false)
+const PERMUTE_ROWS_VECTOR = Ref(true)
+
 # the permutation with modes merged that stay next to each other, in the same order, in dst:
 # the merged extents in src order, and the merged permutation
 function merge_permuted_modes(ext::NTuple{N,Int}, perm::NTuple{N,Int}) where N
@@ -456,6 +529,17 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
     if q == 1
         dry && return nothing
         rows = prod(mext[2:end]; init = 1)
+        ws = PERMUTE_ROWS_VECTOR[] ? permute_word_bytes(dst, src, mext[1]) : 0
+        if ws > 0
+            V = PERMUTE_WORD_TYPES[ws]
+            W = mext[1] * sizeof(T) ÷ ws
+            units = W <= 32 ? cld(rows, 32 ÷ W) : rows        # warp steps
+            blocks = clamp(cld(units, PERMUTE_ROWS), 1, 65535)
+            @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_rows_vec_kernel(
+                reinterpret(CuPtr{V}, pointer(dst)), reinterpret(CuPtr{V}, pointer(src)),
+                ext32, sstride32, dstride32, Int32(rows), Int32(W), Int32(ws ÷ sizeof(T)))
+            return dst
+        end
         per_block = PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP
         segments = cld(mext[1], PERMUTE_SEGMENT)
         segments <= 65535 || return permutedims!(dst, src, perm)
