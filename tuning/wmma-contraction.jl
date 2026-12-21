@@ -1043,6 +1043,13 @@ GemmKernels.Layout.set_direct_pointers!(DIRECT_POINTERS_MODE === :tunable ? DIRE
 direct_of(row) = hasproperty(row, :DIRECT) && !ismissing(row.DIRECT) && !isempty(row.DIRECT) ? String(row.DIRECT) : DIRECT_POINTERS_SWEEP
 # the direct pointers a configuration's kernels get (only the lean layouts have them)
 effective_direct(row) = DIRECT_POINTERS_MODE === :tunable ? direct_of(row) : string(DIRECT_POINTERS_MODE)
+# A limit on a kernel's local memory per thread (21 December 2026; GemmKernels.LOCAL_MEMORY_LIMIT):
+# a kernel above it is refused when it is linked (config_error_during_measure), before it runs.
+# GK_LOCAL_MEMORY_LIMIT, in bytes; default 2048; "none": no limit.
+let v = get(ENV, "GK_LOCAL_MEMORY_LIMIT", "2048")
+    isdefined(GemmKernels, :LOCAL_MEMORY_LIMIT) && (GemmKernels.LOCAL_MEMORY_LIMIT[] = v == "none" ? nothing : parse(Int, v))
+end
+
 # A register limit per configuration (12 December 2026; GemmKernels.MAXREGS, ptxas's maxrregcount):
 # GK_MAXREGS_TUNE, a list of limits (e.g. 128) phase 3 times every candidate with as well as
 # without one, keeping the fastest (MAXREGS; tune.jl's phase3_maxregs); default none. A limit

@@ -11,6 +11,16 @@ const KERNEL_CACHE_DIR = Ref{Union{Nothing,String}}(nothing)
 # (ptxas's maxrregcount), or nothing: ptxas's own choice. An experiment: the tuner's best kernel for TCCG TC12 on the RTX 4070
 # (512 threads, so up to 128 registers) came out with 64 and spilled 16 bytes (3 December 2026).
 const MAXREGS = Ref{Union{Nothing,Int}}(nothing)
+# A limit on the local memory per thread of a GEMM kernel (bytes), or nothing: none. A kernel
+# above it is refused when it is linked, with a ConfigError, before it runs. With few warps per
+# tile (TCCG TC19: 256 x 32 tiles, 2 warps, 32 x 8 x 16 WMMA), the fragment loops can be more than
+# LLVM unrolls by default (its pragma unroll threshold): they stay loops, the fragments go to
+# local memory (32 registers and 6-7 KB of local memory per thread, 100-500 times as slow as with
+# 4 warps on the A100) and on the RTX 2080 Ti such a kernel made an illegal memory access (p165,
+# 21 December 2026). Kernels that spill only a little keep well under 1 KB. The tuner sets 2048
+# (GK_LOCAL_MEMORY_LIMIT, wmma-contraction.jl). Raising LLVM's threshold
+# (JULIA_LLVM_ARGS=-pragma-unroll-threshold=262144) unrolls such loops (255 registers, 1-1.5 KB).
+const LOCAL_MEMORY_LIMIT = Ref{Union{Nothing,Int}}(nothing)
 # the cache file of the kernel planned last (the tuner keeps those of its best configurations)
 const LAST_KERNEL_CACHE_PATH = Ref{String}("")
 
@@ -331,6 +341,10 @@ function matmul(plan::MatmulPlan, a, b, c, d)
             plan.shmem
 
         plan.threads ≤ CUDA.maxthreads(hostkernel) || throw(ConfigError("Requested too many threads for this kernel: This kernel can be launched using at most $(CUDA.maxthreads(hostkernel)) threads, while this configuration required $(plan.threads)"))
+        if LOCAL_MEMORY_LIMIT[] !== nothing
+            local_bytes = attributes(hostkernel.fun)[CUDA_INTERNALS.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]
+            local_bytes ≤ LOCAL_MEMORY_LIMIT[] || throw(ConfigError("The kernel needs $local_bytes bytes of local memory per thread, more than the limit of $(LOCAL_MEMORY_LIMIT[]) (GemmKernels.LOCAL_MEMORY_LIMIT): its fragments do not stay in registers"))
+        end
 
         plan.linked = hostkernel
     end
