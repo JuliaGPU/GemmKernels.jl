@@ -3103,6 +3103,12 @@ function main()
                                     break
                                 end
                             end
+                            # (no worker for this slot: it stops for this problem, and the configuration
+                            # stays pending, instead of going to no worker and counting as crashed)
+                            if worker === nothing
+                                config.status = "pending"
+                                break
+                            end
 
                             wait_t1 = time(); note_time(compilation_times_master, :wait_for_worker_startup, wait_t1 - wait_t0); wait_t0 = wait_t1
                             # (starting a worker takes a while: the problem's time may be up now)
