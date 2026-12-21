@@ -509,21 +509,46 @@ function can_copy_async(global_layout, shared_layout, thread_tile_size)
 end
 
 """
+    contiguous_run_bytes(global_layout, block_size)
+
+The bytes a block's tile of `block_size` (a tuple, in the layout's dimension order) reads
+contiguously from `global_layout`, from its first element; 0 where the layout does not know
+(layouts that know their strides implement it: the GETT layouts). Evaluated at compile time.
+"""
+contiguous_run_bytes(L, block_size) = 0
+contiguous_run_bytes(::Type{<:Padded{L, P}}, block_size) where {L, P} = contiguous_run_bytes(L, block_size)
+
+"""
+    prefetch_size(global_layout, block_size)
+
+The L2 prefetch size (0 or 128 bytes) the asynchronous copies of a block's tile should ask for, as
+`AsyncCopy.prefetch_size() == :auto` uses it: 128 where the tile reads runs of at least
+`PREFETCH_MIN_RUN` (64) contiguous bytes, so that the rest of a prefetched line is read by the
+block's next tiles along K or by its neighbours, none for shorter runs. ptxas makes the same
+choice by itself where it can see the addresses (20 December 2026, p158): TCCG TC2's runs of 64
+and 128 bytes prefetched, TC9's of 32 bytes not (and a forced prefetch cost it 4-7%).
+"""
+const PREFETCH_MIN_RUN = 64
+prefetch_size(L, block_size) = contiguous_run_bytes(L, block_size) >= PREFETCH_MIN_RUN ? 128 : 0
+
+"""
     copy_async!(global_layout, shared_layout, shared_workspace, global_workspace,
-                shared_tile, global_tile)
+                shared_tile, global_tile[, Val(prefetch)])
 
 Asynchronously copy `global_tile` of `global_workspace` to `shared_tile` of
 `shared_workspace`. Requires `can_copy_async(...)` to hold, and a later
-`AsyncCopy.wait`/`AsyncCopy.wait_all` and a barrier before the data is read.
+`AsyncCopy.wait`/`AsyncCopy.wait_all` and a barrier before the data is read. `prefetch`: the L2
+prefetch size the layout suggests (see `prefetch_size`).
 """
 @inline Base.@propagate_inbounds function copy_async!(global_layout, shared_layout,
                                                       shared_workspace, global_workspace,
-                                                      shared_tile::Tile{size}, global_tile::Tile) where {size}
+                                                      shared_tile::Tile{size}, global_tile::Tile,
+                                                      prefetch::Val = Val(0)) where {size}
     T = eltype(global_layout)
     Bytes = sizeof(T) * size[1] * size[2]
     dst = tile_pointer(shared_layout, shared_workspace, shared_tile)
     src = tile_pointer(global_layout, global_workspace, global_tile)
-    AsyncCopy.copy!(dst, src, Val(Bytes))
+    AsyncCopy.copy!(dst, src, Val(Bytes), prefetch)
 end
 
 """
@@ -535,12 +560,13 @@ As `copy_async!`, but where `inside` is false read nothing and store zeros (cp.a
 """
 @inline Base.@propagate_inbounds function copy_async_if!(global_layout, shared_layout,
                                                          shared_workspace, global_workspace,
-                                                         shared_tile::Tile{size}, global_tile::Tile, inside::Bool) where {size}
+                                                         shared_tile::Tile{size}, global_tile::Tile, inside::Bool,
+                                                         prefetch::Val = Val(0)) where {size}
     T = eltype(global_layout)
     Bytes = sizeof(T) * size[1] * size[2]
     dst = tile_pointer(shared_layout, shared_workspace, shared_tile)
     src = tile_pointer(global_layout, global_workspace, global_tile)
-    AsyncCopy.copy_zfill!(dst, src, Val(Bytes), ifelse(inside, Int32(Bytes), Int32(0)))
+    AsyncCopy.copy_zfill!(dst, src, Val(Bytes), ifelse(inside, Int32(Bytes), Int32(0)), prefetch)
 end
 
 

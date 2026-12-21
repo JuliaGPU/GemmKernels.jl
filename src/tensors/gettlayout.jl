@@ -177,6 +177,35 @@ copy_tile_crossing(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2,
                    tile_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
     copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
 
+# The contiguous bytes a block's tile reads (Layout.contiguous_run_bytes, for the L2 prefetch of
+# its asynchronous copies; 20 December 2026), from the tile's first element: the modes of both
+# dimensions in the order of their strides, as long as
+# each continues the run (its stride is the run so far) and the tile spans every value of it but
+# the last one counted (a mode of `extent` values with divisor `div` in a dimension of which the
+# tile spans `n` indices: min(extent, n / div) values). TCCG TC2's A, its K mode contiguous and
+# BLOCK_K = 64: 128 bytes; its B, whose contiguous N mode (24) the tile spans whole, continued by
+# the K mode: one run over the tile. TC9's tiles, BLOCK_K = 16 along its contiguous K mode: 32
+# bytes.
+function contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+    modes = [(strides1[i], divT1[i], modT1[i], block_size[1]) for i in eachindex(modT1)]
+    append!(modes, [(strides2[i], divT2[i], modT2[i], block_size[2]) for i in eachindex(modT2)])
+    sort!(modes; by = first)
+    run = 1
+    for (stride, div, extent, n) in modes
+        stride == run || break
+        spanned = div >= n ? 1 : min(extent, n ÷ div)
+        run *= spanned
+        spanned == extent || break
+    end
+    return run
+end
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutColMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+                     block_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutRowMajor{T, divT1, modT1, strides1, divT2, modT2, strides2}},
+                     block_size) where {T, divT1, modT1, strides1, divT2, modT2, strides2} =
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+
 # Mode fusion (opt-in, FUSE_MODES[]; 4 December 2026). A tensor's offset is the sum over the
 # modes of a GEMM dimension of `(G ÷ div) % extent * stride`. Two modes that are consecutive in
 # the GEMM dimension's order and also adjacent, in that order, in this tensor (the second's
@@ -589,16 +618,17 @@ Layout.contiguous_tiles(::Type{GETTLayoutMasked{T, L, bound1, bound2}}) where {T
 
 Base.@propagate_inbounds @inline function Layout.copy_async!(
         M::Type{GETTLayoutMasked{T, L, bound1, bound2}}, shared_layout,
-        shared_workspace, global_workspace, shared_tile::Tile, global_tile::Tile
+        shared_workspace, global_workspace, shared_tile::Tile, global_tile::Tile,
+        prefetch::Val = Val(0)
     ) where {T, L, bound1, bound2}
     copy_async_masked!(L, shared_layout, shared_workspace, global_workspace, shared_tile,
-                       clamp_tile(M, global_tile), in_bounds(M, global_tile))
+                       clamp_tile(M, global_tile), in_bounds(M, global_tile), prefetch)
 end
 # (the wrapped GETT layouts copy through Layout.copy_async!'s generic method, so with
 # Layout.copy_async_if!; a layout with a copy_async! of its own would need a method here)
 @inline Base.@propagate_inbounds copy_async_masked!(L, shared_layout, shared_workspace, global_workspace,
-                                                    shared_tile, global_tile, inside) =
-    Layout.copy_async_if!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile, inside)
+                                                    shared_tile, global_tile, inside, prefetch::Val = Val(0)) =
+    Layout.copy_async_if!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile, inside, prefetch)
 
 # copies across mode boundaries (see copy_tile_crossing): the lean layouts have the same
 # constants, and the masked ones copy like the layouts they wrap
@@ -610,6 +640,14 @@ copy_tile_crossing(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1
     copy_tile_crossing(modT1, strides1, modT2, strides2, tile_size)
 copy_tile_crossing(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, tile_size) where {T, L, bound1, bound2} =
     copy_tile_crossing(L, tile_size)
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutLeanColMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                     block_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{<:GETTLayoutLeanRowMajor{T, IT, divT1, modT1, strides1, divT2, modT2, strides2}},
+                     block_size) where {T, IT, divT1, modT1, strides1, divT2, modT2, strides2} =
+    sizeof(T) * contiguous_run(divT1, modT1, strides1, divT2, modT2, strides2, block_size)
+Layout.contiguous_run_bytes(::Type{GETTLayoutMasked{T, L, bound1, bound2}}, block_size) where {T, L, bound1, bound2} =
+    Layout.contiguous_run_bytes(L, block_size)
 
 # Partial K tiles (opt-in, see `createGETTLayout`'s `kmask`; the configs' EDGE = "partialk"):
 # K need not be a multiple of BLOCK_K either, so the tensors are not padded along K at all. Unlike
@@ -665,10 +703,11 @@ Layout.contiguous_tiles(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}) where {T,
 # only after the barrier that follows the copies' wait, as the copies' results are)
 Base.@propagate_inbounds @inline function Layout.copy_async!(
         M::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, shared_layout,
-        shared_workspace, global_workspace, shared_tile::Tile{size}, global_tile::Tile
+        shared_workspace, global_workspace, shared_tile::Tile{size}, global_tile::Tile,
+        prefetch::Val = Val(0)
     ) where {T, L, kdim, kbound, size}
     if in_k(M, global_tile)
-        Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile)
+        Layout.copy_async!(L, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile, prefetch)
     else
         Layout.store!(shared_layout, shared_workspace,
                       ntuple(_ -> VecElement(zero(T)), Val(size[1] * size[2])), shared_tile)
@@ -678,6 +717,8 @@ end
 
 copy_tile_crossing(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, tile_size) where {T, L, kdim, kbound} =
     copy_tile_crossing(L, tile_size)
+Layout.contiguous_run_bytes(::Type{GETTLayoutKMasked{T, L, kdim, kbound}}, block_size) where {T, L, kdim, kbound} =
+    Layout.contiguous_run_bytes(L, block_size)
 
 # The address arithmetic of the GETT layouts (see GETTLayoutLean):
 #   :default   the original layouts

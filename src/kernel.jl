@@ -1066,12 +1066,16 @@ struct MatmulPipelinedAsync{Stages, DoubleBuffer} end
     Layout.can_copy_async(global_layout, shared_layout, thread_tile_size) &&
     GemmKernels.is_identity_transform(transform)
 
+# (`prefetch`: the L2 prefetch size the global layout suggests for the block's tile, see
+# Layout.prefetch_size, which AsyncCopy.prefetch_size() == :auto uses)
 @inline Base.@propagate_inbounds copy_operand!(::Val{true}, global_layout, shared_layout, shared_workspace,
-                                               global_workspace, transform, shared_tile, global_tile) =
-    Layout.copy_async!(global_layout, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile)
+                                               global_workspace, transform, shared_tile, global_tile,
+                                               prefetch::Val = Val(0)) =
+    Layout.copy_async!(global_layout, shared_layout, shared_workspace, global_workspace, shared_tile, global_tile, prefetch)
 
 @inline Base.@propagate_inbounds function copy_operand!(::Val{false}, global_layout, shared_layout, shared_workspace,
-                                                        global_workspace, transform, shared_tile, global_tile)
+                                                        global_workspace, transform, shared_tile, global_tile,
+                                                        prefetch::Val = Val(0))
     x = Layout.load(global_layout, global_workspace, global_tile)
     x = transform(x, shared_tile)
     Layout.store!(shared_layout, shared_workspace, x, shared_tile)
@@ -1170,7 +1174,8 @@ end
             @tileloop conf for thread_tile = parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major)
                 @inbounds copy_operand!(Val(copies_async(conf.global_a_layout, conf.shared_a_layout, conf.mem_a_thread, transf_gl2sh_a)),
                                         conf.global_a_layout, conf.shared_a_layout, shmem_a_stage, a, transf_gl2sh_a,
-                                        thread_tile, translate_base(thread_tile, (M = block_i, K = block_k)))
+                                        thread_tile, translate_base(thread_tile, (M = block_i, K = block_k)),
+                                        GemmKernels.layout_prefetch(conf.global_a_layout, Val((block_tile.size.M, block_tile.size.K))))
             end
         end
 
@@ -1178,7 +1183,8 @@ end
             @tileloop conf for thread_tile = parallelise(warp_tile, Tile(conf.mem_b_thread), laneId, 32, conf.is_b_col_major)
                 @inbounds copy_operand!(Val(copies_async(conf.global_b_layout, conf.shared_b_layout, conf.mem_b_thread, transf_gl2sh_b)),
                                         conf.global_b_layout, conf.shared_b_layout, shmem_b_stage, b, transf_gl2sh_b,
-                                        thread_tile, translate_base(thread_tile, (K = block_k, N = block_j)))
+                                        thread_tile, translate_base(thread_tile, (K = block_k, N = block_j)),
+                                        GemmKernels.layout_prefetch(conf.global_b_layout, Val((block_tile.size.K, block_tile.size.N))))
             end
         end
     end
@@ -1391,7 +1397,8 @@ end
             @tileloop conf for thread_tile = parallelise(warp_tile, Tile(conf.mem_a_thread), laneId, 32, conf.is_a_col_major)
                 @inbounds copy_operand!(Val(copies_async(conf.global_a_layout, conf.shared_a_layout, conf.mem_a_thread, transf_gl2sh_a)),
                                         conf.global_a_layout, conf.shared_a_layout, shmem_a_stage, a, transf_gl2sh_a,
-                                        thread_tile, translate_base(thread_tile, (M = block_i, K = block_k)))
+                                        thread_tile, translate_base(thread_tile, (M = block_i, K = block_k)),
+                                        GemmKernels.layout_prefetch(conf.global_a_layout, Val((block_tile.size.M, block_tile.size.K))))
             end
         end
 
@@ -1399,7 +1406,8 @@ end
             @tileloop conf for thread_tile = parallelise(warp_tile, Tile(conf.mem_b_thread), laneId, 32, conf.is_b_col_major)
                 @inbounds copy_operand!(Val(copies_async(conf.global_b_layout, conf.shared_b_layout, conf.mem_b_thread, transf_gl2sh_b)),
                                         conf.global_b_layout, conf.shared_b_layout, shmem_b_stage, b, transf_gl2sh_b,
-                                        thread_tile, translate_base(thread_tile, (K = block_k, N = block_j)))
+                                        thread_tile, translate_base(thread_tile, (K = block_k, N = block_j)),
+                                        GemmKernels.layout_prefetch(conf.global_b_layout, Val((block_tile.size.K, block_tile.size.N))))
             end
         end
     end
