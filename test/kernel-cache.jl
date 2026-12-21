@@ -5,6 +5,8 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
 
 ################################################################################
 
+code(compiled) = (compiled.image, compiled.entry)
+
 @testset "Kernel cache" begin
     # plan_matmul caches compiled kernels on disk. The three kernels for the same
     # configuration generate different code, so each must get its own cache entry;
@@ -17,14 +19,16 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
         compiled = map(kernels) do kernel
             (; config) = prepare(problem; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64, WARPS_M = 2, WARPS_N = 2,
                                           OP_M = 16, OP_N = 16, OP_K = 16, zero_c = true, kernel)
-            GemmKernels.plan_matmul(config, a, b, c, d; kernel).compiled
+            # (the kernel's code and name: with CUDA.jl 6 the compiled kernel also holds its
+            # relocations, which `==` compares by identity)
+            code(GemmKernels.plan_matmul(config, a, b, c, d; kernel).compiled)
         end
         @test allunique(compiled)
 
         # planning the same kernel again reuses its entry
         (; config) = prepare(problem; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 64, WARPS_M = 2, WARPS_N = 2,
                                       OP_M = 16, OP_N = 16, OP_K = 16, zero_c = true, kernel = kernels[1])
-        @test GemmKernels.plan_matmul(config, a, b, c, d; kernel = kernels[1]).compiled == compiled[1]
+        @test code(GemmKernels.plan_matmul(config, a, b, c, d; kernel = kernels[1]).compiled) == compiled[1]
     end
 
     # Every kernel carries its launch bounds (its maximum number of threads, and the register
