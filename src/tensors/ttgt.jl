@@ -1,0 +1,152 @@
+# ALGO_TTGT (transpose, transpose, GEMM, transpose; 21 December 2026): on Hopper GPUs, the
+# operands permuted (permute_tensor!) into matrices for GemmKernels.Hopper's GEMM kernel (TMA,
+# wgmma), which writes D straight into the contraction's layout through a table of offsets per
+# row and per column, so that D is never permuted. On an H100 NVL its GEMMs of TCCG TC20-30 ran at
+# 106-118% of cuTENSOR's whole contractions; with the permutations, the contractions at 84-98% of
+# cuTENSOR's own choice (and 3-23 times as fast as its GETT, whose GEMM is no Hopper kernel).
+#
+# The GEMM: rows from one operand, columns from the other, so that the columns run along D's
+# stride-1 mode (16-byte stores where its runs allow). Each operand is a matrix of its free modes
+# and the contracted ones, either K-major (K's modes first) or MN-major (its free modes first;
+# wgmma's transpose flags), as `layout` says:
+#   :keep    (the default) each operand keeps its stride-1 mode contiguous where it can: K-major
+#            with K's order starting with that mode if it is a contracted one, MN-major with that
+#            mode first if it is a free one (where the free modes' product is a multiple of 8, as
+#            TMA's 16-byte rows need). A permutation that keeps the stride-1 mode moves whole runs
+#            of it (permute_rows_vec_kernel) instead of transposing; where an operand already is
+#            such a matrix, none (TCCG TC12). The faster layout on 10 of TC12 and TC20-30 on the
+#            H100 (hopper-ttgt job 43140241), as fast on the 11th.
+#   :kmajor  both K-major, K's modes in A's order.
+# Restrictions (ArgumentError otherwise): FP16 A, B and D, β = 0, no unary operations, every mode
+# either free (in D and one operand) or contracted (in A and B, not in D), A and B dense, a GPU
+# where GemmKernels.Hopper.available().
+
+using GemmKernels: Hopper
+
+mutable struct TTGTPlan <: AbstractAlgorithmPlan
+    rows_from::Symbol           # :A or :B: the operand that gives the GEMM's rows
+    rowperm                     # the permutation of that operand's modes (permute_tensor!), or nothing
+    colperm
+    rowdims::Vector{Int}        # the permuted operands' extents
+    coldims::Vector{Int}
+    TA::Bool                    # the rows' operand MN-major (else K-major)
+    TB::Bool
+    K::Int
+    MR::Int
+    NR::Int
+    rowoff::Vector{Int32}       # D's offset of each row and column (host; on the device on first use)
+    coloff::Vector{Int32}
+    vec8::Bool                  # D's columns in runs of 8 contiguous elements (16-byte stores)
+    config::NamedTuple          # Hopper.plan_gemm's configuration
+    layout::Symbol
+    # (made on first use: no CUDA context needed to plan)
+    rowbuf
+    colbuf
+    devtables
+    gemm                        # the last Hopper.GemmPlan, for the operands' and D's addresses in `key`
+    key
+end
+
+function Base.show(io::IO, p::TTGTPlan)
+    print(io, "TTGTPlan($(p.layout): rows $(p.MR) from $(p.rows_from) ($(p.TA ? "MN" : "K")-major, ",
+          p.rowperm === nothing ? "not permuted" : "permuted $(p.rowperm)", "), columns $(p.NR) (",
+          p.TB ? "MN" : "K", "-major, ", p.colperm === nothing ? "not permuted" : "permuted $(p.colperm)",
+          "), K $(p.K); $(p.config))")
+end
+
+# a dense column-major descriptor
+is_dense(desc::TensorDescriptor) = desc.stride == cumprod([1; desc.extent[1:end-1]])
+
+function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, hopperConfig = (;))
+    layout in (:keep, :kmajor) || throw(ArgumentError("ALGO_TTGT: layout must be :keep or :kmajor, not :$layout"))
+    for (name, d) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
+        d.dataType == Float16 || throw(ArgumentError("ALGO_TTGT: $name is $(d.dataType), not Float16"))
+    end
+    for (name, d) in (("A", desc.descA), ("B", desc.descB), ("C", desc.descC), ("D", desc.descD))
+        d.unaryOp === identity || throw(ArgumentError("ALGO_TTGT: no unary operations ($name has $(d.unaryOp))"))
+    end
+    iszero(β) || throw(ArgumentError("ALGO_TTGT: β must be 0 (the GEMM kernel computes α ⋅ A ⋅ B)"))
+    is_dense(desc.descA) && is_dense(desc.descB) || throw(ArgumentError("ALGO_TTGT: A and B must be dense"))
+    modeA, modeB, modeD = collect(desc.modeA), collect(desc.modeB), collect(desc.modeD)
+    ext = Dict{eltype(modeA),Int}()
+    for (modes, d) in ((modeA, desc.descA), (modeB, desc.descB), (modeD, desc.descD)), (i, m) in enumerate(modes)
+        e = d.extent[i]
+        get!(ext, m, e) == e || throw(DimensionMismatch("ALGO_TTGT: mode $m has extents $(ext[m]) and $e"))
+    end
+    dstride = Dict(m => desc.descD.stride[i] for (i, m) in enumerate(modeD))
+    Mm = [m for m in modeD if m in modeA]
+    Nm = [m for m in modeD if m in modeB]
+    Km = [m for m in modeA if m in modeB]
+    isempty(intersect(Mm, Nm)) && isempty(intersect(Km, modeD)) ||
+        throw(ArgumentError("ALGO_TTGT: no batch modes (in A, B and D)"))
+    sort([Mm; Km]) == sort(modeA) && sort([Nm; Km]) == sort(modeB) ||
+        throw(ArgumentError("ALGO_TTGT: every mode of A and B must be free (in D) or contracted (in both)"))
+    sort([Mm; Nm]) == sort(modeD) || throw(ArgumentError("ALGO_TTGT: D's modes must be A's and B's free modes"))
+    E(modes) = prod((ext[m] for m in modes); init = 1)
+    # the columns run along D's stride-1 mode
+    d1 = modeD[argmin(desc.descD.stride)]
+    cols_from_A = d1 in Mm
+    rowfree, colfree = cols_from_A ? (Nm, Mm) : (Mm, Nm)
+    rowmodes, colmodes = cols_from_A ? (modeB, modeA) : (modeA, modeB)
+    K, MR, NR = E(Km), E(rowfree), E(colfree)
+    Kord, rmodes, cmodes, TA, TB = Km, rowfree, colfree, false, false
+    if layout == :keep
+        r1, c1 = rowmodes[1], colmodes[1]
+        Kord = r1 in Km ? [r1; filter(!=(r1), Km)] : c1 in Km ? [c1; filter(!=(c1), Km)] : Km
+        TA = !(r1 in Km) && MR % 8 == 0
+        TA && (rmodes = [r1; filter(!=(r1), rowfree)])
+        TB = !(c1 in Km) && NR % 8 == 0
+        TB && (cmodes = [c1; filter(!=(c1), colfree)])
+    end
+    # TMA's rows: multiples of 16 bytes
+    (TA ? MR : K) % 8 == 0 && (TB ? NR : K) % 8 == 0 ||
+        throw(ArgumentError("ALGO_TTGT: the GEMM's leading dimensions ($(TA ? "MR = $MR" : "K = $K"), " *
+                            "$(TB ? "NR = $NR" : "K = $K")) must be multiples of 8"))
+    rtarget = TA ? [rmodes; Kord] : [Kord; rmodes]
+    ctarget = TB ? [cmodes; Kord] : [Kord; cmodes]
+    perm_of(srcmodes, target) = (p = Tuple(findfirst(==(m), srcmodes) for m in target); p == Tuple(1:length(p)) ? nothing : p)
+    function offsets(modes)
+        off = Vector{Int32}(undef, E(modes))
+        for i in 0:length(off)-1
+            r, o = i, 0
+            for m in modes
+                o += (r % ext[m]) * dstride[m]
+                r ÷= ext[m]
+            end
+            o < typemax(Int32) || throw(ArgumentError("ALGO_TTGT: D's offsets need more than 32 bits"))
+            off[i+1] = o
+        end
+        return off
+    end
+    rowoff, coloff = offsets(rmodes), offsets(cmodes)
+    vec8 = NR % 8 == 0 && all(x -> x % 8 == 0, rowoff) &&
+           all(i -> coloff[i] == coloff[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && coloff[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, eachindex(coloff))
+    return TTGTPlan(cols_from_A ? :B : :A, perm_of(rowmodes, rtarget), perm_of(colmodes, ctarget),
+                    [ext[m] for m in rtarget], [ext[m] for m in ctarget], TA, TB, K, MR, NR, rowoff, coloff,
+                    vec8, merge(Hopper.DEFAULT_CONFIG, hopperConfig), layout, nothing, nothing, nothing, nothing, nothing)
+end
+
+# D = α ⋅ A ⋅ B: the permutations into the plan's buffers, then the GEMM (planned again when an
+# operand's or D's address changed)
+function ttgt_contraction!(p::TTGTPlan, α, a, b, d)
+    rsrc, csrc = p.rows_from == :A ? (a, b) : (b, a)
+    if p.rowperm !== nothing
+        p.rowbuf === nothing && (p.rowbuf = CuArray{Float16}(undef, Tuple(p.rowdims)))
+        rsrc = permute_tensor!(p.rowbuf, rsrc, p.rowperm)
+    end
+    if p.colperm !== nothing
+        p.colbuf === nothing && (p.colbuf = CuArray{Float16}(undef, Tuple(p.coldims)))
+        csrc = permute_tensor!(p.colbuf, csrc, p.colperm)
+    end
+    p.devtables === nothing && (p.devtables = (CuArray(p.rowoff), CuArray(p.coloff)))
+    d isa CuArray{Float16} || throw(ArgumentError("ALGO_TTGT: D must be a CuArray{Float16}, not $(typeof(d))"))
+    key = (pointer(rsrc), pointer(csrc), pointer(d), α)
+    if p.key != key
+        vec8 = p.vec8 && reinterpret(UInt, pointer(d)) % 16 == 0
+        p.gemm = Hopper.plan_gemm(d, p.devtables..., α, rsrc, p.TA ? p.MR : p.K, csrc, p.TB ? p.NR : p.K,
+                                  p.K, p.MR, p.NR; TA = p.TA, TB = p.TB, VEC8 = vec8, p.config...)
+        p.key = key
+    end
+    p.gemm()
+    return d
+end

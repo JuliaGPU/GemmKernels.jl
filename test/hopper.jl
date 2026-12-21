@@ -1,9 +1,11 @@
 using CUDA
 using GemmKernels
+using GemmKernels.Tensors
 using LinearAlgebra
 
 # GemmKernels.Hopper: the persistent wgmma GEMM kernel, on plain GEMMs against cuBLAS (FP32 on the
-# FP16 operands, so that only the kernel's FP32 accumulation and FP16 output differ from it).
+# FP16 operands, so that only the kernel's FP32 accumulation and FP16 output differ from it), and
+# on contractions by ALGO_TTGT.
 # Only on a GPU of compute capability 9.0 with CUDA.jl 6 (Hopper.available()).
 
 @testset "Hopper" begin
@@ -93,6 +95,57 @@ using LinearAlgebra
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; S = 6)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; RDEC = 0)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; NOPE = 1)
+        end
+
+        # ALGO_TTGT: contractions through the Hopper GEMM (permute_tensor! on the operands, D written
+        # through offset tables), against a reference by Float32 GEMM on the permuted operands
+        function ttgt_reference(a, modeA, b, modeB, modeD, ext; alpha = 1)
+            Mm = [m for m in modeD if m in modeA]; Nm = [m for m in modeD if m in modeB]
+            Km = [m for m in modeA if m in modeB]
+            E(ms) = prod((ext[m] for m in ms); init = 1)
+            am = reshape(permutedims(Float32.(Array(a)), [findfirst(==(m), modeA) for m in [Mm; Km]]), E(Mm), E(Km))
+            bm = reshape(permutedims(Float32.(Array(b)), [findfirst(==(m), modeB) for m in [Km; Nm]]), E(Km), E(Nm))
+            dm = reshape(Float32(alpha) .* (am * bm), Tuple(ext[m] for m in [Mm; Nm]))
+            return permutedims(dm, [findfirst(==(m), [Mm; Nm]) for m in modeD])
+        end
+        function ttgt_error(modeD, modeA, modeB, ext; alpha = 1, kwargs...)
+            a = CuArray(Float16.(randn(Float32, Tuple(ext[m] for m in modeA)) ./ 2))
+            b = CuArray(Float16.(randn(Float32, Tuple(ext[m] for m in modeB)) ./ 2))
+            d = CUDA.fill(Float16(NaN), Tuple(ext[m] for m in modeD))
+            c = similar(d)
+            plan = Tensors.ContractionPlan(alpha, a, TensorDescriptor(a), modeA, b, TensorDescriptor(b), modeB,
+                                           0, c, TensorDescriptor(c), modeD, d, TensorDescriptor(d), modeD;
+                                           algo = Tensors.ALGO_TTGT, accumulateType = Float32, kwargs...)
+            Tensors.contraction!(plan, alpha, a, b, 0, c, d)
+            Tensors.contraction!(plan, alpha, a, b, 0, c, d)     # (again: the plan's buffers and GEMM reused)
+            ref = ttgt_reference(a, modeA, b, modeB, modeD, ext; alpha)
+            dh = Float32.(Array(d))
+            all(isfinite, dh) || return Inf32
+            return maximum(abs.(dh .- ref)) / maximum(abs.(ref))
+        end
+        # (modes of D, A, B; extents): TCCG TC20 and TC28 (operands with contracted stride-1 modes)
+        # at extent 24, TC12 (no permutation), B MN-major with D's columns stored by element
+        ttgt_cases = [("TC20", [1, 2, 3, 4], [1, 5, 2, 6], [4, 6, 3, 5], Dict(i => 24 for i in 1:6)),
+                      ("TC28", [1, 2, 3, 4], [5, 1, 6, 2], [6, 4, 5, 3], Dict(i => 24 for i in 1:6)),
+                      ("TC12", [1, 2], [1, 3], [3, 2], Dict(1 => 1000, 2 => 1032, 3 => 520)),
+                      ("odd", [1, 2], [3, 1], [2, 3], Dict(1 => 13, 2 => 40, 3 => 64))]
+        @testcase "ALGO_TTGT $name, layout $layout" for (name, modeD, modeA, modeB, ext) in ttgt_cases,
+                                                        layout in [:keep, :kmajor]
+            @test ttgt_error(modeD, modeA, modeB, ext; layout) < tol
+        end
+        @testcase "ALGO_TTGT plans" begin
+            modeD, modeA, modeB, ext = ttgt_cases[1][2:end]
+            @test ttgt_error(modeD, modeA, modeB, ext; alpha = 2) < tol
+            @test ttgt_error(modeD, modeA, modeB, ext; hopperConfig = (BN = 128, S = 4)) < tol
+            a = CUDA.zeros(Float16, 24, 24); b = CUDA.zeros(Float16, 24, 24); d = CUDA.zeros(Float16, 24, 24)
+            plan(; algo = Tensors.ALGO_TTGT, β = 0, A = a, kw...) =
+                Tensors.ContractionPlan(1, A, TensorDescriptor(A), [1, 3], b, TensorDescriptor(b), [3, 2],
+                                        β, d, TensorDescriptor(d), [1, 2], d, TensorDescriptor(d), [1, 2]; algo, kw...)
+            p = plan()
+            @test p.algorithmPlan isa Tensors.TTGTPlan && p.algorithmPlan.rowperm === nothing && p.algorithmPlan.colperm === nothing
+            @test_throws ArgumentError plan(; β = 1)
+            @test_throws ArgumentError plan(; A = CUDA.zeros(Float32, 24, 24))
+            @test_throws ArgumentError plan(; layout = :other)
         end
     end
 end

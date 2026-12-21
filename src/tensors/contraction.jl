@@ -66,7 +66,7 @@ mutable struct ContractionPlan
 
     # XXX: this should be done in setUpGETTKernel and stored in the GETT algorithm plan,
     #      but the inputs are currently not known there, so this is a quick fix.
-    matmulPlan::GemmKernels.MatmulPlan
+    matmulPlan::Union{Nothing, GemmKernels.MatmulPlan}    # (nothing: ALGO_TTGT)
     alpha
     beta
 
@@ -104,7 +104,8 @@ mutable struct ContractionPlan
                              alphaPlacement::Symbol=ALPHA_PLACEMENT[],
                              sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[],
                              directPointers::Bool=Layout.direct_pointers(),
-                             elementwisePlacement::Symbol=:fragments)
+                             elementwisePlacement::Symbol=:fragments,
+                             layout::Symbol=:keep, hopperConfig=(;))
         alphaPlacement in (:fragments, :accumulators) ||
             throw(ArgumentError("alphaPlacement must be :fragments or :accumulators, not :$alphaPlacement"))
         elementwisePlacement in (:fragments, :shared, :pass) ||
@@ -118,7 +119,14 @@ mutable struct ContractionPlan
             throw(ArgumentError("permute = :$permute needs algo = ALGO_TGETT"))
         end
 
-        if algo == ALGO_GETT || algo == ALGO_TGETT
+        if algo == ALGO_TTGT
+            # (GemmKernels.Hopper's GEMM kernel, see ttgt.jl)
+            operator === Operator.WMMAOp ||
+                throw(ArgumentError("ALGO_TTGT: Hopper's wgmma kernel only (operator = Operator.WMMAOp, not $operator)"))
+            algorithmPlan = setUpTTGT(desc, α, β; layout, hopperConfig)
+            return new(desc, algo, algorithmPlan, operator, nothing, desc.computeType(α), desc.computeType(β),
+                       nothing, nothing, nothing, nothing, elementwisePlacement, nothing, nothing)
+        elseif algo == ALGO_GETT || algo == ALGO_TGETT
             algorithmPlan =
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
                                 indexing, edge, sharedPadding, fuseModes, directPointers)
@@ -177,7 +185,7 @@ mutable struct ContractionPlan
                 kernel, split_k = splitK)
 
         else
-            throw(ArgumentError("Unsupported algorithm $algo: only ALGO_GETT and ALGO_TGETT are implemented"))
+            throw(ArgumentError("Unsupported algorithm $algo: only ALGO_GETT, ALGO_TGETT and ALGO_TTGT are implemented"))
         end
 
         return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β, permA, permB, nothing, nothing,
@@ -207,7 +215,9 @@ mutable struct ContractionPlan
         sharedPadding::Symbol=SHARED_PADDING[],
         fuseModes::Bool=GETTLayout.FUSE_MODES[],
         directPointers::Bool=Layout.direct_pointers(),
-        elementwisePlacement::Symbol=:fragments
+        elementwisePlacement::Symbol=:fragments,
+        layout::Symbol=:keep,
+        hopperConfig=(;)
     )
         desc = ContractionDescriptor(
             descA, modeA,
@@ -220,7 +230,7 @@ mutable struct ContractionPlan
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
                                blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
                                permute, alphaPlacement, sharedPadding, fuseModes, directPointers,
-                               elementwisePlacement)
+                               elementwisePlacement, layout, hopperConfig)
     end
 end
 
@@ -321,6 +331,8 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
         a, b = permuted_operands!(plan, a, b)
         a, b = elementwise_passes!(plan, a, b)
         GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
+    elseif plan.algo == ALGO_TTGT
+        ttgt_contraction!(plan.algorithmPlan, α, a, b, d)
     else
         throw(ArgumentError("Unsupported algorithm!"))
     end
