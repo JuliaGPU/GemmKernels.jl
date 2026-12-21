@@ -13,6 +13,7 @@ const CUDA6 = CUDA_INTERNALS !== CUDA
 # device primitives: tensor-core programming (alongside CUDA.WMMA) and asynchronous copies
 include("mma.jl")
 include("async-copy.jl")
+include("hopper.jl")
 
 # utilities
 include("tiling.jl")
