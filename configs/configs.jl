@@ -792,7 +792,8 @@ function pattern!(a::AbstractArray{T}, start=1, increment=1) where T
 end
 
 function initialize_data(tc::TensorContraction, a, b, c, d; kwargs...)
-    if isempty(kwargs)
+    # (an ALGO_TTGT configuration works on the unpadded tensors, as cuTENSOR: see HopperTTGT)
+    if isempty(kwargs) || get(kwargs, :kernel, nothing) isa HopperTTGT
         # initialize data
         # XXX: using the CUDA RNG here results in verification errors on Volta GPUs.
         #      using a CPU RNG works, however, copying into a non-contiguous view allocates.
@@ -1155,6 +1156,17 @@ write_padding_data = false
 outfile = open("data-padding.csv", "w")
 write(outfile, "gpu,tc,extents,padded_extents,memory_overhead,pad_times,unpad_times,pad_throughput,unpad_throughput\n")
 
+# ALGO_TTGT on Hopper GPUs (21 December 2026; GemmKernels.Hopper, src/tensors/ttgt.jl): the
+# tuner's configurations whose kernel string starts with hopper_ttgt (see tuning/
+# wmma-contraction.jl's kernel_string_to_function) carry one of these as their `kernel`: the
+# layout of the permuted operands and Hopper.plan_gemm's configuration but the tile, which is
+# BLOCK_M x BLOCK_N (K-tiles of 64). Such a plan works on the unpadded tensors (the GEMM handles
+# partial tiles itself), and D is the unpadded view of d, as cuTENSOR's.
+struct HopperTTGT
+    layout::Symbol
+    config::NamedTuple
+end
+
 function prepare(tc::TensorContraction, a, b, c, d;
                                         BLOCK_M, BLOCK_N, BLOCK_K,
                                         WARPS_M, WARPS_N,
@@ -1167,6 +1179,24 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         DIRECT=nothing, MAXREGS=nothing, EW_PLACE="fragments")
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
+
+    if kernel isa HopperTTGT
+        elementwise_op == "none" || throw(ArgumentError("ALGO_TTGT: no element-wise operations"))
+        ua = padded_view(a, tc.extents[tc.modes[2]])
+        ub = padded_view(b, tc.extents[tc.modes[3]])
+        uc = padded_view(c, tc.extents[tc.modes[1]])
+        ud = padded_view(d, tc.extents[tc.modes[1]])
+        plan = Tensors.ContractionPlan(
+            tc.alpha,
+            ua, Tensors.TensorDescriptor(ua), tc.modes[2],
+            ub, Tensors.TensorDescriptor(ub), tc.modes[3],
+            tc.beta,
+            uc, Tensors.TensorDescriptor(uc), tc.modes[1],
+            ud, Tensors.TensorDescriptor(ud), tc.modes[1];
+            algo = Tensors.ALGO_TTGT, computeType = tc.compute_type, accumulateType = tc.accumulate_type,
+            layout = kernel.layout, hopperConfig = merge(kernel.config, (BM = BLOCK_M, BN = BLOCK_N)))
+        return (; plan, padded_a = ua, padded_b = ub, padded_c = uc, padded_d = ud, data_d = ud)
+    end
 
     # get padded tensors (with partial edge tiles, EDGE = "partial", only K is padded; with
     # partial K tiles too, EDGE = "partialk", none)
