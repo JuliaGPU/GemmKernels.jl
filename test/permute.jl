@@ -50,6 +50,27 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
             end
         end
 
+        # src's stride-1 mode kept first (permute_rows_vec_kernel): rows of 1, 3, 9 and 275
+        # words (32 ÷ W rows per copy, up to 128 per step of 4 copies; a row longer than a warp),
+        # row counts that are no multiple of a step, every number of steps and warps per block
+        @testcase "permute_tensor! rows, $steps steps, $warps warps" for steps in [1, 2, 4, 10], warps in [8, 16]
+            old = (Tensors.PERMUTE_VEC_STEPS[], Tensors.PERMUTE_VEC_WARPS[])
+            Tensors.PERMUTE_VEC_STEPS[], Tensors.PERMUTE_VEC_WARPS[] = steps, warps
+            try
+                for (size, perm) in [((8, 7, 5, 3), (1, 3, 2, 4)), ((24, 13, 11), (1, 3, 2)),
+                                     ((72, 72, 72, 72), (1, 4, 3, 2)), ((72, 5, 3, 7), (1, 3, 4, 2)),
+                                     ((1100, 3, 2), (1, 3, 2)), ((8, 1, 8, 1), (1, 2, 4, 3))]
+                    src = CUDA.rand(Float16, size)
+                    dst = CuArray{Float16}(undef, ntuple(i -> size[perm[i]], length(perm)))
+                    fill!(dst, NaN16)
+                    Tensors.permute_tensor!(dst, src, perm)
+                    @test Array(dst) == permutedims(Array(src), perm)
+                end
+            finally
+                Tensors.PERMUTE_VEC_STEPS[], Tensors.PERMUTE_VEC_WARPS[] = old
+            end
+        end
+
         @testcase "permute_tensor! variants" begin
             pairs = (qmerge = false, shape = :square, pairs = true)
             merged = (qmerge = true, shape = :square, pairs = false)
