@@ -16,10 +16,10 @@ end
 all_tests = ["tiling.jl", "block-shape.jl", "cta-swizzle.jl", "matmul.jl", "blas.jl", "gett-layout.jl",
              "async-copy.jl", "examples.jl", "contraction.jl", "contraction-configs.jl",
              "rowmajor-d.jl", "kernel-cache.jl", "tuning-overrides.jl", "baseline.jl",
-             "pipelined-ng-stages.jl", "split-k.jl", "gett-indexing.jl", "gett-edge.jl", "gett-modes.jl", "permute.jl", "sliced.jl", "mma.jl", "direct.jl"]
+             "pipelined-ng-stages.jl", "split-k.jl", "gett-indexing.jl", "gett-edge.jl", "gett-modes.jl", "permute.jl", "sliced.jl", "mma.jl", "direct.jl", "hopper.jl"]
 new_tests = ["cta-swizzle.jl", "gett-layout.jl", "async-copy.jl", "contraction.jl",
              "contraction-configs.jl", "rowmajor-d.jl", "kernel-cache.jl", "tuning-overrides.jl",
-             "baseline.jl", "pipelined-ng-stages.jl", "split-k.jl", "block-shape.jl", "gett-indexing.jl", "gett-edge.jl", "gett-modes.jl", "permute.jl", "sliced.jl", "mma.jl", "direct.jl"]
+             "baseline.jl", "pipelined-ng-stages.jl", "split-k.jl", "block-shape.jl", "gett-indexing.jl", "gett-edge.jl", "gett-modes.jl", "permute.jl", "sliced.jl", "mma.jl", "direct.jl", "hopper.jl"]
 test_selection = strip(get(ENV, "GEMMKERNELS_TESTS", ""))
 test_files = if isempty(test_selection)
     all_tests
