@@ -1377,12 +1377,42 @@ const TTGT_CONFIGS = [let f = split(strip(c), ':')
                       end for c in split(get(ENV, "GK_TTGT_CONFIGS",
                           "hopper_ttgt_keep_s3:128:256,hopper_ttgt_keep_s4:128:192,hopper_ttgt_keep_s5_epiwg:128:128"), ',')]
 ttgt_enabled() = TTGT_MODE == "on" || (TTGT_MODE == "auto" && GemmKernels.Hopper.available())
+# Split-K for contractions whose output has fewer tiles than the GPU has SMs (TCCG TC13, 14, 19 and
+# the like; on the H100 NVL, p186: 128 x 128 tiles with 5 stages and an epilogue warpgroup in 8
+# parts ran a 320 x 320 x 92352 GEMM at 87% of cuBLAS, against 15% without): GK_TTGT_SPLITK's
+# configuration (default 128 x 128, 5 stages, epilogue warpgroup) with each number of parts of
+# GK_TTGT_SPLITK_PARTS (default 2, 4, 8, 16) for which the parts' tiles are at most twice the SMs;
+# none for outputs of as many tiles as SMs or more. GK_TTGT_SPLITK=none: no split-K variants.
+const TTGT_SPLITK = let v = strip(get(ENV, "GK_TTGT_SPLITK", "hopper_ttgt_keep_s5_epiwg:128:128"))
+    v == "none" ? nothing : let f = split(v, ':')
+        (kernel_str = String(f[1]), BLOCK_M = parse(Int, f[2]), BLOCK_N = parse(Int, f[3]))
+    end
+end
+const TTGT_SPLITK_PARTS = [parse(Int, x) for x in split(get(ENV, "GK_TTGT_SPLITK_PARTS", "2,4,8,16"), ',')]
+function ttgt_configs(problem)
+    configs = [merge(c, (; SPLIT_K = 1)) for c in TTGT_CONFIGS]
+    TTGT_SPLITK === nothing && return configs
+    modes_d, modes_a, modes_b = problem.modes
+    M = prod(problem.extents[m] for m in modes_d if m in modes_a; init = 1)
+    N = prod(problem.extents[m] for m in modes_d if m in modes_b; init = 1)
+    c = TTGT_SPLITK
+    # (the GEMM's rows are D's stride-1 side, M or N: either way the same number of tiles of a
+    # square tile, and nearly so of another)
+    tiles = min(cld(M, c.BLOCK_M) * cld(N, c.BLOCK_N), cld(N, c.BLOCK_M) * cld(M, c.BLOCK_N))
+    sms = CUDA.attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    tiles < sms || return configs
+    for k in TTGT_SPLITK_PARTS
+        k > 1 && k * tiles <= 2 * sms || continue
+        push!(configs, (kernel_str = "$(c.kernel_str)_k$k", BLOCK_M = c.BLOCK_M, BLOCK_N = c.BLOCK_N, SPLIT_K = k))
+    end
+    return configs
+end
 # a TTGT configuration as a row like the sweep's (`template`, one of the problem's candidates):
 # its tile, K-tiles of 64, a consumer warpgroup (4 warps) per 64 rows, wgmma's shape
 ttgt_row(template, c) = merge(as_namedtuple(template),
     (; kernel_str = c.kernel_str, BLOCK_M = c.BLOCK_M, BLOCK_N = c.BLOCK_N, BLOCK_K = 64,
        WARPS_M = c.BLOCK_M ÷ 16, WARPS_N = 1, OP_M = 64, OP_N = c.BLOCK_N, OP_K = 16, OPERATOR = "wgmma",
-       SPLIT_K = 1, INDEXING = "default", EDGE = "pad", PERMUTE = "none", ALPHA = "accumulators",
+       SPLIT_K = get(c, :SPLIT_K, 1), INDEXING = "default", EDGE = "pad", PERMUTE = "none", ALPHA = "accumulators",
        COPIES = "", MAXREGS = "", LOOPS = effective_loops(template), SHARED = effective_shared(template),
        DIRECT = effective_direct(template)))
 
@@ -1594,7 +1624,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         reference = nothing
         # (cuTENSOR with its own choice, else with GETT: the variants measured above)
         refv = something(findfirst(v -> v.kind == :own, variants), findfirst(v -> v.kind == :gett, variants), 0)
-        for c in TTGT_CONFIGS
+        for c in ttgt_configs(problem)
             row = ttgt_row(template, c)
             params = create_params(row)
             args = try
