@@ -312,7 +312,7 @@ end
 # MN-major operands takes them), 2-byte accesses with 32 - 8 lanes idle in every third step:
 # 164 us for the two operands of TC20 on an H100 NVL, against 93 for cuTENSOR's and 71 for a
 # plain copy (hopper-ttgt job 43140108).
-function permute_rows_vec_kernel(dstp::Core.LLVMPtr{V,1}, srcp::Core.LLVMPtr{V,1}, ext::NTuple{N,Int32},
+function permute_rows_vec_kernel(dstp::Core.LLVMPtr{V}, srcp::Core.LLVMPtr{V}, ext::NTuple{N,Int32},
                                  sstride::NTuple{N,Int32}, dstride::NTuple{N,Int32}, rows::Int32,
                                  W::Int32, epw::Int32) where {V,N}
     lane = threadIdx().x - 1I32           # 0:31
