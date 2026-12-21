@@ -695,13 +695,29 @@ function wait_if_throttling(dev=NVML.Device(parent_uuid(device())))
     end
 end
 
+# LLVM's options for the workers, which compile and run the kernels (21 December 2026): LLVM's
+# pragma unroll threshold raised (GK_UNROLL_THRESHOLD, default 262144; "llvm": LLVM's own), unless
+# JULIA_LLVM_ARGS already sets one. With LLVM's own threshold, the fragment loops of kernels with
+# few warps per tile stay loops, their fragments in local memory (TCCG TC19 with 256 x 32 tiles and
+# 2 warps: 28 ms instead of 0.84; an illegal memory access on the RTX 2080 Ti), and with CUDA.jl
+# 5.11 one A100 kernel (256 x 128 x 64, mma.sync, pipelined_async_db_3) computed wrong results.
+# On the A100 sweep's two best kernels per TC the raised threshold changed the times by 0.91-1.06,
+# geometric mean 1.000 (a100unroll job 15808914). The kernel cache's keys include JULIA_LLVM_ARGS.
+function worker_llvm_args()
+    args = get(ENV, "JULIA_LLVM_ARGS", "")
+    threshold = get(ENV, "GK_UNROLL_THRESHOLD", "262144")
+    (threshold == "llvm" || occursin("pragma-unroll-threshold", args)) && return args
+    return strip("$args -pragma-unroll-threshold=$threshold")
+end
+
 const systemd_slice = Ref{String}()
 function addworkers(X; gpu_mem_target=nothing, cpu_mem_target=nothing, tag="")
     env = [
         "JULIA_NUM_THREADS" => "1",
         "OPENBLAS_NUM_THREADS" => "1",
         "GEMMKERNELS_WORKER_TAG" => tag,
-        "GK_TARGET_PERFS" => get(ENV, "GK_TARGET_PERFS", "")
+        "GK_TARGET_PERFS" => get(ENV, "GK_TARGET_PERFS", ""),
+        "JULIA_LLVM_ARGS" => worker_llvm_args()
     ]
     if gpu_mem_target !== nothing
         push!(env, "JULIA_CUDA_HARD_MEMORY_LIMIT" => string(gpu_mem_target))
@@ -1848,6 +1864,7 @@ end
 
 function main()
     @info "Started tuning script."
+    println("The workers' JULIA_LLVM_ARGS: ", repr(worker_llvm_args()), " (GK_UNROLL_THRESHOLD)")
     FLUSH_L2 && println("GK_FLUSH_L2=$(FLUSH_L2_MODE): the L2 is flushed before every timed execution",
                         FLUSH_L2_MODE == "clean" ? ", read-only (left with no modified lines)" : ", written (left full of modified lines)")
     isempty(CUTENSOR_FASTEST_FILE) ||
@@ -3102,6 +3119,12 @@ function main()
                                     @error "Failed to add compilation worker: $(sprint(Base.showerror, err))"
                                     break
                                 end
+                            end
+                            # (no worker for this slot: it stops for this problem, and the configuration
+                            # stays pending, instead of going to no worker and counting as crashed)
+                            if worker === nothing
+                                config.status = "pending"
+                                break
                             end
 
                             wait_t1 = time(); note_time(compilation_times_master, :wait_for_worker_startup, wait_t1 - wait_t0); wait_t0 = wait_t1
