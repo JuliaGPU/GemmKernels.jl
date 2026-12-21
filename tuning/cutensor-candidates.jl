@@ -27,6 +27,12 @@
 # plan here bounds what it can find. The plan cache is off for every plan here, so that no plan
 # comes from another's cache entry. GK_SAMPLES (default 5) runs per plan, the minimum counts.
 #
+# The clocks (21 December 2026): after every timed run the SM clock (NVML), and per plan the SM
+# clock of its fastest run, the lowest and highest over its runs, and the power and temperature
+# after them (columns sm_clock_mhz, sm_clock_min, sm_clock_max, power_w, temp_c); at the end, the
+# plans whose fastest run had an SM clock below GK_CLOCK_CHECK (default 0.9) times the highest
+# seen, which a throttled or idle-clocked GPU would show (on the HPC the clocks cannot be locked).
+#
 # The kernel rank is set by redefining cuTENSOR.jl's cutensorCreatePlanPreference (which
 # plan_contraction calls) to also set that attribute, and the plan cache off for those plans,
 # so that the plans of different ranks are not taken from it. If the redefinition fails, only
@@ -107,6 +113,13 @@ const WORKER_CODE = quote
     # pass together, less that pass alone (the minimum of each over the samples)
     const WRITEBACK = get(ENV, "GK_WRITEBACK", "0") == "1"
 
+    # the GPU's SM clock (MHz), power (W) and temperature (C) from NVML; NaN where it cannot tell
+    const NVDEV = Ref{Any}(nothing)
+    nvdev() = NVDEV[] === nothing ? (NVDEV[] = NVML.Device(parent_uuid(device()))) : NVDEV[]
+    sm_clock() = try Float64(get(NVML.clock_info(nvdev()), :sm, NaN)) catch; NaN end
+    power_w() = try Float64(NVML.power_usage(nvdev())) catch; NaN end
+    temp_c() = try Float64(NVML.temperature(nvdev())) catch; NaN end
+
     const STATE = Ref{Any}(nothing)
     function setup_problem(problem)
         data = allocate_data(problem)
@@ -180,13 +193,20 @@ const WORKER_CODE = quote
         plan = PLAN[]
         best = Inf
         lastdf = nothing
+        clocks = Float64[]; clock_best = NaN
         for _ in 1:samples
             flush_l2()
             prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; plan)
+            c = sm_clock()
+            push!(clocks, c)
             df = DataFrame(prof.device)
-            best = min(best, sum(df.stop .- df.start))
+            t = sum(df.stop .- df.start)
+            t < best && (clock_best = c)
+            best = min(best, t)
             lastdf = df
         end
+        okc = filter(!isnan, clocks)
+        clk = (clock_best, isempty(okc) ? NaN : minimum(okc), isempty(okc) ? NaN : maximum(okc), power_w(), temp_c())
         wb = NaN
         if WRITEBACK
             alone, together = Inf, Inf
@@ -204,7 +224,7 @@ const WORKER_CODE = quote
         g, bl, r, s = col(lastdf, "grid"), col(lastdf, "block"), col(lastdf, "registers"), col(lastdf, "shared_mem")
         kernels = [replace(string(lastdf.name[i]), r"\s+" => " ") *
                    " [grid=$(g[i]); block=$(bl[i]); registers=$(r[i]); shared=$(s[i])]" for i in 1:nrow(lastdf)]
-        return best, join(kernels, " || "), join(names(lastdf), " "), wb
+        return best, join(kernels, " || "), join(names(lastdf), " "), wb, clk
     end
 
     function release_problem()
@@ -264,14 +284,15 @@ function main()
             t0 = time()
             for rank in (algo == "default" ? (-1:-1) : (0:MAX_RANK-1))
                 row = (; tc, name = problem.name, algo, rank, status = "", time_us = NaN, workspace = -1,
-                         kernels = "", message = "", variant, workspace_pref = ws, jit, plan_s = NaN, time_wb_us = NaN)
+                         kernels = "", message = "", variant, workspace_pref = ws, jit, plan_s = NaN, time_wb_us = NaN,
+                         sm_clock_mhz = NaN, sm_clock_min = NaN, sm_clock_max = NaN, power_w = NaN, temp_c = NaN)
                 status, info = try
                     remotecall_fetch(prepare_plan, w, algo, rank, ws, jit)
                 catch err
                     (:failed, first(replace(sprint(showerror, err), r"\s+" => " "), 200))
                 end
                 if status == :ok
-                    t, kernels, cols, wb = remotecall_fetch(measure_plan, w, SAMPLES)
+                    t, kernels, cols, wb, clk = remotecall_fetch(measure_plan, w, SAMPLES)
                     shown_columns || (println("   (profile columns: $cols)"); shown_columns = true)
                     # the kernel names without the launch shapes, to see a repeat
                     sig = join(sort([first(split(k, " [")) * "|" * split(k, " [")[end] for k in split(kernels, " || ")]), ";")
@@ -280,7 +301,8 @@ function main()
                     bytes, used, secs = info
                     row = merge(row, (; status = repeat ? "repeat" : "ok", time_us = round(1e6 * t; digits = 1),
                                         workspace = bytes, kernels, message = repeat ? "same kernels as an earlier rank" : "",
-                                        workspace_pref = used, plan_s = round(secs; digits = 3), time_wb_us = round(1e6 * wb; digits = 1)))
+                                        workspace_pref = used, plan_s = round(secs; digits = 3), time_wb_us = round(1e6 * wb; digits = 1),
+                                        sm_clock_mhz = clk[1], sm_clock_min = clk[2], sm_clock_max = clk[3], power_w = clk[4], temp_c = clk[5]))
                     println("   $variant rank $rank: $(round(1e6 * t; digits = 1)) μs, $(length(split(kernels, " || "))) kernel(s)",
                             used == ws ? "" : " (workspace $used)", secs > 1 ? " (planned in $(round(secs; digits = 1)) s)" : "",
                             repeat ? " (repeat)" : "", rank <= 0 ? ": " * first(kernels, 160) : "")
@@ -305,6 +327,23 @@ function main()
     end
     CSV.write(OUT, DataFrame(rows))
     println("written to $OUT ($(length(rows)) plans)")
+
+    # the clocks: plans whose fastest run ran below GK_CLOCK_CHECK times the highest clock seen
+    frac = parse(Float64, get(ENV, "GK_CLOCK_CHECK", "0.9"))
+    timed = [r for r in rows if r.status in ("ok", "repeat") && !isnan(r.sm_clock_mhz)]
+    if isempty(timed)
+        println("clock check: no SM clocks (NVML)")
+    else
+        top = maximum(r.sm_clock_max for r in timed)
+        low = [r for r in timed if r.sm_clock_mhz < frac * top]
+        println("clock check: SM clock of the plans' fastest runs $(minimum(r.sm_clock_mhz for r in timed))-$(top) MHz " *
+                "(median $(sort([r.sm_clock_mhz for r in timed])[cld(length(timed), 2)])); $(length(low)) of $(length(timed)) " *
+                "plans below $(frac) times $(top) MHz; power $(minimum(r.power_w for r in timed))-$(maximum(r.power_w for r in timed)) W, " *
+                "temperature up to $(maximum(r.temp_c for r in timed)) C")
+        for r in low[1:min(end, 30)]
+            println("   TC$(r.tc) $(r.variant) rank $(r.rank): $(r.time_us) us at $(r.sm_clock_mhz) MHz ($(r.sm_clock_min)-$(r.sm_clock_max))")
+        end
+    end
 
     # the universe: every kernel symbol in libcutensor (cuobjdump), unless skipped
     if get(ENV, "GK_SKIP_SYMBOLS", "0") != "1"
