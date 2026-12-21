@@ -1,17 +1,19 @@
 # The cost model's calibration for the NVIDIA H100 NVL (GK_MODEL_FACTORS; the tuner's default on
 # this GPU, see wmma-contraction.jl). Fitted by tuning/calibrate-factors.jl on a uniform random
 # sample of the design TCs (8-14, 19-30): 2,208 configurations timed in random order, 15 minutes
-# per TC, those found slow included with the time the tuner stopped at (HPC-UGent litleo, job
-# 43140162, 21 December 2026; GK_CALIB_SOURCES=random GK_CALIB_STATUS=success,slow). The factors
-# hold with the throughputs below (tuning/gpu-throughputs.jl), with which they were fitted.
-throughputs = 1353,126,17.4
-pipelined = 1.6281
-pipelined_async_2 = 1.5494
-pipelined_async_3 = 1.7134
-pipelined_async_4 = 1.4915
-pipelined_async_db_2 = 1.6838
-pipelined_async_db_3 = 1.5259
-pipelined_async_db_4 = 1.5367
-pipelined_ng = 1.5065
+# per TC, those found slow included with the time the tuner stopped at (HPC-UGent litleo, sample job
+# 43140162, fit job 43140244, 21 December 2026; GK_CALIB_SOURCES=random GK_CALIB_STATUS=success,slow).
+# The factors hold with the throughputs below (an Ada SM's, the model's own), with which they
+# were fitted: with them the sweeps' winners rank earlier than with this GPU's measured
+# throughputs and factors fitted to those (MODEL-ORDER.md, "Calibration per GPU").
+throughputs = 256,128,14
+pipelined = 1.7362
+pipelined_async_2 = 1.6036
+pipelined_async_3 = 1.7264
+pipelined_async_4 = 1.5672
+pipelined_async_db_2 = 1.8080
+pipelined_async_db_3 = 1.5982
+pipelined_async_db_4 = 1.6213
+pipelined_ng = 1.5915
 singlestage = 1.0000
-partial = 0.8844
+partial = 0.8937

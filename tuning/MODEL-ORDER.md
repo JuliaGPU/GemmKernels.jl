@@ -373,10 +373,27 @@ random share of the order, refinement and seeding.
    | winner's tile shape, rank, measured / Ada | 30,380 / 28,447 | 271 / 131 | 5,678 / 5,209 | 4,615 / 2,874 |
    | the same, held-out TCs | 39,478 / 46,567 | 165 / 92 | 15,591 / 11,646 | 11,386 / 10,183 |
 
-   So these are the tuner's factors on these GPUs (`tuning/model-factors/<GPU>.txt`, taken when
-   `GK_MODEL_FACTORS` is unset; set but empty: revision 2's), with the throughputs they were
-   fitted with. On the H100 the winners of the TCs with six-mode tensors (31-46) remain beyond the
-   first 200,000, nearly all of them pipelined_async_2, which the model estimates at 1.8-2.8 times
-   its best; `tuning/model-residuals.jl` shows per TC and kernel how far the measured times are
-   from the estimates, to find what the model lacks there (in the design TCs: held-out TCs
-   cannot choose its parameters).
+   The columns marked Ada pair the factors with throughputs they were not fitted with. Fitted
+   again on the same samples with an Ada SM's throughputs (`hpc/gk-recalib.pbs`, jobs 15809172 and
+   43140244), the factors come out a little higher (A100 1.36-1.64, H100 1.57-1.81; partial edges
+   0.89), and the consistent pairs compare as follows:
+
+   | | A100, measured | A100, Ada | H100, measured | H100, Ada |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48) | 35 | 28 | 35 | 37 |
+   | winner's tile shape, rank | 271 | 99 | 4,615 | 2,404 |
+   | the same, held-out TCs | 165 | 73 | 11,386 | 7,726 |
+
+   So the tuner's factors on these GPUs are those fitted with an Ada SM's throughputs, which a
+   file in `tuning/model-factors/` gives together with them (`throughputs = 256,128,14`; taken
+   when `GK_MODEL_FACTORS` is unset; set but empty: revision 2's): with them the winners' tile
+   shapes rank earliest on both GPUs, and on the A100 the most winners fall within the first
+   200,000. As in 1, the measured throughputs serve the model less than the factors do. On the
+   H100 the winners of the TCs with six-mode tensors (31-46) remain beyond the first 200,000,
+   nearly all of them pipelined_async_2, which the model estimates at 1.8-2.8 times its best.
+   The residuals per TC (`tuning/model-residuals.jl` on h100-sweep1, all sources) show the
+   asynchronous kernels at 0.71-0.79 of their estimate relative to singlestage's in the design
+   TCs and at 0.48 in TC31-48. Selected on outcome as described in 2, these are too low
+   throughout, but the gap between the groups points at a property of TC31-48 (a short K, a 75 MB
+   output) that the model lacks; on the A100 the gap is smaller (0.72 against 0.61). Held out,
+   those TCs cannot set a factor; a design set with contractions of that shape could.
