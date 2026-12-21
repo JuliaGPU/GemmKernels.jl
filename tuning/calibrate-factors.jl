@@ -3,7 +3,7 @@
 # where pipelined kernels took about twice singlestage's time, but on an A100 and an H100 the
 # pipelined kernels with asynchronous copies win most TCs while the model puts them 1.5-3 times
 # behind its best. For every configuration the sweep timed in the design TCs (8-14, 19-30, as
-# revision 3; GK_CALIB_TCS overrides): the model's estimate without these factors (this GPU's
+# revision 3; GK_DESIGN_TCS overrides): the model's estimate without these factors (this GPU's
 # properties, GK_MODEL_THROUGHPUTS if set), and log(measured / estimated) = TC + kernel + edge,
 # fitted robustly (median polish). The factors, relative to singlestage's, go to a file for
 # GK_MODEL_FACTORS, with the throughputs the estimates used (a `throughputs =` line: factors
@@ -21,7 +21,7 @@
 # also prints the fit on all sources within 3 times the fastest (the first version) and per
 # source, and how widely each kernel's configurations scatter around the fit.
 #
-#     GK_MODEL_THROUGHPUTS=1023,126,15.6 julia --project=tuning tuning/calibrate-factors.jl configs.arrow factors.txt
+#     GK_MODEL_THROUGHPUTS=1023,126,15.6 julia --project=tuning tuning/calibrate-factors.jl configs.arrow[,more.arrow] factors.txt
 #
 # A few minutes.
 
@@ -32,7 +32,7 @@ include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 const SWEEP = ARGS[1]
 const OUT = ARGS[2]
-const DESIGN = parse.(Int, split(get(ENV, "GK_CALIB_TCS", "8,9,10,11,12,13,14,19,20,21,22,23,24,25,26,27,28,29,30"), ','))
+const DESIGN = DESIGN_TCS      # (GK_DESIGN_TCS; see wmma-contraction.jl)
 const WITHIN = parse(Float64, get(ENV, "GK_CALIB_WITHIN", "Inf"))
 const SOURCES = split(get(ENV, "GK_CALIB_SOURCES", "model,random"), ',')
 # Which outcomes (GK_CALIB_STATUS, default success): with "success,slow" also the configurations
@@ -48,7 +48,8 @@ suite = generate_problems()
 tc_of = Dict(p.name => i for (i, p) in enumerate(suite))
 problems = Dict(p.name => p for p in suite)
 
-df = DataFrame(Arrow.Table(SWEEP))
+# (several samples, e.g. a sample of the design TCs added later: configs.arrow files separated by commas)
+df = vcat((DataFrame(Arrow.Table(String(f))) for f in split(SWEEP, ','))...; cols = :union)
 df = df[in.(df.status, Ref(STATUSES)) .& .!ismissing.(df.time), :]
 df = df[isfinite.(df.time) .& (df.time .> 0), :]
 println("$(nrow(df)) configurations timed ($(join(STATUSES, ", "))) in $(length(unique(df.name))) TCs of $SWEEP")

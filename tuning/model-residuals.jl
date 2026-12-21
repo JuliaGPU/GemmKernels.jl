@@ -26,7 +26,7 @@ include(joinpath(@__DIR__, "wmma-contraction.jl"))
 const SWEEP = ARGS[1]
 const SOURCES = split(get(ENV, "GK_RESID_SOURCES", "model,random"), ',')
 const STATUSES = split(get(ENV, "GK_RESID_STATUS", "success"), ',')
-const DESIGN = [8:14; 19:30]
+const DESIGN = DESIGN_TCS      # (GK_DESIGN_TCS; see wmma-contraction.jl)
 const MIN_N = 5          # configurations of a kernel in a TC to show its median
 
 gpu = model_gpu()
@@ -39,7 +39,8 @@ suite = generate_problems()
 tc_of = Dict(p.name => i for (i, p) in enumerate(suite))
 problems = Dict(p.name => p for p in suite)
 
-df = DataFrame(Arrow.Table(SWEEP))
+# (several samples, e.g. a sample of the design TCs added later: configs.arrow files separated by commas)
+df = vcat((DataFrame(Arrow.Table(String(f))) for f in split(SWEEP, ','))...; cols = :union)
 df = df[in.(df.status, Ref(STATUSES)) .& .!ismissing.(df.time), :]
 df = df[isfinite.(df.time) .& (df.time .> 0), :]
 hassrc = hasproperty(df, :source)
@@ -89,7 +90,7 @@ end
 println("(per kernel: the median of measured/estimated relative to the TC's singlestage configurations, ",
         "and how many; winner: its source, the same ratio, and its estimate over the best estimate among the TC's)")
 
-groups = [("design TCs (8-14, 19-30)", DESIGN), ("held out: 1-7, 15-18", [1:7; 15:18]), ("held out: 31-48", collect(31:48))]
+groups = [("design TCs", DESIGN), ("held out: 1-7, 15-18", setdiff([1:7; 15:18], DESIGN)), ("held out: 31-48", setdiff(31:48, DESIGN))]
 println("\nper group of TCs: the median over its TCs (TCs with at least $MIN_N configurations of the kernel)")
 @printf("%-26s %s\n", "", join((@sprintf("%-11s", s) for s in SHORT), ""))
 for (label, tcs) in groups

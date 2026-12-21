@@ -28,6 +28,15 @@ include("../configs/configs.jl")
 include(joinpath(@__DIR__, "machine-profile.jl"))
 apply_machine_profile!()
 
+# The design TCs of the cost model's calibration (21 December 2026): the TCs calibrate-factors.jl
+# fits on, which model-rank.jl and model-residuals.jl show apart from the held-out ones. By
+# default revision 3's, 8-14 and 19-30; GK_DESIGN_TCS another list (commas or colons, as qsub -v
+# allows; GK_CALIB_TCS, calibrate-factors.jl's earlier name for it, still counts). Revision 4 of the
+# A100's and H100's factors adds TC31, 37 and 44 (MODEL-ORDER.md, "Calibration per GPU").
+const DESIGN_TCS = let s = strip(get(ENV, "GK_DESIGN_TCS", get(ENV, "GK_CALIB_TCS", "")))
+    isempty(s) ? [8:14; 19:30] : parse.(Int, split(s, r"[,:]"; keepempty = false))
+end
+
 # GK_PROBLEMS selects contractions by their number in the TCCG suite (1-48, the order of
 # test/benchmark-suite.json), e.g. GK_PROBLEMS=13,14,20; unset or empty means all of them.
 function generate_problems()

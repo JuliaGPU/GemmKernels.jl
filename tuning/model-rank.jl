@@ -94,8 +94,8 @@ bs = [(a, o) for (a, o) in zip(sa, so) if a > 0 && o > 0]
 isempty(bs) || @printf("the winners' tile shapes, over %d TCs ranked by both: geometric mean rank %.0f with Ada's throughputs, %.0f with this GPU's; earlier for %d TCs, later for %d\n",
                        length(bs), gm(first.(bs)), gm(last.(bs)), count(x -> x[2] < x[1], bs), count(x -> x[2] > x[1], bs))
 
-# the design TCs (8-14, 19-30, on which calibrate-factors.jl fits) and the held-out ones apart
-for (label, sel) in (("design TCs (8-14, 19-30)", t -> t in 8:14 || t in 19:30), ("held-out TCs", t -> !(t in 8:14 || t in 19:30)))
+# the design TCs (on which calibrate-factors.jl fits; GK_DESIGN_TCS) and the held-out ones apart
+for (label, sel) in (("design TCs ($(join(DESIGN_TCS, ' ')))", t -> t in DESIGN_TCS), ("held-out TCs", t -> !(t in DESIGN_TCS)))
     idx = findall(sel, tcn)
     @printf("%s: winners not in the first 200,000: %d with Ada's throughputs, %d with this GPU's; tile shapes not: %d and %d",
             label, count(i -> ra[i] == 0, idx), count(i -> ro[i] == 0, idx), count(i -> sa[i] == 0, idx), count(i -> so[i] == 0, idx))
