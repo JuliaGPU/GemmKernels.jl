@@ -471,6 +471,55 @@ end
     end
 end
 
+# split-K: a consumer's accumulators (as stage_acc!'s) as FP32 partial sums into the workspace,
+# row-major per part (`base`: the part's offset), within the matrix only
+@generated function store_partials!(ws, acc::NTuple{R,Float32}, base::Int, row0::Int, col0::Int,
+                                    MR::Int, NR::Int) where {R}
+    ex = Expr(:block, Expr(:meta, :inline))
+    for j in 0:(R ÷ 4)-1
+        push!(ex.args, quote
+            col = col0 + $(8j)
+            if col < NR
+                c1ok = col + 1 < NR
+                if row0 < MR
+                    @inbounds ws[base + row0 * NR + col + 1] = acc[$(4j + 1)]
+                    c1ok && @inbounds(ws[base + row0 * NR + col + 2] = acc[$(4j + 2)])
+                end
+                if row0 + 8 < MR
+                    @inbounds ws[base + (row0 + 8) * NR + col + 1] = acc[$(4j + 3)]
+                    c1ok && @inbounds(ws[base + (row0 + 8) * NR + col + 2] = acc[$(4j + 4)])
+                end
+            end
+        end)
+    end
+    push!(ex.args, :(return nothing))
+    return ex
+end
+
+"""
+    Hopper.splitk_reduce_kernel(d, rowoff, coloff, ws, alpha, P, MR, NR)
+
+Split-K's second step: D[rowoff[i] + coloff[j]] = alpha * the sum of the P parts' partial sums
+of element (i, j) in the workspace, in FP32.
+"""
+function splitk_reduce_kernel(d, rowoff, coloff, ws, alpha::Float32, P32::Int32, MR32::Int32, NR32::Int32)
+    P, MR, NR = Int(P32), Int(MR32), Int(NR32)
+    n = MR * NR
+    i = Int((blockIdx().x - 1) * blockDim().x + threadIdx().x - 1)
+    stride = Int(gridDim().x * blockDim().x)
+    while i < n
+        row = i ÷ NR
+        col = i - row * NR
+        s = 0f0
+        for q in 0:P-1
+            s += @inbounds ws[q * n + i + 1]
+        end
+        @inbounds d[rowoff[row + 1] + coloff[col + 1] + 1] = Float16(alpha * s)
+        i += stride
+    end
+    return
+end
+
 """
     Hopper.gemm_kernel(d, rowoff, coloff, alpha, tma, tmb, KT, MR, NR, Val(BM), Val(BN), Val(S),
                        Val(KEEP1), Val(G), Val(VEC8), Val(TA), Val(TB), Val(RDEC), Val(REPI),
@@ -484,16 +533,21 @@ NR x K); KT K-tiles of 64. Warpgroup 0 is the producer (thread 0 issues the TMA 
 stages), warpgroups 1 to BM ÷ 64 the consumers, and the epilogue either warps 1-3 of the
 producer's warpgroup (EPIWG false) or a warpgroup of its own after the consumers. KEEP1: a
 consumer keeps one group of wgmmas in flight while it waits for the next stage. setmaxnreg:
-producer RDEC, epilogue warpgroup REPI, consumers RINC registers per thread (0: none).
-Launch it through [`plan_gemm`](@ref).
+producer RDEC, epilogue warpgroup REPI, consumers RINC registers per thread (0: none). Split-K
+(SPLIT; P parts of KC K-tiles, part-major work items): the consumers store FP32 partial sums into
+the workspace `ws` instead of handing their tiles to the epilogue, and
+[`splitk_reduce_kernel`](@ref) sums them into D. Launch it through [`plan_gemm`](@ref).
 """
 function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64, KT32::Int32,
-                     MR32::Int32, NR32::Int32, ::Val{BM}, ::Val{BN}, ::Val{S}, ::Val{KEEP1}, ::Val{G},
-                     ::Val{VEC8}, ::Val{TA}, ::Val{TB}, ::Val{RDEC}, ::Val{REPI}, ::Val{RINC},
-                     ::Val{EPIWG}, ::Val{ILV}) where {BM,BN,S,KEEP1,G,VEC8,TA,TB,RDEC,REPI,RINC,EPIWG,ILV}
+                     MR32::Int32, NR32::Int32, ws, P32::Int32, KC32::Int32, ::Val{BM}, ::Val{BN}, ::Val{S},
+                     ::Val{KEEP1}, ::Val{G}, ::Val{VEC8}, ::Val{TA}, ::Val{TB}, ::Val{RDEC}, ::Val{REPI},
+                     ::Val{RINC}, ::Val{EPIWG}, ::Val{ILV},
+                     ::Val{SPLIT}) where {BM,BN,S,KEEP1,G,VEC8,TA,TB,RDEC,REPI,RINC,EPIWG,ILV,SPLIT}
     KT, MR, NR = Int(KT32), Int(MR32), Int(NR32)
+    P, KC = Int(P32), Int(KC32)            # split-K: P parts of KC K-tiles (P = 1: KC = KT)
     TM, TN = cld(MR, BM), cld(NR, BN)
     NT = TM * TN
+    NW = NT * P                            # work items: part-major, the tiles in tile_mn's order
     NC = BM ÷ 64
     SP = BN + 8                                        # the staging tile's row pitch, in halves
     sm, base = aligned_dynamic_smem(S * (BM + BN) * 128 + BM * SP * 2, 1024)
@@ -518,29 +572,33 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
     if wg == 0
         RDEC > 0 && setmaxnreg_dec(Val(RDEC))
         if !EPIWG && t >= 32
-            # (EPIWG false: the producer warpgroup's warps 1-3 are the epilogue)
+            # (EPIWG false: the producer warpgroup's warps 1-3 are the epilogue; with split-K the
+            # consumers store their partial sums themselves)
+            SPLIT && return
             epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 32, Val(96), TM, TN, NT, MR, NR,
                            Val(BM), Val(BN), Val(G), Val(VEC8))
         elseif t == 0
             it = 0
             s, ph = 0, UInt32(0)
-            tile = blockIdx().x - 1
-            while tile < NT
-                tm, tn = tile_mn(tile, TM, TN, Val(G))
+            w = blockIdx().x - 1
+            while w < NW
+                part = w ÷ NT
+                tm, tn = tile_mn(w - part * NT, TM, TN, Val(G))
                 m0, n0 = tm * BM, tn * BN
-                for kt in 0:KT-1
+                for kt in part*KC:min(KT, (part + 1) * KC)-1
                     it >= S && mbar_wait(empty0 + u32(8s), ph ⊻ UInt32(1))
                     load_stage!(base, full0, tma, tmb, s, kt, m0, n0, Val(BM), Val(BN), Val(S), Val(TA), Val(TB), Val(ILV))
                     it += 1
                     s, ph = next_stage(s, ph, Val(S))
                 end
-                tile += gridDim().x
+                w += gridDim().x
             end
         end
         return
     elseif EPIWG && wg == NC + 1
         # the epilogue warpgroup
         REPI > 0 && setmaxnreg_dec(Val(REPI))
+        SPLIT && return
         epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 128 * (NC + 1), Val(128), TM, TN, NT, MR, NR,
                        Val(BM), Val(BN), Val(G), Val(VEC8))
         return
@@ -548,13 +606,15 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
     RINC > 0 && setmaxnreg_inc(Val(RINC))
     c = wg - 1
     tw = t % 128
-    w, l = tw ÷ 32, tw % 32
+    wq, l = tw ÷ 32, tw % 32
     s, ph, sp = 0, UInt32(0), 0
     n = 0
-    tile = blockIdx().x - 1
-    while tile < NT
+    w = blockIdx().x - 1
+    while w < NW
+        part = w ÷ NT
+        k0 = part * KC
         acc = ntuple(_ -> 0f0, Val(BN ÷ 2))
-        for kt in 0:KT-1
+        for kt in k0:min(KT, k0 + KC)-1
             mbar_wait(full0 + u32(8s), ph)
             wgmma_fence()
             acc = mma_ktile(acc, stage_a(base, s, Val(BM), Val(BN), Val(S), Val(ILV)) + u32(c * 64 * 128),
@@ -562,7 +622,7 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             wgmma_commit()
             if KEEP1
                 wgmma_wait(Val(1))
-                kt >= 1 && tw == 0 && mbar_arrive(empty0 + u32(8sp))
+                kt > k0 && tw == 0 && mbar_arrive(empty0 + u32(8sp))
             else
                 wgmma_wait(Val(0))
                 tw == 0 && mbar_arrive(empty0 + u32(8s))
@@ -574,11 +634,16 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             wgmma_wait(Val(0))
             tw == 0 && mbar_arrive(empty0 + u32(8sp))
         end
-        n >= 1 && mbar_wait(epi_empty, u32((n - 1) & 1))     # the epilogue is done with the last tile
-        stage_acc!(sbase, acc, alpha, 64c + 16w + l ÷ 4, 2 * (l % 4), Val(BN))
-        mbar_arrive(epi_full)
-        n += 1
-        tile += gridDim().x
+        if SPLIT
+            tm, tn = tile_mn(w - part * NT, TM, TN, Val(G))
+            store_partials!(ws, acc, part * MR * NR, tm * BM + 64c + 16wq + l ÷ 4, tn * BN + 2 * (l % 4), MR, NR)
+        else
+            n >= 1 && mbar_wait(epi_empty, u32((n - 1) & 1))     # the epilogue is done with the last tile
+            stage_acc!(sbase, acc, alpha, 64c + 16wq + l ÷ 4, 2 * (l % 4), Val(BN))
+            mbar_arrive(epi_full)
+            n += 1
+        end
+        w += gridDim().x
     end
     return
 end
@@ -601,9 +666,14 @@ struct GemmPlan{K,A}
     shmem::Int
     keep::Any                   # the tensor maps, the operands (their memory) and the tables
     config::NamedTuple
+    post::Any                   # split-K: the reduction of the parts into D (a closure), or nothing
 end
 
-(p::GemmPlan)() = p.kernel(p.args...; threads = p.threads, blocks = p.blocks, shmem = p.shmem)
+function (p::GemmPlan)()
+    p.kernel(p.args...; threads = p.threads, blocks = p.blocks, shmem = p.shmem)
+    p.post === nothing || p.post()
+    return
+end
 
 Base.show(io::IO, p::GemmPlan) = print(io, "Hopper.GemmPlan(", p.config, "; ", p.blocks, " blocks of ", p.threads,
                                        " threads, ", p.shmem, " bytes of shared memory)")
@@ -616,7 +686,7 @@ GEMMs of TCCG TC20-30 and plain GEMMs): tiles of 128 x 256, 3 stages, the epilog
 producer's warpgroup, setmaxnreg 56 / 224.
 """
 const DEFAULT_CONFIG = (BM = 128, BN = 256, S = 3, G = 8, KEEP1 = true, EPIWG = false,
-                        RDEC = 56, REPI = 56, RINC = 224, ILV = false)
+                        RDEC = 56, REPI = 56, RINC = 224, ILV = false, SPLITK = 1)
 
 # opt-in shared memory per block on compute capability 9.0
 const MAX_SHMEM = 227 * 1024
@@ -631,7 +701,10 @@ MR with leading dimension `lda`, or MR x K if TA) and the B-role operand `b` (K 
 if TB), and returns a [`GemmPlan`](@ref). The operands may be any device arrays (or views) whose
 memory starts at `pointer(a)`, 16-byte aligned, with leading dimensions that are multiples of 8.
 VEC8 (16-byte stores of D; default: worked out from the tables) needs D's columns in runs of 8
-contiguous elements, 16-byte aligned. `config`: the fields of [`DEFAULT_CONFIG`](@ref).
+contiguous elements, 16-byte aligned. `config`: the fields of [`DEFAULT_CONFIG`](@ref); with
+`SPLITK` > 1 the K-tiles are split into that many parts (fewer where they would be empty), for
+outputs with too few tiles to fill the GPU, at the cost of a workspace of FP32 partial sums and a
+second kernel that sums them.
 """
 function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVector{Int32}, alpha,
                    a::CC.StridedCuArray{Float16}, lda::Integer, b::CC.StridedCuArray{Float16}, ldb::Integer,
@@ -642,7 +715,8 @@ function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVecto
     cfg = merge(DEFAULT_CONFIG, values(config))
     keys(cfg) == keys(DEFAULT_CONFIG) ||
         throw(ArgumentError("unknown configuration fields $(setdiff(keys(cfg), keys(DEFAULT_CONFIG)))"))
-    (; BM, BN, S, G, KEEP1, EPIWG, RDEC, REPI, RINC, ILV) = cfg
+    (; BM, BN, S, G, KEEP1, EPIWG, RDEC, REPI, RINC, ILV, SPLITK) = cfg
+    SPLITK >= 1 || throw(ArgumentError("SPLITK = $SPLITK: at least 1"))
     BM in (64, 128, 192) || throw(ArgumentError("BM = $BM: 64, 128 or 192 (64 rows per consumer warpgroup)"))
     BN in (64, 128, 192, 256) || throw(ArgumentError("BN = $BN: 64, 128, 192 or 256 (wgmma's N)"))
     S >= 1 && G >= 1 || throw(ArgumentError("S = $S, G = $G: at least 1"))
@@ -670,9 +744,15 @@ function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVecto
         VEC8 = reinterpret(UInt, pointer(d)) % 16 == 0 && NR % 8 == 0 && all(x -> x % 8 == 0, view(ro, 1:MR)) &&
                all(i -> co[i] == co[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && co[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, 1:NR)
     end
-    args = (d, rowoff, coloff, Float32(alpha), devaddr(tma), devaddr(tmb), Int32(cld(K, 64)), Int32(MR), Int32(NR),
-            Val(BM), Val(BN), Val(S), Val(KEEP1), Val(G), Val(VEC8), Val(TA), Val(TB), Val(RDEC), Val(REPI),
-            Val(RINC), Val(EPIWG), Val(ILV))
+    # split-K: P parts of KC K-tiles each (no empty part), FP32 partial sums in a workspace
+    KT = cld(K, 64)
+    KC = cld(KT, SPLITK)
+    P = cld(KT, KC)
+    MR * NR * P < typemax(Int32) || throw(ArgumentError("split-K: a workspace of $(MR * NR * P) elements"))
+    ws = CuArray{Float32}(undef, P > 1 ? P * MR * NR : 1)
+    args = (d, rowoff, coloff, Float32(alpha), devaddr(tma), devaddr(tmb), Int32(KT), Int32(MR), Int32(NR),
+            ws, Int32(P), Int32(KC), Val(BM), Val(BN), Val(S), Val(KEEP1), Val(G), Val(VEC8), Val(TA), Val(TB),
+            Val(RDEC), Val(REPI), Val(RINC), Val(EPIWG), Val(ILV), Val(P > 1))
     shmem = S * (BM + BN) * 128 + BM * (BN + 8) * 2 + 1024
     shmem <= MAX_SHMEM || throw(ArgumentError("$S stages of $BM x $BN: $shmem bytes of shared memory, more than $MAX_SHMEM"))
     # @static: CUDA.jl 5's @cuda rejects the arch keyword when the macro expands, before available() can refuse
@@ -682,8 +762,15 @@ function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVecto
         @cuda launch = false arch = SM90A maxthreads = nthreads gemm_kernel(args...)
     end
     attributes(k.fun)[CC.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = shmem
-    blocks = min(cld(MR, BM) * cld(NR, BN), sms)
-    return GemmPlan(k, args, nthreads, blocks, shmem, (tma, tmb, a, b), merge(cfg, (; TA, TB, VEC8)))
+    blocks = min(cld(MR, BM) * cld(NR, BN) * P, sms)
+    post = nothing
+    if P > 1
+        rargs = (d, rowoff, coloff, ws, Float32(alpha), Int32(P), Int32(MR), Int32(NR))
+        rk = @cuda launch = false splitk_reduce_kernel(rargs...)
+        rblocks = min(cld(MR * NR, 256), 8 * sms)
+        post = () -> rk(rargs...; threads = 256, blocks = rblocks)
+    end
+    return GemmPlan(k, args, nthreads, blocks, shmem, (tma, tmb, a, b, ws), merge(cfg, (; TA, TB, VEC8, SPLITK = P)), post)
 end
 
 """
