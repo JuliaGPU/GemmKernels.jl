@@ -27,6 +27,9 @@ Base.:(*)(x::Integer, ::Int32Literal) = Int32(x)
 const PERMUTE_ROWS = 8          # warps per block (threads: 32 x PERMUTE_ROWS)
 const PERMUTE_ROWS_PER_WARP = 4 # rows a warp copies in the first case
 const PERMUTE_SEGMENT = 1024    # elements of a row per block in the first case
+# permute_rows_vec_kernel: steps a warp copies at once, warps per block
+const PERMUTE_VEC_STEPS = Ref(4)
+const PERMUTE_VEC_WARPS = Ref(16)
 
 # the offsets in src and dst of the element whose indices in the modes `skip` does not mark are
 # given by `rest` (0-based, counted over those modes in src order). Unrolled at compile time, so
@@ -312,33 +315,55 @@ end
 # MN-major operands takes them), 2-byte accesses with 32 - 8 lanes idle in every third step:
 # 164 us for the two operands of TC20 on an H100 NVL, against 93 for cuTENSOR's and 71 for a
 # plain copy (hopper-ttgt job 43140108).
+# A warp works out the dst offsets of U x 32 ÷ W rows at once, then issues U loads before U
+# stores (PERMUTE_VEC_STEPS), in blocks of PERMUTE_VEC_WARPS warps: on the H100 NVL, for five
+# permutations of a 72^4 FP16 tensor that keep mode 1 first, U = 4 and 16 warps took 40.6 us
+# per permutation (geometric mean; 95% of a plain copy's speed), U = 1 and 8 warps 54.8 us
+# (p176, job 43140269; 1, 2, 4, 8 and 10 steps, 8 and 16 warps, and a persistent grid tried).
 function permute_rows_vec_kernel(dstp::Core.LLVMPtr{V}, srcp::Core.LLVMPtr{V}, ext::NTuple{N,Int32},
                                  sstride::NTuple{N,Int32}, dstride::NTuple{N,Int32}, rows::Int32,
-                                 W::Int32, epw::Int32) where {V,N}
+                                 W::Int32, epw::Int32, ::Val{U}, ::Val{NW}) where {V,N,U,NW}
     lane = threadIdx().x - 1I32           # 0:31
-    wy = threadIdx().y                    # 1:PERMUTE_ROWS
-    warp = (blockIdx().x - 1I32) * Int32(PERMUTE_ROWS) + wy - 1I32
-    nwarps = gridDim().x * Int32(PERMUTE_ROWS)
+    wy = threadIdx().y                    # 1:NW
+    warp = (blockIdx().x - 1I32) * Int32(NW) + wy - 1I32
+    nwarps = gridDim().x * Int32(NW)
     skip1 = ntuple(i -> i == 1, Val(N))
     if W <= 32I32
-        offs = CuStaticSharedArray(Int32, (32, PERMUTE_ROWS))
-        R = 32I32 ÷ W                     # rows per warp and step
+        offs = CuStaticSharedArray(Int32, (32 * U, NW))
+        R = 32I32 ÷ W                     # rows per warp and copy
+        RU = R * Int32(U)                 # rows per warp and step
         k = lane ÷ W
-        w = lane - k * W
-        r = warp * R
+        w = lane - k * W                  # (lanes with k >= R idle: 32 is not a multiple of W)
+        r = warp * RU
         while r < rows                    # (the same for the whole warp)
-            if lane < R && r + lane < rows
-                _, o = permute_base_masked(r + lane, ext, sstride, dstride, skip1)
-                @inbounds offs[lane + 1I32, wy] = o ÷ epw
+            j = lane
+            while j < RU
+                if r + j < rows
+                    _, o = permute_base_masked(r + j, ext, sstride, dstride, skip1)
+                    @inbounds offs[j + 1I32, wy] = o ÷ epw
+                end
+                j += 32I32
             end
             sync_warp()
-            row = r + k
-            if k < R && row < rows
-                x = unsafe_load(srcp, row * W + w + 1I32, Val(sizeof(V)))
-                unsafe_store!(dstp, x, @inbounds(offs[k + 1I32, wy]) + w + 1I32, Val(sizeof(V)))
+            # U loads, then U stores: more loads in flight (an idle or out-of-range lane loads
+            # row 0's word w instead, which exists, and stores nothing)
+            # (in a let: the closures must not capture r and w, which are assigned more than
+            # once in this function: Julia would box them, which GPU code cannot have)
+            let r = r, w = w, k = k, R = R
+                xs = ntuple(Val(U)) do u
+                    row = r + Int32(u - 1) * R + k
+                    unsafe_load(srcp, (k < R && row < rows ? row : 0I32) * W + w + 1I32, Val(sizeof(V)))
+                end
+                ntuple(Val(U)) do u
+                    row = r + Int32(u - 1) * R + k
+                    if k < R && row < rows
+                        unsafe_store!(dstp, xs[u], @inbounds(offs[Int32(u - 1) * R + k + 1I32, wy]) + w + 1I32, Val(sizeof(V)))
+                    end
+                    nothing
+                end
             end
             sync_warp()
-            r += nwarps * R
+            r += nwarps * RU
         end
     else
         r = warp
@@ -533,11 +558,12 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
         if ws > 0
             V = PERMUTE_WORD_TYPES[ws]
             W = mext[1] * sizeof(T) ÷ ws
-            units = W <= 32 ? cld(rows, 32 ÷ W) : rows        # warp steps
-            blocks = clamp(cld(units, PERMUTE_ROWS), 1, 65535)
-            @cuda threads = (32, PERMUTE_ROWS) blocks = blocks permute_rows_vec_kernel(
+            U, NW = PERMUTE_VEC_STEPS[], PERMUTE_VEC_WARPS[]
+            units = W <= 32 ? cld(rows, (32 ÷ W) * U) : rows  # warp steps
+            blocks = clamp(cld(units, NW), 1, 65535)
+            @cuda threads = (32, NW) blocks = blocks permute_rows_vec_kernel(
                 reinterpret(CuPtr{V}, pointer(dst)), reinterpret(CuPtr{V}, pointer(src)),
-                ext32, sstride32, dstride32, Int32(rows), Int32(W), Int32(ws ÷ sizeof(T)))
+                ext32, sstride32, dstride32, Int32(rows), Int32(W), Int32(ws ÷ sizeof(T)), Val(U), Val(NW))
             return dst
         end
         per_block = PERMUTE_ROWS * PERMUTE_ROWS_PER_WARP
