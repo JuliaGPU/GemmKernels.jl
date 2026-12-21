@@ -190,12 +190,15 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # generated code depends on: the kernel function itself (the config does not
         # contain it), the target device, and the GemmKernels code (module_build_id
         # changes whenever GemmKernels or one of its dependencies is recompiled), and the
-        # tile loop mode (Tiling.tile_loop_mode, which is set at run time).
+        # tile loop mode (Tiling.tile_loop_mode, which is set at run time), and LLVM's options
+        # of this session (JULIA_LLVM_ARGS, read when Julia starts: e.g. the pragma unroll
+        # threshold, which decides whether the fragment loops are unrolled).
         loop_mode = Tiling.tile_loop_mode()
         id = hash((Base.module_build_id(GemmKernels), pkgversion(CUDA), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
                    maxregs === nothing ? () : (:maxregs, maxregs),
-                   (:tile_loops, loop_mode), (:prefetch, AsyncCopy.prefetch_size())))
+                   (:tile_loops, loop_mode), (:prefetch, AsyncCopy.prefetch_size()),
+                   (:llvm_args, get(ENV, "JULIA_LLVM_ARGS", ""))))
         tmpdir = something(KERNEL_CACHE_DIR[], get_scratch!(GemmKernels, "matmul_cache"))
         path = joinpath(tmpdir, "matmul_$(id).ptx")
         LAST_KERNEL_CACHE_PATH[] = path
