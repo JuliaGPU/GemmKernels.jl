@@ -270,3 +270,147 @@ padding) instead of the estimate. The estimate remains where nothing was measure
 2. **GPU runs** (`tuning/compare-orders.sh`, `tuning/compare-orders.jl`): every held-out TC is
    tuned once per strategy with the same time budget, in alternating order, with the full,
    current search space; the measure is the best time found after a given time.
+
+## Calibration per GPU (20 December 2026)
+
+Revision 2's factors and the throughputs in `GPUInfo` (256 FP16 multiply-adds with FP32
+accumulation, 128 bytes from shared memory and 14 from the L2 per SM and cycle) were taken on
+the RTX 6000 Ada. On an A100 and an H100 the order misses most winners: of the 48 TCs of each
+GPU's first sweep (22 minutes per TC, phase 3; `hpc/gk-sweep.pbs`), phase 3's winner is among
+the model's first 200,000 configurations for 16 (A100) and 10 (H100), and its tile shape for 22
+and 13 (`tuning/model-rank.jl`). Nearly all the others are pipelined kernels with asynchronous
+copies, which the model estimates at 1.5-3.2 times its best. The sweeps found them through the
+random share of the order, refinement and seeding.
+
+1. **Throughputs, measured** (`tuning/gpu-throughputs.jl`, about a minute): per SM, on the SM's
+   own cycle counter (so independent of the clock the GPU runs at), with 2 blocks of 8 warps per
+   SM on all SMs at once: WMMA 16x16x16 FP16 -> FP32 on four independent accumulators;
+   conflict-free 32-bit shared-memory loads, eight per iteration; 16-byte L2 loads that bypass
+   the L1 (`ld.global.cg`) from a buffer that fits in the L2, two per iteration. The median over
+   the SMs, which agree within 2%:
+
+   | GPU | tensor | shared | L2 |
+   |---|---|---|---|
+   | (RTX 6000 Ada, the model's values) | 256 | 128 | 14 |
+   | A100-SXM4-80GB | 1,023 | 126 | 15.6 |
+   | H100 NVL | 1,353 | 126 | 17.4 |
+
+   The A100's 1,023 matches its theoretical 1,024 (312 TFLOPS / 108 SMs / 1.41 GHz / 2); the
+   H100's is about two thirds of its 2,048, the share `mma.sync` reaches (`wgmma` reaches the
+   rest). `GK_MODEL_THROUGHPUTS=tensor,shared,global` gives them to the model (unset: the Ada
+   values). Alone they do not bring the winners forward: on the A100 the winners' tile shapes
+   come later (geometric mean rank 116 against 58, over the 19 TCs ranked either way), on the
+   H100 about as late (1,177 against 1,113); the per-kernel factors dominate.
+2. **Factors, fitted per GPU** (`tuning/calibrate-factors.jl`): for every configuration a sweep on
+   that GPU timed in the design TCs (8-14, 19-30, as revision 3; the held-out TCs stay out), the
+   model's estimate without the factors (with the GPU's own throughputs), and log(measured /
+   estimated time) = TC + kernel + edge, fitted by median polish (robust, like revision 2's Huber
+   regression). The kernel terms, relative to singlestage, and the partial edge term become the
+   factors, written to a file that `GK_MODEL_FACTORS` reads (unset: revision 2's).
+
+   *Which configurations.* Revision 2 fitted on a uniform random sample. A sweep in the model's
+   order times configurations for different reasons, recorded in its `source` column: the model's
+   order and its random share (chosen without knowing how anything like them ran), and refinement
+   and seeding (the neighbours and earlier winners of configurations that ran fast). The first
+   version fitted on all of them within 3 times each TC's fastest, and gave factors near 1 (A100:
+   0.95-1.14, H100: 1.02-1.20, against revision 2's 1.79-2.37), which made the order worse, not
+   better: the winners' tile shapes ranked at a geometric mean of about 30,000 instead of 116
+   (A100) and 14,000 instead of 1,177 (H100), and the winners themselves missed the first 200,000
+   for 38 and 41 of 48 TCs, design and held-out TCs alike. Both choices select on the outcome:
+   refinement adds the fast neighbours of fast configurations, and the cut at 3 times keeps only
+   the fast ones of each kernel. For the kernels whose configurations vary most, the asynchronous
+   ones, that leaves their best, which then look as fast as singlestage's typical configuration,
+   and the order puts thousands of their untimed (and mostly slow) configurations ahead of the
+   winners. So the fit now takes only the model's order and its random share
+   (`GK_CALIB_SOURCES=model,random`) and no cut on the time (`GK_CALIB_WITHIN`): a choice by the
+   model's estimate is a cut on the predictor, which leaves the fit unbiased. The script also
+   prints the first version's fit and the fit per source, and how widely each kernel's
+   configurations scatter around the fit: a factor per kernel can only rank well if that
+   scatter is small, and a wide one points at a property of the configuration the model lacks.
+   *Too few unbiased configurations.* On the H100's sweep (job 43139898) that leaves 3,738
+   configurations of the design TCs (model 3,565, random 173; refine 2,961 and related 145 left
+   out), and nearly all of them singlestage: the sweep followed revision 2's order, which puts the
+   asynchronous kernels last, so they come almost only from the random share, 27-32 per kernel
+   (the double-buffered ones and pipelined_ng 2-18, too few to fit). Their factors came out at
+   0.88-1.08, with a scatter of 0.72-1.42 times the fit (10th to 90th percentile), and the
+   winners still missed the first 200,000 for 40 of 48 TCs. The random share alone gives
+   1.21-1.36, refinement 1.17-1.25. So a sweep's leftovers cannot calibrate the kernels its order
+   ranks low; a calibration per GPU needs a sample of its own, uniform over the configurations
+   (as revision 2's 8,936 on the RTX 6000 Ada), a few hours of measurement per GPU (4 below).
+3. **Check** (`tuning/model-rank.jl`): the ranks of the sweep's winners in the full order with
+   the GPU's throughputs and factors, against those the sweep ran with; the held-out TCs show
+   whether the factors generalise.
+4. **A sample of its own** (21 December 2026; `hpc/gk-random.pbs`, HPC-UGent jobs 15808969 and
+   43140162): the tuner in random order only (`GK_STRATEGY=random`, no refinement), 15 minutes
+   per design TC, every configuration measured until it was found slow, which then keeps the
+   time the tuner stopped at; 2,054 (A100) and 2,208 (H100) configurations of the design TCs,
+   88-463 per kernel, fitted with the slow ones included (`GK_CALIB_SOURCES=random
+   GK_CALIB_STATUS=success,slow`) and the GPU's measured throughputs. The factors agree between
+   the two GPUs: the pipelined kernels 1.28-1.71 times singlestage's estimate (revision 2:
+   1.79-2.37), partial edges 0.88-0.90 (0.87).
+
+   | kernel | A100 | H100 |
+   |---|---|---|
+   | pipelined | 1.53 | 1.63 |
+   | pipelined_ng | 1.36 | 1.51 |
+   | pipelined_async_2 / 3 / 4 | 1.55 / 1.58 / 1.42 | 1.55 / 1.71 / 1.49 |
+   | pipelined_async_db_2 / 3 / 4 | 1.50 / 1.28 / 1.36 | 1.68 / 1.53 / 1.54 |
+   | partial edge | 0.90 | 0.88 |
+
+   The fit leaves a wide scatter: the median configuration is 1.43 (H100) and 1.58 (A100) times
+   off, and the middle 80% within 0.47-2.12 and 0.42-2.62 times the fit, about the same for every
+   kernel, and not explained by the slices, BLOCK_K, the warp tile, the operation shape, split-K,
+   indexing, edge, the layouts or the CTA swizzle (on the H100's sample, nearly every value's
+   median within 0.8-1.2 of the fit, the spread within each value as wide; the exceptions are
+   blocks of 1,024 threads, 256 x 256 tiles and 16 x 64 warp tiles, 1.3, 1.6 and 1.4 times slower
+   than estimated). With these factors the order puts the winners earlier on both
+   GPUs (model-rank.jl, the sweeps' winners, ranked with the GPU's measured throughputs and, as
+   the columns marked Ada, an Ada SM's; geometric means over the TCs ranked either way):
+
+   | | A100, first fit (2) | A100, sample | H100, first fit (2) | H100, sample |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48), measured / Ada | 38 / 35 | 35 / 28 | 40 / 42 | 35 / 35 |
+   | winner's tile shape, rank, measured / Ada | 30,380 / 28,447 | 271 / 131 | 5,678 / 5,209 | 4,615 / 2,874 |
+   | the same, held-out TCs | 39,478 / 46,567 | 165 / 92 | 15,591 / 11,646 | 11,386 / 10,183 |
+
+   The columns marked Ada pair the factors with throughputs they were not fitted with. Fitted
+   again on the same samples with an Ada SM's throughputs (`hpc/gk-recalib.pbs`, jobs 15809172 and
+   43140244), the factors come out a little higher (A100 1.36-1.64, H100 1.57-1.81; partial edges
+   0.89), and the consistent pairs compare as follows:
+
+   | | A100, measured | A100, Ada | H100, measured | H100, Ada |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48) | 35 | 28 | 35 | 37 |
+   | winner's tile shape, rank | 271 | 99 | 4,615 | 2,404 |
+   | the same, held-out TCs | 165 | 73 | 11,386 | 7,726 |
+
+   So the tuner's factors on these GPUs are those fitted with an Ada SM's throughputs, which a
+   file in `tuning/model-factors/` gives together with them (`throughputs = 256,128,14`; taken
+   when `GK_MODEL_FACTORS` is unset; set but empty: revision 2's): with them the winners' tile
+   shapes rank earliest on both GPUs, and on the A100 the most winners fall within the first
+   200,000. As in 1, the measured throughputs serve the model less than the factors do. On the
+   H100 the winners of the TCs with six-mode tensors (31-46) remain beyond the first 200,000,
+   nearly all of them pipelined_async_2, which the model estimates at 1.8-2.8 times its best.
+   The residuals per TC (`tuning/model-residuals.jl` on h100-sweep1, all sources) show the
+   asynchronous kernels at 0.71-0.79 of their estimate relative to singlestage's in the design
+   TCs and at 0.48 in TC31-48. Selected on outcome as described in 2, these are too low
+   throughout, but the gap between the groups points at a property of TC31-48 (a short K, a 75 MB
+   output) that the model lacks; on the A100 the gap is smaller (0.72 against 0.61). Held out,
+   those TCs cannot set a factor; a design set with contractions of that shape could.
+5. **That design set** (revision 4; `hpc/gk-rev4.pbs`, jobs 15809223 and 43140265): TC31, 37 and
+   44 sampled in random order as in 4 (15 minutes each), added to the design TCs, and the factors
+   fitted again on both samples with an Ada SM's throughputs (A100 1.43-1.66, H100 1.50-1.85;
+   partial edges 0.88). Ranked with the 15 other TCs of 31-48 held out, against the factors of 4
+   under the same split (Ada columns):
+
+   | | A100, 4 | A100, revision 4 | H100, 4 | H100, revision 4 |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48) | 28 | 28 | 37 | 36 |
+   | held-out winners not in the first 200,000 | 11 | 11 | 20 | 20 |
+   | winner's tile shape, rank, held-out TCs | 78 | 60 | 7,726 | 8,037 |
+   | the same, all TCs | 99 | 112 | 2,404 | 1,966 |
+
+   Within the noise of each other, and on the H100 every held-out TC of 31-48 but TC47 stays
+   beyond the first 200,000, its winner estimated at 1.6-2.3 times the model's best either way.
+   The factors of 4 stay. Per-kernel factors cannot express what these contractions have in
+   common: the model needs a term of its own for them (open).
