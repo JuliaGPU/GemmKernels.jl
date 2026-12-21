@@ -34,7 +34,8 @@ using CUDA, GemmKernels, DataFrames, Adapt, JSON
 import Arrow
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
-const NVTX = CUDA.NVTX
+# (CUDA.jl 6: in CUDATools)
+const NVTX = isdefined(CUDA, :NVTX) ? getfield(CUDA, :NVTX) : getfield(getfield(CUDA, :CUDATools), :NVTX)
 
 configs = DataFrame(Arrow.Table(ARGS[1]))
 if "status" in names(configs)

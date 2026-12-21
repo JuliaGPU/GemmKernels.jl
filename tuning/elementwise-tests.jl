@@ -464,18 +464,18 @@ const EW_WORKER_CODE = quote
             params = create_params(config)
             args = prepare(EW_WORKER_PROBLEMS[i], ew_worker_data(i)...; params..., elementwise_op = spec, extra...)
             mplan = args.plan.matmulPlan
-            fun = CUDA.link(mplan.job, mplan.compiled)
-            attrs = CUDA.attributes(fun isa CuFunction ? fun : fun.fun)
-            regs = attrs[CUDA.FUNC_ATTRIBUTE_NUM_REGS]
-            local_bytes = attrs[CUDA.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]
+            fun, _ = GemmKernels.link_compiled(mplan.job, mplan.compiled)
+            attrs = CUDA.attributes(fun)
+            regs = attrs[GemmKernels.CUDA_INTERNALS.FUNC_ATTRIBUTE_NUM_REGS]
+            local_bytes = attrs[GemmKernels.CUDA_INTERNALS.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]
             cubin = tempname() * ".cubin"
             write(cubin, mplan.compiled.image)
             nvdisasm = ew_tool("nvdisasm")
             sass = nvdisasm === nothing ? "" : read(ignorestatus(`$nvdisasm -c $cubin`), String)
             rm(cubin; force = true)
             ptx = try
-                CUDA.GPUCompiler.JuliaContext() do ctx
-                    first(CUDA.GPUCompiler.compile(:asm, mplan.job))
+                GemmKernels.CUDA_INTERNALS.GPUCompiler.JuliaContext() do ctx
+                    first(GemmKernels.CUDA_INTERNALS.GPUCompiler.compile(:asm, mplan.job))
                 end
             catch
                 ""
@@ -506,7 +506,7 @@ const EW_COMPILE_WORKERS = parse(Int, get(ENV, "GK_EW_COMPILE_WORKERS", string(c
 function compile_workers_that_fit(data)
     EW_COMPILE_WORKERS <= 0 && return 0
     bytes = sum(sizeof, data)
-    room = CUDA.available_memory() - 2 * bytes - (1 << 30)
+    room = CUDA.free_memory() - 2 * bytes - (1 << 30)
     return clamp(floor(Int, room / (bytes + 700 * (1 << 20))), 0, EW_COMPILE_WORKERS)
 end
 function start_compile_workers(n)
