@@ -1,0 +1,17 @@
+# The cost model's calibration for the NVIDIA A100-SXM4-80GB (GK_MODEL_FACTORS; the tuner's default on
+# this GPU, see wmma-contraction.jl). Fitted by tuning/calibrate-factors.jl on a uniform random
+# sample of the design TCs (8-14, 19-30): 2,054 configurations timed in random order, 15 minutes
+# per TC, those found slow included with the time the tuner stopped at (HPC-UGent accelgor, job
+# 15808969, 21 December 2026; GK_CALIB_SOURCES=random GK_CALIB_STATUS=success,slow). The factors
+# hold with the throughputs below (tuning/gpu-throughputs.jl), with which they were fitted.
+throughputs = 1023,126,15.6
+pipelined = 1.5255
+pipelined_async_2 = 1.5526
+pipelined_async_3 = 1.5779
+pipelined_async_4 = 1.4234
+pipelined_async_db_2 = 1.4957
+pipelined_async_db_3 = 1.2836
+pipelined_async_db_4 = 1.3580
+pipelined_ng = 1.3640
+singlestage = 1.0000
+partial = 0.8990

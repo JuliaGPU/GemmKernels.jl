@@ -2371,7 +2371,9 @@ function main()
     if STRATEGY == "model"
         g = model_gpu()
         println("The cost model's GPU: $(g.sms) SMs; per SM and cycle $(g.tensor_macs) multiply-adds, $(g.shared_bytes) bytes " *
-                "from shared memory, $(g.global_bytes) from the L2$(MODEL_THROUGHPUTS === nothing ? " (an Ada SM's)" : " (GK_MODEL_THROUGHPUTS)")")
+                "from shared memory, $(g.global_bytes) from the L2$(MODEL_THROUGHPUTS === nothing ? " (an Ada SM's)" :
+                 isempty(get(ENV, "GK_MODEL_THROUGHPUTS", "")) ? " (the factors' file)" : " (GK_MODEL_THROUGHPUTS)"); " *
+                "per-kernel factors $(something(ModelOrder.MODEL_FACTORS.file, "of revision 2 (the RTX 6000 Ada's)"))")
     end
 
     # Ranking by cycles (GK_RANK=cycles): times are normalized to the GPU's maximum SM clock,

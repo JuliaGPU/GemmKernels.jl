@@ -6,7 +6,8 @@
 # revision 3; GK_CALIB_TCS overrides): the model's estimate without these factors (this GPU's
 # properties, GK_MODEL_THROUGHPUTS if set), and log(measured / estimated) = TC + kernel + edge,
 # fitted robustly (median polish). The factors, relative to singlestage's, go to a file for
-# GK_MODEL_FACTORS.
+# GK_MODEL_FACTORS, with the throughputs the estimates used (a `throughputs =` line: factors
+# fitted with one set of throughputs do not fit another).
 #
 # Which configurations: only those the sweep chose without having timed anything like them, by
 # the model's estimate or at random (GK_CALIB_SOURCES, default model,random; the source column),
@@ -123,6 +124,8 @@ end
 np = count(==("partial"), fit.e)
 @printf("%-23s %14d %12.3f %10s\n", "partial edge", np, ModelOrder.PARTIAL_FACTOR_REV2, np >= 20 ? @sprintf("%.3f", exp(fit.c["partial"])) : "(too few)")
 np >= 20 && push!(lines, @sprintf("partial = %.4f", exp(fit.c["partial"])))
-write(OUT, "# GK_MODEL_FACTORS for $(CUDA.name(device())), from $SWEEP (tuning/calibrate-factors.jl, design TCs $(join(DESIGN, ' ')), sources $(join(SOURCES, ',')), within $WITHIN)\n" *
+# (with the throughputs the estimates used: the factors are only right with them)
+write(OUT, "# GK_MODEL_FACTORS for $(CUDA.name(device())), from $SWEEP (tuning/calibrate-factors.jl, design TCs $(join(DESIGN, ' ')), sources $(join(SOURCES, ',')), statuses $(join(STATUSES, ',')), within $WITHIN)\n" *
+      @sprintf("throughputs = %g,%g,%g\n", gpu.tensor_macs, gpu.shared_bytes, gpu.global_bytes) *
       join(lines, '\n') * '\n')
 println("written: $OUT")

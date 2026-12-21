@@ -45,7 +45,7 @@ ada = ModelOrder.GPUInfo(; (f => getfield(measured, f) for f in fieldnames(Model
 println("the GPU: $(CUDA.name(device())), $(measured.sms) SMs")
 println("Ada's throughputs:  $(ada.tensor_macs), $(ada.shared_bytes), $(ada.global_bytes)")
 println("this GPU's:         $(measured.tensor_macs), $(measured.shared_bytes), $(measured.global_bytes)")
-println("per-kernel factors: ", isempty(get(ENV, "GK_MODEL_FACTORS", "")) ? "revision 2's (the RTX 6000 Ada's)" : ENV["GK_MODEL_FACTORS"],
+println("per-kernel factors: ", something(ModelOrder.MODEL_FACTORS.file, "revision 2's (the RTX 6000 Ada's)"),
         " (", join(("$k $(round(v; digits = 3))" for (k, v) in sort(collect(ModelOrder.MODEL_FACTORS.kernel))), ", "),
         "; partial $(round(ModelOrder.MODEL_FACTORS.partial; digits = 3)))")
 println("kernels: $KERNEL_STRINGS; indexing: $INDEXING_VALUES; edge: $EDGE_VALUES")

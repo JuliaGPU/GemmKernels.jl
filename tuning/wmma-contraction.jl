@@ -231,6 +231,20 @@ isdefined(GemmKernels.Tensors, :ALPHA_PLACEMENT) && (GemmKernels.Tensors.ALPHA_P
 const STRATEGY = get(ENV, "GK_STRATEGY", "random")
 STRATEGY in ("random", "model") || error("GK_STRATEGY must be random or model, not $STRATEGY")
 
+# The cost model's calibration for this GPU (21 December 2026): with GK_MODEL_FACTORS unset, the
+# tuner's file for this GPU if it has one, model-factors/<the GPU's name>.txt (the A100-SXM4-80GB's
+# and the H100 NVL's, fitted on a uniform random sample of the design TCs; MODEL-ORDER.md,
+# "Calibration per GPU"), with the throughputs they were fitted with (unless GK_MODEL_THROUGHPUTS
+# is set). GK_MODEL_FACTORS set but empty: revision 2's factors and an Ada SM's throughputs, on
+# any GPU. (The name from the device without a context: the tuner's workers load this file too;
+# GK_GPU_NAME where CUDA cannot tell.) The processes the tuner starts inherit the variable.
+model_factors_file(gpu) = joinpath(@__DIR__, "model-factors", replace(gpu, r"[^A-Za-z0-9.]+" => "-") * ".txt")
+if !haskey(ENV, "GK_MODEL_FACTORS")
+    let gpu = haskey(ENV, "GK_GPU_NAME") ? ENV["GK_GPU_NAME"] : (try CUDA.name(CUDA.CuDevice(0)) catch; "" end)
+        f = isempty(gpu) ? "" : model_factors_file(gpu)
+        isfile(f) && (ENV["GK_MODEL_FACTORS"] = f)
+    end
+end
 include(joinpath(@__DIR__, "model-order.jl"))
 
 config_iterator(problem) = STRATEGY == "model" ? ModelOrderIterator(problem, random_config_iterator(problem)) :
@@ -245,7 +259,10 @@ const SWIZZLES = ["horizontal-1", "horizontal-2", "horizontal-4", "horizontal-8"
 # this GPU, as tuning/gpu-throughputs.jl measures them, instead of an Ada SM's (256, 128, 14), with
 # which the model rates nearly every configuration as limited by computation on an A100 or H100
 # (their SMs do about 1,024 multiply-adds per cycle). Unset: an Ada SM's, as before.
+# With per-GPU factors (GK_MODEL_FACTORS, see above), the throughputs they were fitted with, if
+# their file gives them, unless GK_MODEL_THROUGHPUTS is set.
 const MODEL_THROUGHPUTS = let s = get(ENV, "GK_MODEL_THROUGHPUTS", "")
+    isempty(s) && ModelOrder.MODEL_FACTORS.throughputs !== nothing && (s = ModelOrder.MODEL_FACTORS.throughputs)
     isempty(s) ? nothing : begin
         v = parse.(Float64, split(s, ','))
         (length(v) == 3 && all(>(0), v)) || error("GK_MODEL_THROUGHPUTS: three positive numbers (tensor,shared,global), not $s")

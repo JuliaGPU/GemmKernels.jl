@@ -274,9 +274,22 @@ const PARTIAL_FACTOR_REV2 = 0.868
 # GK_MODEL_FACTORS=file (20 December 2026): these factors for another GPU, from a file of
 # `name = value` lines (a kernel as in KERNEL_FACTOR_REV2, or `partial`), as
 # tuning/calibrate-factors.jl writes them; kernels the file leaves out keep revision 2's factor.
-const MODEL_FACTORS = let f = get(ENV, "GK_MODEL_FACTORS", ""), d = copy(KERNEL_FACTOR_REV2), pf = PARTIAL_FACTOR_REV2
+# A relative path that does not exist is taken relative to this directory (as the tuner's own
+# files for the GPUs it has them for, model-factors/*.txt; see wmma-contraction.jl). A line
+# `throughputs = tensor,shared,global` gives the throughputs the factors were fitted with
+# (`throughputs`; the tuner takes them unless GK_MODEL_THROUGHPUTS is set).
+const MODEL_FACTORS = let f = get(ENV, "GK_MODEL_FACTORS", ""), d = copy(KERNEL_FACTOR_REV2), pf = PARTIAL_FACTOR_REV2, t = nothing
+    if !isempty(f) && !isfile(f) && !isabspath(f) && isfile(joinpath(@__DIR__, f))
+        f = joinpath(@__DIR__, f)
+    end
     if !isempty(f)
+        isfile(f) || error("GK_MODEL_FACTORS: no file $f")
         for l in eachline(f)
+            mt = match(r"^\s*throughputs\s*=\s*([0-9.eE+-]+\s*,\s*[0-9.eE+-]+\s*,\s*[0-9.eE+-]+)\s*$", l)
+            if mt !== nothing
+                t = replace(mt[1], r"\s" => "")
+                continue
+            end
             m = match(r"^\s*([A-Za-z0-9_]+)\s*=\s*([0-9.eE+-]+)\s*$", l)
             m === nothing && continue
             v = parse(Float64, m[2])
@@ -289,7 +302,7 @@ const MODEL_FACTORS = let f = get(ENV, "GK_MODEL_FACTORS", ""), d = copy(KERNEL_
             end
         end
     end
-    (; kernel = d, partial = pf)
+    (; kernel = d, partial = pf, file = isempty(f) ? nothing : f, throughputs = t)
 end
 kernel_factor(k) = REVISION == 1 ? 1.0 : MODEL_FACTORS.kernel[base_kernel(k)]
 
