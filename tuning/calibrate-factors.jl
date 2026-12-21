@@ -34,6 +34,11 @@ const OUT = ARGS[2]
 const DESIGN = parse.(Int, split(get(ENV, "GK_CALIB_TCS", "8,9,10,11,12,13,14,19,20,21,22,23,24,25,26,27,28,29,30"), ','))
 const WITHIN = parse(Float64, get(ENV, "GK_CALIB_WITHIN", "Inf"))
 const SOURCES = split(get(ENV, "GK_CALIB_SOURCES", "model,random"), ',')
+# Which outcomes (GK_CALIB_STATUS, default success): with "success,slow" also the configurations
+# the sweep found slow, with the time it stopped at (its event or profiler time): for a sample in
+# random order (GK_STRATEGY=random), whose configurations are mostly slow, leaving them out would
+# select on the outcome again.
+const STATUSES = split(get(ENV, "GK_CALIB_STATUS", "success"), ',')
 
 gpu = model_gpu()
 println("the GPU: $(CUDA.name(device())), $(gpu.sms) SMs; throughputs $(gpu.tensor_macs), $(gpu.shared_bytes), $(gpu.global_bytes)")
@@ -43,8 +48,9 @@ tc_of = Dict(p.name => i for (i, p) in enumerate(suite))
 problems = Dict(p.name => p for p in suite)
 
 df = DataFrame(Arrow.Table(SWEEP))
-df = df[(df.status .== "success") .& .!ismissing.(df.time), :]
-println("$(nrow(df)) configurations timed in $(length(unique(df.name))) TCs of $SWEEP")
+df = df[in.(df.status, Ref(STATUSES)) .& .!ismissing.(df.time), :]
+df = df[isfinite.(df.time) .& (df.time .> 0), :]
+println("$(nrow(df)) configurations timed ($(join(STATUSES, ", "))) in $(length(unique(df.name))) TCs of $SWEEP")
 
 tcs = String[]; ks = String[]; es = String[]; ys = Float64[]; srcs = String[]; rel = Float64[]
 for name in unique(df.name)
