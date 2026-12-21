@@ -245,18 +245,18 @@ function model_gpu()
     MODEL_GPU[] === nothing || return MODEL_GPU[]
     dev = device()
     attr(a) = CUDA.attribute(dev, a)
-    gpu = ModelOrder.GPUInfo(; sms = attr(CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
-                         smem_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR),
-                         smem_per_block = attr(CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
-                         regs_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
-                         max_threads_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
-                         max_blocks_per_sm = attr(CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
+    gpu = ModelOrder.GPUInfo(; sms = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
+                         smem_per_sm = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR),
+                         smem_per_block = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
+                         regs_per_sm = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR),
+                         max_threads_per_sm = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR),
+                         max_blocks_per_sm = attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR),
                          async = TUNE_ASYNC, max_tuple_splat = FRAGMENT_LIMIT,
                          # DRAM bytes per SM cycle: 2 transfers per memory clock (the attribute
                          # gives 10501 MHz for the RTX 4070's 504 GB/s), at the highest SM clock
-                         dram_bytes = 2 * attr(CUDA.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
-                                      attr(CUDA.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH) / 8 /
-                                      attr(CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE))
+                         dram_bytes = 2 * attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE) *
+                                      attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH) / 8 /
+                                      attr(GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_CLOCK_RATE))
     MODEL_GPU[] = gpu
 end
 
@@ -357,7 +357,7 @@ function measure_permutations(problem)
             synchronize()
             t = minimum(CUDA.@elapsed(GemmKernels.Tensors.permute_tensor!(dst, x, perm)) for _ in 1:5)
             mhz = sm_clock()
-            isfinite(mhz) || (mhz = attribute(device(), CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE) / 1000)
+            isfinite(mhz) || (mhz = attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_CLOCK_RATE) / 1000)
             out[op] = (1e6 * t, Float64(length(x)), mhz)
         finally
             CUDA.unsafe_free!(dst)
@@ -718,10 +718,11 @@ end
 # (`max_tuple_splat = typemax(Int)` in its `inference_params`), so read the active value rather
 # than assume the default.
 const MAX_TUPLE_SPLAT = try
-    job = CUDA.GPUCompiler.CompilerJob(
-        CUDA.GPUCompiler.methodinstance(typeof(identity), Tuple{Int}),
-        CUDA.compiler_config(nothing; cap = v"8.0"))
-    CUDA.GPUCompiler.inference_params(job).max_tuple_splat
+    GPUCompiler = GemmKernels.CUDA_INTERNALS.GPUCompiler
+    job = GPUCompiler.CompilerJob(
+        GPUCompiler.methodinstance(typeof(identity), Tuple{Int}),
+        GemmKernels.kernel_compiler_config(v"8.0"))
+    GPUCompiler.inference_params(job).max_tuple_splat
 catch err
     @warn "Could not read GPUCompiler's max_tuple_splat; assuming Julia's default of 32" exception = err
     32

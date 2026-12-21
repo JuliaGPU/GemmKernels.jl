@@ -67,9 +67,10 @@ function dump(problem, config, prefix; fuse = false, copies = nothing)
     end
     write("$prefix.sass", sass)
     resources = try
-        fun = CUDA.link(plan.job, plan.compiled)
+        fun, _ = GemmKernels.link_compiled(plan.job, plan.compiled)
         attrs = CUDA.attributes(fun)
-        ", $(attrs[CUDA.FUNC_ATTRIBUTE_NUM_REGS]) registers, $(attrs[CUDA.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]) bytes of local memory"
+        CI = GemmKernels.CUDA_INTERNALS
+        ", $(attrs[CI.FUNC_ATTRIBUTE_NUM_REGS]) registers, $(attrs[CI.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]) bytes of local memory"
     catch err
         ", registers unknown ($(sprint(showerror, err)))"
     end

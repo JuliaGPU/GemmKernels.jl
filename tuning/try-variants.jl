@@ -467,7 +467,7 @@ const WORKER_CODE = quote
     const FAKE_DATA = Ref{Any}(nothing)
     function compile_variant(problem, config, split_k)
         if FAKE_DATA[] === nothing || FAKE_DATA[][1] != problem.name
-            GemmKernels.OVERRIDE_max_shmem[] = @something GemmKernels.OVERRIDE_max_shmem[] attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+            GemmKernels.OVERRIDE_max_shmem[] = @something GemmKernels.OVERRIDE_max_shmem[] attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
             GemmKernels.OVERRIDE_cap[] = @something GemmKernels.OVERRIDE_cap[] capability(device())
             FAKE_DATA[] = (problem.name, allocate_data(problem; fake = true))
         end

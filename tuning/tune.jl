@@ -762,7 +762,7 @@ function prepare_problem(problem, fake=false, reference_path=nothing)
 
     if state === nothing
         # make plan_matmul work without a context
-        GemmKernels.OVERRIDE_max_shmem[] = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+        GemmKernels.OVERRIDE_max_shmem[] = attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
         GemmKernels.OVERRIDE_cap[] = capability(device())
 
         data = try
@@ -1059,7 +1059,7 @@ const FLUSH_L2 = FLUSH_L2_MODE != "0"
 const L2_FLUSH_BUFFER = Ref{Any}(nothing)
 function l2_flush_buffer()
     if L2_FLUSH_BUFFER[] === nothing
-        l2 = CUDA.attribute(device(), CUDA.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+        l2 = CUDA.attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
         L2_FLUSH_BUFFER[] = CUDA.zeros(UInt32, 2 * l2 ÷ 4)
     end
     return L2_FLUSH_BUFFER[]
@@ -2348,7 +2348,7 @@ function main()
     end
 
     # For precheck_config: the shared memory a kernel can use on this GPU.
-    max_shmem = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+    max_shmem = attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
 
     # The model-guided search order needs the GPU's properties, which it can only query now.
     STRATEGY == "model" && model_gpu()

@@ -11,6 +11,9 @@ using LinearAlgebra
 using Random
 using Printf
 
+# cuBLAS's wrappers (CUDA.jl 6: the package cuBLAS; CUDA.jl 5: CUDA.CUBLAS)
+const CUBLAS_LIB = isdefined(CUDA, :cuBLAS) ? getfield(CUDA, :cuBLAS) : getfield(CUDA, :CUBLAS)
+
 struct LazyModule
     pkg::Base.PkgId
     LazyModule(name, uuid) = new(Base.PkgId(uuid, name))
@@ -171,12 +174,12 @@ function prepare_baseline(gemm::MatrixMultiplication{FPU}, a, b, c, d)
 
     copyto!(d, c)
 
-    CUBLAS.cublasSetMathMode(CUBLAS.handle(), CUBLAS.CUBLAS_DEFAULT_MATH)
+    CUBLAS_LIB.cublasSetMathMode(CUBLAS_LIB.handle(), CUBLAS_LIB.CUBLAS_DEFAULT_MATH)
     return ()
 end
 
 function execute_baseline(gemm::MatrixMultiplication{FPU}, a, b, c, d)
-    CUBLAS.gemmEx!(gemm.transpose_a ? 'T' : 'N',
+    CUBLAS_LIB.gemmEx!(gemm.transpose_a ? 'T' : 'N',
                    gemm.transpose_b ? 'T' : 'N',
                    gemm.alpha, a, b, gemm.beta, d)
 end
@@ -294,13 +297,13 @@ Base.show(io::IO, gemm::MatrixMultiplication{WMMA}) =
     print(io, "WMMA GEMM $(gemm.a_type)*$(gemm.b_type)=$(gemm.c_type) ($(gemm.shape.M)×$(gemm.shape.K)) · ($(gemm.shape.K)×$(gemm.shape.N)) ($( !gemm.transpose_a ? 'N' : 'T' )$( !gemm.transpose_b ? 'N' : 'T' ))")
 
 function prepare_baseline(gemm::MatrixMultiplication{WMMA}, a, b, c, d)
-    CUBLAS.cublasSetMathMode(CUBLAS.handle(), CUBLAS.CUBLAS_TENSOR_OP_MATH)
+    CUBLAS_LIB.cublasSetMathMode(CUBLAS_LIB.handle(), CUBLAS_LIB.CUBLAS_TENSOR_OP_MATH)
     copyto!(d, c)
     return ()
 end
 
 function execute_baseline(gemm::MatrixMultiplication{WMMA}, a, b, c, d)
-    CUBLAS.gemmEx!(gemm.transpose_a ? 'T' : 'N',
+    CUBLAS_LIB.gemmEx!(gemm.transpose_a ? 'T' : 'N',
                    gemm.transpose_b ? 'T' : 'N',
                    gemm.alpha, a, b, gemm.beta, d)
 end

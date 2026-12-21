@@ -30,8 +30,13 @@ each run of 8 contiguous elements 16-byte aligned (`ldmatrix`); C and D can be a
 module MMA
 
 using CUDA
-using CUDA: compute_capability, @sv_str
+using CUDA: compute_capability
 using Core: LLVMPtr
+import ..CUDA_INTERNALS
+
+# compute capability 8.0, as `compute_capability()` gives it (CUDA.jl 6 no longer has `sv"..."`
+# in `CUDA`)
+const SM80 = CUDA_INTERNALS.@sv_str("8.0")
 
 # --------------------------
 # Configuration and layouts
@@ -367,7 +372,7 @@ D = A ⋅ B + C for the warp's fragments.
 """
 @inline function mma(a::Fragment{MatrixA, Half2, 4}, b::Fragment{MatrixB, Half2, 2},
                      c::Fragment{Accumulator, Float32, 4}, ::Type{Config{16, 8, 16, Float32}})
-    if compute_capability() >= sv"8.0"
+    if compute_capability() >= SM80
         d = ccall("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", llvmcall, LLVMStruct4{Float32},
                   (Half2, Half2, Half2, Half2, Half2, Half2, Float32, Float32, Float32, Float32),
                   a.x[1], a.x[2], a.x[3], a.x[4], b.x[1], b.x[2],

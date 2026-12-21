@@ -139,7 +139,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
 
     shmem = Kernel.shmem_size(conf, kernel)
     #max_shmem = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
-    max_shmem = @something OVERRIDE_max_shmem[] attribute(device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+    max_shmem = @something OVERRIDE_max_shmem[] attribute(device(), CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
     if shmem > max_shmem
         throw(ConfigError("Requested too much shared memory: The current GPU can use at most $(Base.format_bytes(max_shmem)), while this configuration required $(Base.format_bytes(shmem))"))
     end
@@ -169,11 +169,10 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
     kernel_args = map(cudaconvert, (conf, a, b, c, d, args...))
     F = typeof(kernel)
     tt = Tuple{map(Core.Typeof, kernel_args)...}
-    source = CUDA.GPUCompiler.methodinstance(F, tt)
-    #config = CUDA.compiler_config(device())
-    config = maxregs === nothing ? CUDA.compiler_config(nothing; cap, maxthreads=threads) :
-                                   CUDA.compiler_config(nothing; cap, maxthreads=threads, maxregs)
-    job = CUDA.GPUCompiler.CompilerJob(source, config)
+    source = CUDA_INTERNALS.GPUCompiler.methodinstance(F, tt)
+    config = maxregs === nothing ? kernel_compiler_config(cap; maxthreads=threads) :
+                                   kernel_compiler_config(cap; maxthreads=threads, maxregs)
+    job = CUDA_INTERNALS.GPUCompiler.CompilerJob(source, config)
 
     # compile or load from disk
     compiled = let
@@ -183,7 +182,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # changes whenever GemmKernels or one of its dependencies is recompiled), and the
         # tile loop mode (Tiling.tile_loop_mode, which is set at run time).
         loop_mode = Tiling.tile_loop_mode()
-        id = hash((Base.module_build_id(GemmKernels), cap, typeof(kernel),
+        id = hash((Base.module_build_id(GemmKernels), pkgversion(CUDA), cap, typeof(kernel),
                    conf, typeof(a), typeof(b), typeof(c), typeof(d), args...,
                    maxregs === nothing ? () : (:maxregs, maxregs),
                    (:tile_loops, loop_mode)))
@@ -198,7 +197,9 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
             cached
         else
             compiled = compile_with_bounds(job, threads, maxregs)
-            serialize(path, compiled)
+            # (CUDA.jl 6: a kernel that refers to Julia values has relocations, resolved per
+            # session when it is linked; such kernels are not cached)
+            has_relocations(compiled) || serialize(path, compiled)
             compiled
         end
     end
@@ -273,8 +274,32 @@ has_bounds(compiled, threads, maxregs) =
         b.max_threads == (threads, 1, 1) && (maxregs === nothing || b.maxreg == maxregs)
     end
 
+# the compiler configuration for a kernel for compute capability `cap` (CUDA.jl 6 renamed
+# `compiler_config`'s keyword `cap` to `arch`)
+kernel_compiler_config(cap; kwargs...) =
+    CUDA6 ? CUDA_INTERNALS.compiler_config(nothing; arch=cap, kwargs...) :
+            CUDA_INTERNALS.compiler_config(nothing; cap, kwargs...)
+
+has_relocations(compiled) =
+    hasproperty(compiled, :relocations) && !isempty(compiled.relocations.records)
+
+# link a compiled kernel into the current context: its function and its kernel state, as
+# `cufunction` does (CUDA.jl 6: `link_kernel`, with relocations, and a kernel state with the
+# kernel's exception sites)
+function link_compiled(job, compiled)
+    if CUDA6
+        fun = CUDA_INTERNALS.link_kernel(compiled.image, compiled.entry, compiled.relocations)
+        info, sites = CUDA_INTERNALS.create_exceptions!(fun.mod, compiled.exception_sites)
+        state = CUDA_INTERNALS.KernelState(info, sites, UInt32(0))
+    else
+        fun = CUDA_INTERNALS.link(job, compiled)
+        state = CUDA_INTERNALS.KernelState(CUDA_INTERNALS.create_exceptions!(fun.mod), UInt32(0))
+    end
+    return fun, state
+end
+
 function compile_with_bounds(job, threads, maxregs)
-    compiled = CUDA.compile(job)
+    compiled = CUDA_INTERNALS.compile(job)
     for attempt in 2 : LAUNCH_BOUNDS_ATTEMPTS
         has_bounds(compiled, threads, maxregs) && return compiled
         LAUNCH_BOUNDS_RETRIES[] += 1
@@ -283,7 +308,7 @@ function compile_with_bounds(job, threads, maxregs)
         for _ in 1:32
             push!(PINNED_LLVM_MODULES, LLVM.API.LLVMModuleCreateWithNameInContext("pinned", ctx))
         end
-        compiled = CUDA.compile(job)
+        compiled = CUDA_INTERNALS.compile(job)
     end
     has_bounds(compiled, threads, maxregs) ||
         @warn "Kernel compiled without its launch bounds after $LAUNCH_BOUNDS_ATTEMPTS attempts: $(cubin_bounds(compiled.image)), expected $threads threads$(maxregs === nothing ? "" : " and $maxregs registers")"
@@ -293,17 +318,16 @@ end
 function matmul(plan::MatmulPlan, a, b, c, d)
     # only link the kernel when executing so that we can compile without a context
     if plan.linked === nothing
-        fun = CUDA.link(plan.job, plan.compiled)
+        fun, state = link_compiled(plan.job, plan.compiled)
 
         kernel_args = map(cudaconvert, (plan.conf, a, b, c, d, plan.args...))
         F = typeof(plan.kernel)
         tt = Tuple{map(Core.Typeof, kernel_args)...}
 
         # mimic the rest of CUDA.jl compilation flow (see `cufunction`)
-        state = CUDA.KernelState(CUDA.create_exceptions!(fun.mod), UInt32(0))
         hostkernel = CUDA.HostKernel{F,tt}(plan.kernel, fun, state)
 
-        attributes(hostkernel.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
+        attributes(hostkernel.fun)[CUDA_INTERNALS.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] =
             plan.shmem
 
         plan.threads ≤ CUDA.maxthreads(hostkernel) || throw(ConfigError("Requested too many threads for this kernel: This kernel can be launched using at most $(CUDA.maxthreads(hostkernel)) threads, while this configuration required $(plan.threads)"))

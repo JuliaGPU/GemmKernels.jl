@@ -12,7 +12,7 @@
 
 using CUDA, GemmKernels, DataFrames, JSON
 import Arrow
-const GPUCompiler = CUDA.GPUCompiler
+const GPUCompiler = GemmKernels.CUDA_INTERNALS.GPUCompiler
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 const CONFIGS, TCS, OUT = ARGS[1], parse.(Int, split(ARGS[2], ',')), mkpath(ARGS[3])
@@ -86,13 +86,20 @@ function main()
         for (; label, row) in rows
             GemmKernels.KERNEL_CACHE_DIR[] = mktempdir()   # compile, never load
             jobs = []
-            GPUCompiler.compile_hook[] = job -> push!(jobs, job)
             try
-                prepare(problem, data...; create_params(row)...)
+                # (GPUCompiler 2, for CUDA.jl 6: the hook is installed for a block)
+                if isdefined(GPUCompiler, :with_compile_hook)
+                    GPUCompiler.with_compile_hook(job -> push!(jobs, job)) do
+                        prepare(problem, data...; create_params(row)...)
+                    end
+                else
+                    GPUCompiler.compile_hook[] = job -> push!(jobs, job)
+                    prepare(problem, data...; create_params(row)...)
+                end
             catch err
                 println("$label: ", first(sprint(showerror, err), 160))
             finally
-                GPUCompiler.compile_hook[] = nothing
+                isdefined(GPUCompiler, :with_compile_hook) || (GPUCompiler.compile_hook[] = nothing)
                 GemmKernels.Tensors.OVERRIDE_do_override = false
             end
             gemm = unique(j -> hash(j), filter(j -> occursin("atmul", string(j.source.specTypes)), jobs))

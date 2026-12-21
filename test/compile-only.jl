@@ -20,7 +20,7 @@
 
 using CUDA, GemmKernels
 using GemmKernels: Layout, Operator, Kernel, CTASwizzle, Transform, Epilogue, Tensors
-const GPUCompiler = CUDA.GPUCompiler
+const GPUCompiler = GemmKernels.CUDA_INTERNALS.GPUCompiler
 
 const CAP = VersionNumber(get(ENV, "CAP", "8.9"))
 const QUICK = get(ENV, "QUICK", "0") == "1"
@@ -104,13 +104,21 @@ catch
 end
 
 function offline_compiler_config(; maxthreads)
-    HAVE_CUDA_RUNTIME && return CUDA.compiler_config(nothing; cap = CAP, maxthreads)
+    HAVE_CUDA_RUNTIME && return GemmKernels.kernel_compiler_config(CAP; maxthreads)
 
-    llvm_support = CUDA.llvm_compat()
+    CI = GemmKernels.CUDA_INTERNALS
+    llvm_support = CI.llvm_compat()
     ptx = v"7.8" in llvm_support.ptx ? v"7.8" : maximum(llvm_support.ptx)
-    llvm_cap = maximum(filter(<=(CAP), llvm_support.cap))
-    target = GPUCompiler.PTXCompilerTarget(; cap = llvm_cap, ptx, maxthreads)
-    params = CUDA.CUDACompilerParams(; cap = CAP, ptx)
+    if GemmKernels.CUDA6
+        # (CUDA.jl 6: the targets are SMVersions, and the parameters name the one for ptxas)
+        llvm_cap = maximum(filter(<=(CAP), map(CI.base_version, collect(llvm_support.sm))))
+        target = GPUCompiler.PTXCompilerTarget(; cap = llvm_cap, ptx, maxthreads)
+        params = CI.CUDACompilerParams(; sm = CI.SMVersion(CAP), ptx)
+    else
+        llvm_cap = maximum(filter(<=(CAP), llvm_support.cap))
+        target = GPUCompiler.PTXCompilerTarget(; cap = llvm_cap, ptx, maxthreads)
+        params = CI.CUDACompilerParams(; cap = CAP, ptx)
+    end
     return GPUCompiler.CompilerConfig(target, params; kernel = true, name = nothing, always_inline = false)
 end
 
@@ -130,7 +138,9 @@ function codegen(conf, a, b, c, d; kernel,
     # call e.g. __nv_* functions) is unavailable; skip linking it. Type inference and IR
     # validation happen before that, and the calls stay external declarations in the PTX.
     asm = GPUCompiler.JuliaContext() do ctx
-        first(GPUCompiler.compile(:asm, job; libraries = HAVE_CUDA_RUNTIME))
+        # (GPUCompiler 2, for CUDA.jl 6, links libraries as the back-end decides)
+        first(GemmKernels.CUDA6 ? GPUCompiler.compile(:asm, job) :
+                                  GPUCompiler.compile(:asm, job; libraries = HAVE_CUDA_RUNTIME))
     end
     # sanity checks on the generated PTX
     if kernel isa Kernel.MatmulPipelinedAsync
