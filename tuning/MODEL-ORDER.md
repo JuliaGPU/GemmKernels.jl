@@ -336,8 +336,47 @@ random share of the order, refinement and seeding.
    winners still missed the first 200,000 for 40 of 48 TCs. The random share alone gives
    1.21-1.36, refinement 1.17-1.25. So a sweep's leftovers cannot calibrate the kernels its order
    ranks low; a calibration per GPU needs a sample of its own, uniform over the configurations
-   (as revision 2's 8,936 on the RTX 6000 Ada), a few hours of measurement per GPU. Not done yet:
-   on the H100 the wgmma kernels will change the kernel set first.
+   (as revision 2's 8,936 on the RTX 6000 Ada), a few hours of measurement per GPU (4 below).
 3. **Check** (`tuning/model-rank.jl`): the ranks of the sweep's winners in the full order with
    the GPU's throughputs and factors, against those the sweep ran with; the held-out TCs show
    whether the factors generalise.
+4. **A sample of its own** (21 December 2026; `hpc/gk-random.pbs`, HPC-UGent jobs 15808969 and
+   43140162): the tuner in random order only (`GK_STRATEGY=random`, no refinement), 15 minutes
+   per design TC, every configuration measured until it was found slow, which then keeps the
+   time the tuner stopped at; 2,054 (A100) and 2,208 (H100) configurations of the design TCs,
+   88-463 per kernel, fitted with the slow ones included (`GK_CALIB_SOURCES=random
+   GK_CALIB_STATUS=success,slow`) and the GPU's measured throughputs. The factors agree between
+   the two GPUs: the pipelined kernels 1.28-1.71 times singlestage's estimate (revision 2:
+   1.79-2.37), partial edges 0.88-0.90 (0.87).
+
+   | kernel | A100 | H100 |
+   |---|---|---|
+   | pipelined | 1.53 | 1.63 |
+   | pipelined_ng | 1.36 | 1.51 |
+   | pipelined_async_2 / 3 / 4 | 1.55 / 1.58 / 1.42 | 1.55 / 1.71 / 1.49 |
+   | pipelined_async_db_2 / 3 / 4 | 1.50 / 1.28 / 1.36 | 1.68 / 1.53 / 1.54 |
+   | partial edge | 0.90 | 0.88 |
+
+   The fit leaves a wide scatter: the median configuration is 1.43 (H100) and 1.58 (A100) times
+   off, and the middle 80% within 0.47-2.12 and 0.42-2.62 times the fit, about the same for every
+   kernel, and not explained by the slices, BLOCK_K, the warp tile, the operation shape, split-K,
+   indexing, edge, the layouts or the CTA swizzle (on the H100's sample, nearly every value's
+   median within 0.8-1.2 of the fit, the spread within each value as wide; the exceptions are
+   blocks of 1,024 threads, 256 x 256 tiles and 16 x 64 warp tiles, 1.3, 1.6 and 1.4 times slower
+   than estimated). With these factors the order puts the winners earlier on both
+   GPUs (model-rank.jl, the sweeps' winners, ranked with the GPU's measured throughputs and, as
+   the columns marked Ada, an Ada SM's; geometric means over the TCs ranked either way):
+
+   | | A100, first fit (2) | A100, sample | H100, first fit (2) | H100, sample |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48), measured / Ada | 38 / 35 | 35 / 28 | 40 / 42 | 35 / 35 |
+   | winner's tile shape, rank, measured / Ada | 30,380 / 28,447 | 271 / 131 | 5,678 / 5,209 | 4,615 / 2,874 |
+   | the same, held-out TCs | 39,478 / 46,567 | 165 / 92 | 15,591 / 11,646 | 11,386 / 10,183 |
+
+   So these are the tuner's factors on these GPUs (`tuning/model-factors/<GPU>.txt`, taken when
+   `GK_MODEL_FACTORS` is unset; set but empty: revision 2's), with the throughputs they were
+   fitted with. On the H100 the winners of the TCs with six-mode tensors (31-46) remain beyond the
+   first 200,000, nearly all of them pipelined_async_2, which the model estimates at 1.8-2.8 times
+   its best; `tuning/model-residuals.jl` shows per TC and kernel how far the measured times are
+   from the estimates, to find what the model lacks there (in the design TCs: held-out TCs
+   cannot choose its parameters).
