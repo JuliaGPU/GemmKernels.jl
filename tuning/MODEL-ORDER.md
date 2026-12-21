@@ -397,3 +397,20 @@ random share of the order, refinement and seeding.
    throughout, but the gap between the groups points at a property of TC31-48 (a short K, a 75 MB
    output) that the model lacks; on the A100 the gap is smaller (0.72 against 0.61). Held out,
    those TCs cannot set a factor; a design set with contractions of that shape could.
+5. **That design set** (revision 4; `hpc/gk-rev4.pbs`, jobs 15809223 and 43140265): TC31, 37 and
+   44 sampled in random order as in 4 (15 minutes each), added to the design TCs, and the factors
+   fitted again on both samples with an Ada SM's throughputs (A100 1.43-1.66, H100 1.50-1.85;
+   partial edges 0.88). Ranked with the 15 other TCs of 31-48 held out, against the factors of 4
+   under the same split (Ada columns):
+
+   | | A100, 4 | A100, revision 4 | H100, 4 | H100, revision 4 |
+   |---|---|---|---|---|
+   | winners not in the first 200,000 (of 48) | 28 | 28 | 37 | 36 |
+   | held-out winners not in the first 200,000 | 11 | 11 | 20 | 20 |
+   | winner's tile shape, rank, held-out TCs | 78 | 60 | 7,726 | 8,037 |
+   | the same, all TCs | 99 | 112 | 2,404 | 1,966 |
+
+   Within the noise of each other, and on the H100 every held-out TC of 31-48 but TC47 stays
+   beyond the first 200,000, its winner estimated at 1.6-2.3 times the model's best either way.
+   The factors of 4 stay. Per-kernel factors cannot express what these contractions have in
+   common: the model needs a term of its own for them (open).
