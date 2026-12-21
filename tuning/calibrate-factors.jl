@@ -28,6 +28,8 @@
 using CUDA, GemmKernels, DataFrames, Printf, Statistics
 import Arrow
 
+# (the factors are revision 3's, which revision 4 uses too: see MODEL-ORDER.md)
+haskey(ENV, "GK_MODEL_REVISION") || (ENV["GK_MODEL_REVISION"] = "3")
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 const SWEEP = ARGS[1]

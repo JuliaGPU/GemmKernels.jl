@@ -3,8 +3,8 @@
 # This file has no dependencies beyond Base, so that it can also be used without a GPU (e.g.
 # by tuning/replay-order.jl). Revision 1 uses no measured times: only the contraction, the code
 # base's rules for which configurations are valid and how they copy data, and properties of the
-# GPU. Revision 2 (the default) adds a few factors calibrated on measurements of the TCs that
-# were not held out (see MODEL-ORDER.md).
+# GPU. Revision 2 adds a few factors calibrated on measurements of the TCs that were not held
+# out; revisions 3 and 4 (the default) refine the estimate (see MODEL-ORDER.md).
 
 module ModelOrder
 
@@ -259,8 +259,9 @@ barriers(k) = (b = base_kernel(k); b == "singlestage" ? 2 : b == "pipelined" ? 3
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
-# The model's revision (see MODEL-ORDER.md): 3 (the default), 4, 2 or 1 (GK_MODEL_REVISION).
-const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "3"))
+# The model's revision (see MODEL-ORDER.md): 4 (the default since 22 December 2026), 3, 2 or 1
+# (GK_MODEL_REVISION).
+const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "4"))
 REVISION in (1, 2, 3, 4) || error("GK_MODEL_REVISION must be 1, 2, 3 or 4, not $REVISION")
 
 # Revision 2: factors calibrated on the TCs that were not held out (9-14, 19-30; 8,936
