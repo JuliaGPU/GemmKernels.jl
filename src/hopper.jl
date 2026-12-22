@@ -682,10 +682,12 @@ Base.show(io::IO, p::GemmPlan) = print(io, "Hopper.GemmPlan(", p.config, "; ", p
     Hopper.DEFAULT_CONFIG
 
 The GEMM kernel's default configuration (the fastest on an H100 NVL in December 2026 for the
-GEMMs of TCCG TC20-30 and plain GEMMs): tiles of 128 x 256, 3 stages, the epilogue in the
-producer's warpgroup, setmaxnreg 56 / 224.
+GEMMs of TCCG TC20-30 and plain GEMMs): tiles of 128 x 256, 3 stages, groups of 16 row tiles,
+the epilogue in the producer's warpgroup, setmaxnreg 56 / 224. Groups of 16 rather than 8: ALGO_TTGT
+on TCCG TC12 and TC20-30 1.5% faster in the geometric mean (0.7-2.0%, all 12 faster; 32: as 8;
+p216, 22 December 2026), and the fastest for large plain GEMMs at the power cap (p203).
 """
-const DEFAULT_CONFIG = (BM = 128, BN = 256, S = 3, G = 8, KEEP1 = true, EPIWG = false,
+const DEFAULT_CONFIG = (BM = 128, BN = 256, S = 3, G = 16, KEEP1 = true, EPIWG = false,
                         RDEC = 56, REPI = 56, RINC = 224, ILV = false, SPLITK = 1)
 
 # opt-in shared memory per block on compute capability 9.0
