@@ -33,6 +33,26 @@ end
 @inline sync_c(::Type{<:Layout.Zero}) = nothing
 @inline sync_c(::Type) = sync_threads()
 
+# The main loop over K of a kernel: `@loopinfo unroll` (LLVM unrolls it as far as its threshold
+# allows) for the tensor-core operators, but kept rolled (`unrollcount=1`) for the CUDA-core
+# ones (Operator.GeneralFPUOp, e.g. the (+, max) contraction). With counted tile loops (Tiling,
+# 11 December 2026) their loop body is straight-line code of some 1,200 instructions per K-tile,
+# and LLVM unrolled the K loop over all of a small K (TCCG TC1: 10 K-tiles, 13,000 lines of PTX),
+# which ptxas compiled with 40 registers and 7-11 KB of local memory per thread, 10-100 times
+# slower than the same kernel with the K loop rolled (RTX 6000 Ada, p193 and p195, 21 December
+# 2026). The condition is a constant of the kernel's type, so only one loop is compiled.
+@inline unroll_main_loop(::Type{<:Operator.GeneralFPUOp}) = false
+@inline unroll_main_loop(::Type) = true
+macro mainloop(conf, ex)
+    unrolled = Expr(:macrocall, Symbol("@loopinfo"), __source__, :unroll, deepcopy(ex))
+    rolled = Expr(:macrocall, Symbol("@loopinfo"), __source__, :(unrollcount = 1), deepcopy(ex))
+    esc(:(if $unroll_main_loop($conf.operator)
+              $unrolled
+          else
+              $rolled
+          end))
+end
+
 function matmul_singlestage(conf::GemmKernels.Config, a, b, c, d,
                             transf_gl2sh_a, transf_gl2sh_b, transf_gl2sh_c, transf_sh2gl_d,
                             transf_sh2rf_a, transf_sh2rf_b, transf_sh2rf_c, transf_rf2sh_d,
@@ -101,7 +121,7 @@ end
                                   length(shmem_a) * sizeof(Layout.eltype(conf.shared_a_layout)))
 
     k_begin, k_end = k_range(conf, epilogue)
-    @loopinfo unroll for block_k = k_begin : block_tile.size.K : k_end - 1
+    @mainloop conf for block_k = k_begin : block_tile.size.K : k_end - 1
         if Layout.threadblock_condition(conf.global_a_layout, conf.global_b_layout, block_i, block_j, block_k, block_tile)
             # (3.1) Cooperatively load a block_shape.M x block_shape.K tile of A from global to shared memory within one threadblock
             @tileloop conf for warp_tile = parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major)
@@ -403,7 +423,7 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
                                   length(shmem_a) * sizeof(Layout.eltype(conf.shared_a_layout)))
 
     k_begin, k_end = k_range(conf, epilogue)
-    @loopinfo unroll for block_k = k_begin : block_tile.size.K : k_end - 1
+    @mainloop conf for block_k = k_begin : block_tile.size.K : k_end - 1
         if Layout.threadblock_condition(conf.global_a_layout, conf.global_b_layout, block_i, block_j, block_k, block_tile)
             # (3.1) Cooperatively load a block_shape.M x block_shape.K tile of A from global to shared memory within one threadblock
             @tileloop conf for warp_tile = parallelise(block_tile.MK, Tile(conf.mem_a_warp), warpId, conf.warps_per_block, conf.is_a_col_major)
