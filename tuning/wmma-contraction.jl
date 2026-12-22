@@ -1155,12 +1155,13 @@ function kernel_string_to_function(str; copies::Symbol = Kernel.SLICE_COPIES[])
 end
 
 # ALGO_TTGT on Hopper (Configs.HopperTTGT; phase 3 of tune.jl adds these configurations on GPUs
-# where GemmKernels.Hopper.available()): hopper_ttgt_<layout>_s<stages>, with _epiwg for an
+# where GemmKernels.Hopper.available()): hopper_ttgt_<layout>_s<stages> (layout keep, kmajor or
+# auto: see ALGO_TTGT's `layout`), with _epiwg for an
 # epilogue warpgroup of its own (setmaxnreg 40/56/208; without it, the producer warpgroup's other
 # warps store D, 56/224), and _k<parts> for split-K (Hopper's SPLITK: the K-tiles in that many
 # parts, summed by a second kernel). The tile is the configuration's BLOCK_M x BLOCK_N.
 function hopper_ttgt_kernel(str)
-    m = match(r"^hopper_ttgt_(keep|kmajor)_s(\d+)(_epiwg)?(?:_k(\d+))?$", str)
+    m = match(r"^hopper_ttgt_(keep|kmajor|auto)_s(\d+)(_epiwg)?(?:_k(\d+))?$", str)
     m === nothing && error("Unknown kernel string: $str")
     epiwg = m.captures[3] !== nothing
     config = epiwg ? (S = parse(Int, m.captures[2]), EPIWG = true, RDEC = 40, REPI = 56, RINC = 208) :

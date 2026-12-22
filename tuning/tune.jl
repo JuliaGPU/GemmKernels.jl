@@ -1375,35 +1375,40 @@ end
 const TTGT_CONFIGS = [let f = split(strip(c), ':')
                           (kernel_str = String(f[1]), BLOCK_M = parse(Int, f[2]), BLOCK_N = parse(Int, f[3]))
                       end for c in split(get(ENV, "GK_TTGT_CONFIGS",
-                          "hopper_ttgt_keep_s3:128:256,hopper_ttgt_keep_s4:128:192,hopper_ttgt_keep_s5_epiwg:128:128"), ',')]
+                          "hopper_ttgt_keep_s3:128:256,hopper_ttgt_keep_s4:128:192,hopper_ttgt_keep_s5_epiwg:128:128," *
+                          "hopper_ttgt_auto_s3:128:256,hopper_ttgt_auto_s4:128:192"), ',')]
 ttgt_enabled() = TTGT_MODE == "on" || (TTGT_MODE == "auto" && GemmKernels.Hopper.available())
 # Split-K for contractions whose output has fewer tiles than the GPU has SMs (TCCG TC13, 14, 19 and
 # the like; on the H100 NVL, p186: 128 x 128 tiles with 5 stages and an epilogue warpgroup in 8
-# parts ran a 320 x 320 x 92352 GEMM at 87% of cuBLAS, against 15% without): GK_TTGT_SPLITK's
-# configuration (default 128 x 128, 5 stages, epilogue warpgroup) with each number of parts of
-# GK_TTGT_SPLITK_PARTS (default 2, 4, 8, 16) for which the parts' tiles are at most twice the SMs;
-# none for outputs of as many tiles as SMs or more. GK_TTGT_SPLITK=none: no split-K variants.
-const TTGT_SPLITK = let v = strip(get(ENV, "GK_TTGT_SPLITK", "hopper_ttgt_keep_s5_epiwg:128:128"))
-    v == "none" ? nothing : let f = split(v, ':')
+# parts ran a 320 x 320 x 92352 GEMM at 87% of cuBLAS, against 15% without): each of GK_TTGT_SPLITK's
+# configurations (default 128 x 192 and 128 x 128, 4 stages, layout :auto) with each number of
+# parts of GK_TTGT_SPLITK_PARTS (default 2, 4, 8, 16 and `fill`: as many parts as fit the tiles
+# into one wave of the SMs) for which the parts' tiles are at most twice the SMs; none for outputs
+# of as many tiles as SMs or more. On the H100 (p206, 22 December 2026), the fastest GEMMs of
+# TC13 and TC14 were 128 x 192 tiles in 21 parts (126 blocks; 76 and 68 us against 82 and 71 with
+# the best power of 2). GK_TTGT_SPLITK=none: no split-K variants.
+const TTGT_SPLITK = let v = strip(get(ENV, "GK_TTGT_SPLITK", "hopper_ttgt_auto_s4:128:192,hopper_ttgt_auto_s4:128:128"))
+    v == "none" ? nothing : [let f = split(strip(c), ':')
         (kernel_str = String(f[1]), BLOCK_M = parse(Int, f[2]), BLOCK_N = parse(Int, f[3]))
-    end
+    end for c in split(v, ',')]
 end
-const TTGT_SPLITK_PARTS = [parse(Int, x) for x in split(get(ENV, "GK_TTGT_SPLITK_PARTS", "2,4,8,16"), ',')]
+const TTGT_SPLITK_PARTS = [strip(x) == "fill" ? 0 : parse(Int, x) for x in split(get(ENV, "GK_TTGT_SPLITK_PARTS", "2,4,8,16,fill"), ',')]
 function ttgt_configs(problem)
     configs = [merge(c, (; SPLIT_K = 1)) for c in TTGT_CONFIGS]
     TTGT_SPLITK === nothing && return configs
     modes_d, modes_a, modes_b = problem.modes
     M = prod(problem.extents[m] for m in modes_d if m in modes_a; init = 1)
     N = prod(problem.extents[m] for m in modes_d if m in modes_b; init = 1)
-    c = TTGT_SPLITK
-    # (the GEMM's rows are D's stride-1 side, M or N: either way the same number of tiles of a
-    # square tile, and nearly so of another)
-    tiles = min(cld(M, c.BLOCK_M) * cld(N, c.BLOCK_N), cld(N, c.BLOCK_M) * cld(M, c.BLOCK_N))
     sms = CUDA.attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-    tiles < sms || return configs
-    for k in TTGT_SPLITK_PARTS
-        k > 1 && k * tiles <= 2 * sms || continue
-        push!(configs, (kernel_str = "$(c.kernel_str)_k$k", BLOCK_M = c.BLOCK_M, BLOCK_N = c.BLOCK_N, SPLIT_K = k))
+    for c in TTGT_SPLITK
+        # (the GEMM's rows are D's stride-1 side, M or N: either way the same number of tiles of a
+        # square tile, and nearly so of another)
+        tiles = min(cld(M, c.BLOCK_M) * cld(N, c.BLOCK_N), cld(N, c.BLOCK_M) * cld(M, c.BLOCK_N))
+        tiles < sms || continue
+        for k in unique(k == 0 ? sms ÷ tiles : k for k in TTGT_SPLITK_PARTS)
+            k > 1 && k * tiles <= 2 * sms || continue
+            push!(configs, (kernel_str = "$(c.kernel_str)_k$k", BLOCK_M = c.BLOCK_M, BLOCK_N = c.BLOCK_N, SPLIT_K = k))
+        end
     end
     return configs
 end

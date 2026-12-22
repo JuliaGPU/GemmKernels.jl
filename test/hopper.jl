@@ -140,9 +140,12 @@ using LinearAlgebra
         ttgt_cases = [("TC20", [1, 2, 3, 4], [1, 5, 2, 6], [4, 6, 3, 5], Dict(i => 24 for i in 1:6)),
                       ("TC28", [1, 2, 3, 4], [5, 1, 6, 2], [6, 4, 5, 3], Dict(i => 24 for i in 1:6)),
                       ("TC12", [1, 2], [1, 3], [3, 2], Dict(1 => 1000, 2 => 1032, 3 => 520)),
-                      ("odd", [1, 2], [3, 1], [2, 3], Dict(1 => 13, 2 => 40, 3 => 64))]
+                      ("odd", [1, 2], [3, 1], [2, 3], Dict(1 => 13, 2 => 40, 3 => 64)),
+                      ("TC13", [1, 2], [1, 3, 4], [4, 2, 3], Dict(1 => 40, 2 => 48, 3 => 16, 4 => 24)),
+                      ("TC14", [1, 2], [3, 1, 4], [4, 3, 2], Dict(1 => 40, 2 => 48, 3 => 16, 4 => 24)),
+                      ("TC2", [1, 2, 3], [4, 3, 1], [2, 4], Dict(1 => 40, 2 => 16, 3 => 24, 4 => 48))]
         @testcase "ALGO_TTGT $name, layout $layout" for (name, modeD, modeA, modeB, ext) in ttgt_cases,
-                                                        layout in [:keep, :kmajor]
+                                                        layout in [:keep, :kmajor, :auto]
             @test ttgt_error(modeD, modeA, modeB, ext; layout) < tol
         end
         @testcase "ALGO_TTGT plans" begin
@@ -158,6 +161,20 @@ using LinearAlgebra
             @test_throws ArgumentError plan(; β = 1)
             @test_throws ArgumentError plan(; A = CUDA.zeros(Float32, 24, 24))
             @test_throws ArgumentError plan(; layout = :other)
+            # :auto: TC13's A as it is (MN-major), only B permuted; :keep permutes both
+            a13 = CUDA.zeros(Float16, 40, 16, 24); b13 = CUDA.zeros(Float16, 24, 48, 16); d13 = CUDA.zeros(Float16, 40, 48)
+            plan13(layout) = Tensors.ContractionPlan(1, a13, TensorDescriptor(a13), [1, 3, 4], b13, TensorDescriptor(b13), [4, 2, 3],
+                                                     0, d13, TensorDescriptor(d13), [1, 2], d13, TensorDescriptor(d13), [1, 2];
+                                                     algo = Tensors.ALGO_TTGT, layout).algorithmPlan
+            @test plan13(:auto).colperm === nothing && plan13(:auto).rowperm !== nothing
+            @test plan13(:keep).colperm !== nothing && plan13(:keep).rowperm !== nothing
+            # :auto: TC2's A permuted as :keep does, so that D's stride-1 mode stays the columns'
+            # first and D's stores vectorised (unpermuted, it would not be)
+            a2 = CUDA.zeros(Float16, 48, 24, 40); b2 = CUDA.zeros(Float16, 16, 48); d2 = CUDA.zeros(Float16, 40, 16, 24)
+            plan2(layout) = Tensors.ContractionPlan(1, a2, TensorDescriptor(a2), [4, 3, 1], b2, TensorDescriptor(b2), [2, 4],
+                                                    0, d2, TensorDescriptor(d2), [1, 2, 3], d2, TensorDescriptor(d2), [1, 2, 3];
+                                                    algo = Tensors.ALGO_TTGT, layout).algorithmPlan
+            @test plan2(:auto).colperm == plan2(:keep).colperm !== nothing && plan2(:auto).vec8
         end
     end
 end
