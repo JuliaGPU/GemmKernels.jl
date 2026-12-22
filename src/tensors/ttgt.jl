@@ -17,6 +17,12 @@
 #            such a matrix, none (TCCG TC12). The faster layout on 10 of TC12 and TC20-30 on the
 #            H100 (hopper-ttgt job 43140241), as fast on the 11th.
 #   :kmajor  both K-major, K's modes in A's order.
+#   :auto    of all orders of K's modes (if it has at most 4) and each operand K- or MN-major (its
+#            free modes in its own order), the one whose permutations move the fewest weighted
+#            bytes (permute_weight), :keep's unless another is at least 1% lighter. On the H100
+#            (p206, 22 December 2026): TCCG TC13's A kept as it is and only B permuted (48 us
+#            against 94 for both), TC14's A MN-major (52 us against 75 for a K-major transpose).
+#            D's stride-1 mode stays the columns' first wherever :keep's plan has it there.
 # Restrictions (ArgumentError otherwise): FP16 A, B and D, β = 0, no unary operations, every mode
 # either free (in D and one operand) or contracted (in A and B, not in D), A and B dense, a GPU
 # where GemmKernels.Hopper.available().
@@ -57,8 +63,22 @@ end
 # a dense column-major descriptor
 is_dense(desc::TensorDescriptor) = desc.stride == cumprod([1; desc.extent[1:end-1]])
 
+# The cost of permute_tensor! from `src`'s order of modes to `target`'s, per element, relative to
+# a plain copy, as measured on the H100 (p206): none if nothing moves; about 1.2 if the stride-1
+# mode stays first (whole runs of it moved, permute_rows_vec_kernel); about 1.25 if the second
+# mode becomes the first (a transpose of the two leading modes); up to 1.75 otherwise.
+function permute_weight(src, target)
+    target == src && return 0.0
+    target[1] == src[1] && return 1.2
+    length(src) > 1 && target[1] == src[2] && return 1.25
+    return 1.75
+end
+# every order of `v` (v itself for more than 4 modes)
+mode_orders(v) = length(v) > 4 ? [collect(v)] : length(v) <= 1 ? [collect(v)] :
+                 [vcat([v[i]], o) for i in eachindex(v) for o in mode_orders(deleteat!(collect(v), i))]
+
 function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, hopperConfig = (;))
-    layout in (:keep, :kmajor) || throw(ArgumentError("ALGO_TTGT: layout must be :keep or :kmajor, not :$layout"))
+    layout in (:keep, :kmajor, :auto) || throw(ArgumentError("ALGO_TTGT: layout must be :keep, :kmajor or :auto, not :$layout"))
     for (name, d) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
         d.dataType == Float16 || throw(ArgumentError("ALGO_TTGT: $name is $(d.dataType), not Float16"))
     end
@@ -90,13 +110,32 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
     rowmodes, colmodes = cols_from_A ? (modeB, modeA) : (modeA, modeB)
     K, MR, NR = E(Km), E(rowfree), E(colfree)
     Kord, rmodes, cmodes, TA, TB = Km, rowfree, colfree, false, false
-    if layout == :keep
+    if layout in (:keep, :auto)
         r1, c1 = rowmodes[1], colmodes[1]
         Kord = r1 in Km ? [r1; filter(!=(r1), Km)] : c1 in Km ? [c1; filter(!=(c1), Km)] : Km
         TA = !(r1 in Km) && MR % 8 == 0
         TA && (rmodes = [r1; filter(!=(r1), rowfree)])
         TB = !(c1 in Km) && NR % 8 == 0
         TB && (cmodes = [c1; filter(!=(c1), colfree)])
+    end
+    if layout == :auto
+        tma_ok(ta, tb) = (ta ? MR : K) % 8 == 0 && (tb ? NR : K) % 8 == 0
+        weight(kord, rm, cm, ta, tb) = permute_weight(rowmodes, ta ? [rm; kord] : [kord; rm]) * E(rowmodes) +
+                                       permute_weight(colmodes, tb ? [cm; kord] : [kord; cm]) * E(colmodes)
+        best = tma_ok(TA, TB) ? weight(Kord, rmodes, cmodes, TA, TB) : Inf
+        rm = [m for m in rowmodes if m in rowfree]
+        cm = [m for m in colmodes if m in colfree]
+        # D's stride-1 mode first among the columns keeps D's stores vectorised (vec8 below): a
+        # candidate may not give that up where :keep's plan has it (TCCG TC2 and TC5 on the H100,
+        # p208: 7 and 12% slower without it, the permutation saved notwithstanding)
+        cms = cmodes[1] == d1 ? unique([[d1; filter(!=(d1), cm)]]) : unique([cm, [d1; filter(!=(d1), cm)]])
+        for kord in mode_orders(Km), cmc in cms, ta in (false, true), tb in (false, true)
+            tma_ok(ta, tb) || continue
+            w = weight(kord, rm, cmc, ta, tb)
+            if w < 0.99best
+                best, Kord, rmodes, cmodes, TA, TB = w, kord, rm, cmc, ta, tb
+            end
+        end
     end
     # TMA's rows: multiples of 16 bytes
     (TA ? MR : K) % 8 == 0 && (TB ? NR : K) % 8 == 0 ||
