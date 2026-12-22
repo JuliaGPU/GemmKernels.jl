@@ -178,7 +178,7 @@ column-major with layouts the model ranks 6th-30th in their structure, so the or
 per structure) leaves them out. Next: a better estimate of strided copies (revision 3), to be
 justified on non-held-out TCs first.
 
-**Revision 3** (30 November 2026, `GK_MODEL_REVISION=3`, the default). Revision 2 failed on
+**Revision 3** (30 November 2026, `GK_MODEL_REVISION=3`; the default until 22 December 2026). Revision 2 failed on
 TC8 in the GPU comparison. A layout study on the TCs that were not held out
 (`tuning/layout-study.jl`: every layout of the 3 fastest structures of TCs 9, 10, 11, 19, 27
 and 28, 592 timings) showed that the model ranks layouts well there, so it gave no evidence
@@ -397,13 +397,13 @@ random share of the order, refinement and seeding.
    throughout, but the gap between the groups points at a property of TC31-48 (a short K, a 75 MB
    output) that the model lacks; on the A100 the gap is smaller (0.72 against 0.61). Held out,
    those TCs cannot set a factor; a design set with contractions of that shape could.
-5. **That design set** (revision 4; `hpc/gk-rev4.pbs`, jobs 15809223 and 43140265): TC31, 37 and
+5. **That design set** (a fourth fit, "rev4" in its scripts; `hpc/gk-rev4.pbs`, jobs 15809223 and 43140265): TC31, 37 and
    44 sampled in random order as in 4 (15 minutes each), added to the design TCs, and the factors
    fitted again on both samples with an Ada SM's throughputs (A100 1.43-1.66, H100 1.50-1.85;
    partial edges 0.88). Ranked with the 15 other TCs of 31-48 held out, against the factors of 4
    under the same split (Ada columns):
 
-   | | A100, 4 | A100, revision 4 | H100, 4 | H100, revision 4 |
+   | | A100, 4 | A100, fourth fit | H100, 4 | H100, fourth fit |
    |---|---|---|---|---|
    | winners not in the first 200,000 (of 48) | 28 | 28 | 37 | 36 |
    | held-out winners not in the first 200,000 | 11 | 11 | 20 | 20 |
@@ -414,3 +414,54 @@ random share of the order, refinement and seeding.
    beyond the first 200,000, its winner estimated at 1.6-2.3 times the model's best either way.
    The factors of 4 stay. Per-kernel factors cannot express what these contractions have in
    common: the model needs a term of its own for them (open).
+
+**Revision 4** (21 December 2026; the default since 22 December, `GK_MODEL_REVISION=3` for revision 3). What the TCs of item 5 have in common
+is a short K (32, one or two K-tiles): there the prologue and the epilogue are most of a block's
+time, and revision 3's estimate got them wrong in two ways. It applied a kernel's factor (1.4-1.8
+for the pipelined kernels on the A100 and H100) to the whole block, prologue and epilogue
+included, which are the same for every kernel; and it counted the first K-tile's load twice, in
+the prologue and in the loop, with the full latency of global memory for every block, also when
+several blocks share the SM and hide each other's. On TC31, the sweep's winner
+(pipelined_async_2, 128 x 64 x 32, 4 blocks per SM) took 64 us, and revision 3 estimated it at
+1.96 times its favourite (singlestage, 256 x 128 x 16, one block per SM), which took 81 us.
+Revision 4 applies the factor to the main loop only, counts the first K-tile in the loop, and
+divides its latency by the resident blocks. The factors stay those of item 4 above (refitted for revision 4
+on the same samples, they came out unstable and ranked worse).
+
+Checked offline (a port of the estimate to Python, which reproduces model-residuals.jl's table
+exactly) on each GPU's sweep: per TC, the
+estimate of the winner over the best estimate among the configurations the sweep timed
+(geometric mean over the TCs; lower is better), and the rank correlation between estimate and
+time on the random samples (A100 and H100) per TC (mean; higher is better):
+
+| | design TCs, 3 / 4 | TC31-48, 3 / 4 | TC1-7, 15-18, 3 / 4 |
+|---|---|---|---|
+| H100 NVL, winner over best | 1.33 / 1.30 | 1.83 / 1.18 | 1.34 / 1.23 |
+| H100 NVL, rank correlation | 0.47 / 0.50 | 0.28 / 0.39 | 0.36 / 0.51 |
+| A100, winner over best | 1.28 / 1.24 | 1.38 / 1.05 | 1.34 / 1.24 |
+| A100, rank correlation | 0.45 / 0.51 | 0.20 / 0.19 | 0.37 / 0.49 |
+| RTX 4070 (2 December sweep), winner over best | 1.25 / 1.23 | 1.47 / 1.19 | 1.28 / 1.22 |
+| RTX 2080 Ti (2 December sweep), winner over best | 1.38 / 1.38 | 1.21 / 1.07 | 1.35 / 1.31 |
+
+Better or equal on every GPU and group of TCs but one (the A100's rank correlation on TC31-48,
+0.20 against 0.19).
+
+On the full order (`model-rank.jl` on each GPU's 22-minute sweep, the same factors, Ada's
+throughputs; jobs 15809297 and 43140318, 22 December 2026): the winners and their tile shapes
+within the first 200,000 configurations, and, over the TCs ranked within them by both
+revisions, the geometric mean of their ranks and on how many TCs revision 4 ranks them earlier
+or later; and the estimate of the winner over the model's best, over all 48 TCs:
+
+| | A100, 3 / 4 | H100 NVL, 3 / 4 |
+|---|---|---|
+| winners within 200,000 | 20 / 24 | 11 / 14 |
+| their rank, TCs ranked by both | 19,102 / 9,844 (19 TCs: 13 earlier, 6 later) | 58,093 / 52,059 (10: 5, 5) |
+| winners' tile shapes within 200,000 | 26 / 27 | 15 / 22 |
+| their rank, TCs ranked by both | 213 / 77 (25: 19 earlier, 6 later) | 5,010 / 4,146 (15: 7, 8) |
+| the same, TC31-48 | 51 / 9 (13 TCs) | 511 / 44 (1 TC) |
+| winner over the model's best | 1.36 / 1.18 | 1.55 / 1.26 |
+
+A clear gain on the A100, above all on TC31-48; on the H100 more winners and tile shapes come
+within the first 200,000, with the paired ranks about even (its sweep predates the wgmma
+kernels, and most of its winners stay beyond 200,000 either way). Revision 4 is the default;
+`calibrate-factors.jl` still fits revision 3's factors, which revision 4 uses.

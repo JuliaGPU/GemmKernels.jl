@@ -28,6 +28,8 @@
 using CUDA, GemmKernels, DataFrames, Printf, Statistics
 import Arrow
 
+# (the factors are revision 3's, which revision 4 uses too: see MODEL-ORDER.md)
+haskey(ENV, "GK_MODEL_REVISION") || (ENV["GK_MODEL_REVISION"] = "3")
 include(joinpath(@__DIR__, "wmma-contraction.jl"))
 
 const SWEEP = ARGS[1]
@@ -41,6 +43,9 @@ const SOURCES = split(get(ENV, "GK_CALIB_SOURCES", "model,random"), ',')
 # select on the outcome again.
 const STATUSES = split(get(ENV, "GK_CALIB_STATUS", "success"), ',')
 
+# (the factors are fitted as factors of the whole estimate, as revision 3 applies them; revision 4
+# applies a kernel's factor to its main loop only)
+ModelOrder.REVISION <= 3 || error("calibrate-factors.jl fits revision 3's factors: GK_MODEL_REVISION=3")
 gpu = model_gpu()
 println("the GPU: $(CUDA.name(device())), $(gpu.sms) SMs; throughputs $(gpu.tensor_macs), $(gpu.shared_bytes), $(gpu.global_bytes)")
 delete!(ENV, "GK_PROBLEMS")

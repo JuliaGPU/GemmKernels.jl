@@ -3,8 +3,8 @@
 # This file has no dependencies beyond Base, so that it can also be used without a GPU (e.g.
 # by tuning/replay-order.jl). Revision 1 uses no measured times: only the contraction, the code
 # base's rules for which configurations are valid and how they copy data, and properties of the
-# GPU. Revision 2 (the default) adds a few factors calibrated on measurements of the TCs that
-# were not held out (see MODEL-ORDER.md).
+# GPU. Revision 2 adds a few factors calibrated on measurements of the TCs that were not held
+# out; revisions 3 and 4 (the default) refine the estimate (see MODEL-ORDER.md).
 
 module ModelOrder
 
@@ -259,9 +259,10 @@ barriers(k) = (b = base_kernel(k); b == "singlestage" ? 2 : b == "pipelined" ? 3
 const GLOBAL_LATENCY = 600.0    # cycles, an L2 hit
 const BARRIER_CYCLES = 40.0
 
-# The model's revision (see MODEL-ORDER.md): 3 (the default), 2 or 1 (GK_MODEL_REVISION).
-const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "3"))
-REVISION in (1, 2, 3) || error("GK_MODEL_REVISION must be 1, 2 or 3, not $REVISION")
+# The model's revision (see MODEL-ORDER.md): 4 (the default since 22 December 2026), 3, 2 or 1
+# (GK_MODEL_REVISION).
+const REVISION = parse(Int, get(ENV, "GK_MODEL_REVISION", "4"))
+REVISION in (1, 2, 3, 4) || error("GK_MODEL_REVISION must be 1, 2, 3 or 4, not $REVISION")
 
 # Revision 2: factors calibrated on the TCs that were not held out (9-14, 19-30; 8,936
 # configurations timed in the 28 November 2026 sweep, robust regression of log(measured /
@@ -443,13 +444,24 @@ function estimate(s::Structure, p::Problem, gpu::GPUInfo, padded, effA, effB, ef
     work = s.BK * max(core, globl)
     s.traits.overlaps || (work += s.BK * min(core, globl) / r_eff)
     tile = max(work, GLOBAL_LATENCY / (s.traits.prefetch_depth * r_eff)) + s.traits.barriers * BARRIER_CYCLES
-    block = (k_part ÷ s.BK) * tile
-    block += s.BK * globl + GLOBAL_LATENCY                          # prologue: the first K-tile
+    if REVISION >= 4
+        # Revision 4 (21 December 2026): the kernel's factor on its main loop only (the prologue
+        # and epilogue are the same for every kernel), the first K-tile's load counted once (in
+        # the loop), and its latency shared by the blocks resident on the SM. For a short K (one
+        # or two K-tiles, as TCCG TC31-48), revision 3 charged a pipelined kernel its factor
+        # (1.4-1.8 on the A100 and H100) on the whole block and the first K-tile twice, and
+        # rated their winners 1.6-2.3 times slower than its favourites (MODEL-ORDER.md)
+        block = (k_part ÷ s.BK) * tile * s.traits.factor
+        block += GLOBAL_LATENCY / r_eff                             # prologue: the first K-tile's latency
+    else
+        block = (k_part ÷ s.BK) * tile
+        block += s.BK * globl + GLOBAL_LATENCY                      # prologue: the first K-tile
+    end
     block += 2 * s.BM * s.BN / effD / gpu.global_bytes              # epilogue: storing D
     s.split_k > 1 && (block += 8 * s.BM * s.BN / gpu.global_bytes)  # partial tiles' round trip
 
     hiding = min(1.0, r_eff * warps / s.traits.needed_warps)
-    overhead = indexing_overhead(s.indexing) * s.traits.factor * partial_factor(s.edge)
+    overhead = indexing_overhead(s.indexing) * (REVISION >= 4 ? 1.0 : s.traits.factor) * partial_factor(s.edge)
     REVISION >= 3 && register_soft(s, gpu) && (overhead *= SOFT_REGISTER_FACTOR)
     per_sm * block / hiding * overhead
 end
