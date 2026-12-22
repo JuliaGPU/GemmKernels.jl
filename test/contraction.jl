@@ -206,6 +206,20 @@ end
         A_host, B_host = Array(A), Array(B)
         reference = [maximum(A_host[m, k] + B_host[k, n] for k in 1:K) for m in 1:M, n in 1:N]
         @test Array(D) ≈ reference
+
+        # with TropicalFPUOp directly, other block shapes and warps per block (4 warps gave
+        # wrong results and 16 a type error, before get_config fitted the compute warp to them)
+        for (shape, warps) in [((M = 64, N = 64, K = 32), nothing), ((M = 64, N = 64, K = 32), 4),
+                               ((M = 128, N = 64, K = 32), 4), ((M = 128, N = 128, K = 32), 16)]
+            fill!(D, 0)
+            tplan = Tensors.ContractionPlan(
+                1, A, TensorDescriptor(A), [1, 3], B, TensorDescriptor(B), [3, 2],
+                1, C, TensorDescriptor(C), [1, 2], D, TensorDescriptor(D), [1, 2];
+                operator = Operator.TropicalFPUOp, computeType = Float32, accumulateType = Float32,
+                blockShape = shape, warpsPerBlock = warps)
+            Tensors.contraction!(tplan, 1, A, B, 1, C, D)
+            @test Array(D) ≈ reference
+        end
     end
 
     @testcase "Unsupported descriptors are rejected, not computed wrongly" begin

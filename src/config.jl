@@ -242,6 +242,26 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
         warps_per_block_default = min(block_shape.M ÷ op_shape.M, 4) * min(block_shape.N ÷ op_shape.N, 2)
     end
 
+    # Each warp computes exactly one compute_warp tile of the block (the kernels keep one tile's
+    # accumulators per warp). Given only warps_per_block, the compute warp is the arrangement of
+    # that many warps over the block closest to the default's 2:1 (e.g. 2 x 2 for 4 warps, 4 x 4
+    # for 16); before, the default compute warp assumed 8 warps whatever was asked, so 4 warps
+    # computed two tiles each into one set of accumulators (wrong results) and 16 warps left 8 of
+    # them without a tile (a type error in the kernel) (21 December 2026).
+    if haskey(params, :warps_per_block) && !haskey(params, :compute_warp)
+        w = params[:warps_per_block]
+        best = nothing
+        for wm in 1:w
+            w % wm == 0 || continue
+            wn = w ÷ wm
+            (block_shape.M % (wm * op_shape.M) == 0 && block_shape.N % (wn * op_shape.N) == 0) || continue
+            score = abs(log2(wm / wn) - 1)
+            (best === nothing || score < best[1]) && (best = (score, wm, wn))
+        end
+        best === nothing && throw(ConfigError("No arrangement of $w warps divides the $(block_shape.M) x $(block_shape.N) block into tiles of whole $(op_shape.M) x $(op_shape.N) operations"))
+        compute_warp_default = (M = block_shape.M ÷ best[2], N = block_shape.N ÷ best[3], K = op_shape.K)
+    end
+
     warps_per_block = get(params, :warps_per_block, warps_per_block_default)
     compute_warp = get(params, :compute_warp, compute_warp_default)
 
@@ -288,6 +308,9 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
 
     check_tile_multiple(block_shape, compute_warp, [:M, :N, :K], "block_shape must be a multiple of compute_warp!")
     check_tile_multiple(compute_warp, op_shape, [:M, :N, :K], "compute_warp must be a multiple of op_shape!")
+    let tiles = (block_shape.M ÷ compute_warp.M) * (block_shape.N ÷ compute_warp.N)
+        tiles == warps_per_block || throw(ConfigError("$warps_per_block warps per block, but the $(block_shape.M) x $(block_shape.N) block has $tiles compute_warp tiles of $(compute_warp.M) x $(compute_warp.N): each warp computes exactly one"))
+    end
     require_tile_sized_global(global_a_layout) && check_tile_multiple(gemm_shape, block_shape, [:M, :K], "gemm_shape.MK must be a multiple of block_shape.MK!")
     require_tile_sized_global(global_b_layout) && check_tile_multiple(gemm_shape, block_shape, [:K, :N], "gemm_shape.KN must be a multiple of block_shape.KN!")
     require_tile_sized_global(global_c_layout) && check_tile_multiple(gemm_shape, block_shape, [:M, :N], "gemm_shape.MN must be a multiple of block_shape.MN!")
