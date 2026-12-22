@@ -66,6 +66,17 @@ using LinearAlgebra
             @test hopper_error(1032, 2000, 1000, true, true; config...) < tol
         end
 
+        # split-K: the parts' FP32 partial sums in a workspace, summed by a second kernel (the
+        # shapes of TCCG TC13 and TC19, smaller; parts that do not divide the K-tiles, and more
+        # parts than K-tiles)
+        @testcase "split-K $(splitk), $M x $N x $K" for (M, N, K, splitk) in [(320, 320, 8192, 4), (520, 72, 5184, 3),
+                                                                             (104, 304, 1000, 5), (256, 256, 128, 4)]
+            @test hopper_error(M, N, K, false, false; SPLITK = splitk) < tol
+            @test hopper_error(M, N, K, true, true; alpha = 2, SPLITK = splitk) < tol
+            plan = Hopper.plan_matmul(CUDA.zeros(Float16, M, N), CUDA.zeros(Float16, M, K), CUDA.zeros(Float16, K, N); SPLITK = splitk)
+            @test plan.config.SPLITK == cld(cld(K, 64), cld(cld(K, 64), splitk))   # (no empty parts)
+        end
+
         # A and B as views of larger matrices (their leading dimensions those of the parents)
         @testcase "strided operands" begin
             M, N, K = 520, 264, 200
@@ -95,6 +106,7 @@ using LinearAlgebra
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; S = 6)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; RDEC = 0)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; NOPE = 1)
+            @test_throws ArgumentError Hopper.plan_matmul(C, A, B; SPLITK = 0)
         end
 
         # ALGO_TTGT: contractions through the Hopper GEMM (permute_tensor! on the operands, D written
