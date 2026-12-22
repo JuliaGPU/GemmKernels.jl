@@ -49,7 +49,8 @@
 # (default none,silu@A,gelu@D); GK_EW_SAMPLES: timed runs per measurement (default 15);
 # GK_FLUSH_L2 (as tune.jl: 0, dirty or clean): the L2 flushed before every timed run;
 # E: GK_EW_TCS_E (default 1,5,7,9,12,14,20,31), GK_EW_OPS_E (default scale,relu,leaky_relu,gelu,
-# silu,expneg), GK_EW_TOP_E (default 50), GK_EW_PLACES_E (where the operations on A are applied:
+# silu,expneg), GK_EW_TOP_E (default 50), GK_EW_PER_CLASS_E (the fastest per class of WARPS_N / BLOCK_N
+# besides; default 10, 0: none), GK_EW_PLACES_E (where the operations on A are applied:
 # fragments, shared, pass; default fragments; in the CSV files as gelu@A:shared and gelu@A:pass),
 # GK_EW_TOP_PASS_E (the candidates fastest without an operation timed with separate passes; default 5),
 # GK_EW_CANDIDATES (a sweep's folder with configs.arrow,
@@ -398,7 +399,23 @@ end
 # configurations of a configs.arrow (in GK_EW_CANDIDATES, default GK_EW_SWEEP). Every result is
 # checked. Rows go to elementwise-E.csv (ours) and elementwise-E-cutensor.csv as they come; a TC
 # that is complete (elementwise-E-done.txt) is not run again, so an interrupted run can resume.
-function load_candidates(problem, best, configs, top)
+#
+# Then, per class of configurations that apply an operation on A equally often, the class's
+# `per_class` (GK_EW_PER_CLASS_E, default 10) fastest without an operation, unless already in. An
+# operation on A is applied to every fragment of A as a warp loads it, and the WARPS_N warps of a
+# block row each load the same ones, so its cost per output element grows with WARPS_N / BLOCK_N:
+# the class. With the 50 fastest alone, the classes that pay least for an operation can be missing
+# altogether: in p201 (22 December 2026), TC20's 51 candidates from p165's sweep had no configuration
+# with WARPS_N / BLOCK_N = 1/128, while with GELU on A the fastest of p151's candidates was one (RTX
+# 6000 Ada: 2,353 us against 2,882 for p201's fastest; p213), and over E's candidates the time an
+# operation adds roughly doubles from one class to the next (p213). With the classes (p214, TC20
+# and TC12, p165's sweeps): the fastest with GELU on A 13-20% faster on the RTX 6000 Ada (2,295 and
+# 1,720 us), 16% and 4% on the RTX 4070, 16% and 18% on the RTX 2080 Ti, each time a configuration
+# of the class 1/128 or 1/256; without an operation and with ReLU or an operation on D unchanged;
+# 73-84 candidates instead of 51. per_class = 0: as before.
+const EW_PER_CLASS_E = parse(Int, get(ENV, "GK_EW_PER_CLASS_E", "10"))
+ew_class(c) = c.WARPS_N / c.BLOCK_N
+function load_candidates(problem, best, configs, top; per_class = EW_PER_CLASS_E)
     rows = Any[]
     seen = Set{String}()
     b = best_config(best, problem)
@@ -410,7 +427,25 @@ function load_candidates(problem, best, configs, top)
         r in seen && continue
         push!(rows, config); push!(seen, r)
     end
+    per_class > 0 || return rows
+    taken = Dict{Float64,Int}()
+    for config in eachrow(candidates)
+        k = ew_class(config)
+        get(taken, k, 0) >= per_class && continue
+        taken[k] = get(taken, k, 0) + 1
+        r = repr_row(config)
+        r in seen && continue
+        push!(rows, config); push!(seen, r)
+    end
     return rows
+end
+# the candidates of E's run with n candidates per TC (for G and H), as load_candidates numbers them:
+# with E's GK_EW_TOP_E and GK_EW_PER_CLASS_E, which must be those of that run
+function e_candidates(problem, best, configs, n)
+    cands = load_candidates(problem, best, configs, parse(Int, get(ENV, "GK_EW_TOP_E", "50")))
+    length(cands) == n || error("$(problem.name): $(length(cands)) candidates, E's results have $n: set GK_EW_TOP_E and " *
+                                "GK_EW_PER_CLASS_E as in E's run (GK_EW_PER_CLASS_E=0 for results from before 22 December 2026)")
+    return cands
 end
 
 function append_csv(path, header, row)
@@ -567,7 +602,7 @@ function ladder_test(tcs, specs, top; places = ["fragments"], top_pass = 5)
         problem = PROBLEMS[i]
         cands = load_candidates(problem, best, configs, top)
         isempty(cands) && (say("   TC$i: no candidates"); continue)
-        say("   TC$i: $(length(cands)) candidates (the sweep's best first), $(length(specs)) operations")
+        say("   TC$i: $(length(cands)) candidates (the sweep's best first, its $top fastest, then the fastest per class of WARPS_N / BLOCK_N), $(length(specs)) operations")
         data = allocate_data(problem)
         workers = start_compile_workers(compile_workers_that_fit(data))
         # (every operation applied to the fragments; those on A also on the way into shared memory,
@@ -702,7 +737,7 @@ function choice_test(tcs, specs, top, modes)
     for i in tcs
         problem = PROBLEMS[i]
         haskey(etimes, (i, "none")) || (say("   TC$i: not in E's results"); continue)
-        cands = load_candidates(problem, best, configs, length(etimes[(i, "none")]) - 1)
+        cands = e_candidates(problem, best, configs, length(etimes[(i, "none")]))
         plain_cands = fastest(etimes[(i, "none")], top)
         fused_cands = Dict(spec => fastest(get(etimes, (i, spec), Float64[]), top) for spec in specs)
         cands_of(mode, spec) = mode == "fused" ? fused_cands[spec] : mode == "pass" ? plain_cands :
@@ -783,7 +818,7 @@ function cliffs_test(tcs, specs, per, places)
         slow = first(valid, min(per, length(valid)))
         fast = last(valid, min(per, length(valid)))
         picked = unique([slow; fast])
-        cands = load_candidates(problem, best, configs, length(base) - 1)
+        cands = e_candidates(problem, best, configs, length(base))
         data = allocate_data(problem)
         nw = max(1, compile_workers_that_fit(data))
         free_data(data)
