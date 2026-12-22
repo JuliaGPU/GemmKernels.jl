@@ -101,8 +101,8 @@ end
 
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
@@ -148,7 +148,7 @@ end
                 # (3.3.1) Load a compute_warp.M x compute_warp.K tile of A from shared memory into registers
                 a_frags = LocalArray{Tuple{num_fragments_m}, Operator.fragtype_a(conf.operator, conf.shared_a_layout)}(undef)
 
-                @loopinfo unroll for i = 1 : num_fragments_m
+                @loopinfo unrollfull for i = 1 : num_fragments_m
                     a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
                     @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a, a_tile), a_tile)
                 end
@@ -156,14 +156,14 @@ end
                 # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers
                 b_frags = LocalArray{Tuple{num_fragments_n}, Operator.fragtype_b(conf.operator, conf.shared_b_layout)}(undef)
 
-                @loopinfo unroll for j = 1 : num_fragments_n
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                     @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b, b_tile), b_tile)
                 end
 
                 # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp
-                @loopinfo unroll for i = 1 : num_fragments_m
-                    @loopinfo unroll for j = 1 : num_fragments_n
+                @loopinfo unrollfull for i = 1 : num_fragments_m
+                    @loopinfo unrollfull for j = 1 : num_fragments_n
                         @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[i], b_frags[j], c_frags[i, j])
                     end
                 end
@@ -179,8 +179,8 @@ end
 
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds Operator.store_d(conf.operator, conf.shared_d_layout, shmem_d, transf_rf2sh_d(c_frags[i, j], tile), tile)
         end
@@ -404,8 +404,8 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
 
         sync_c(conf.shared_c_layout)
 
-        @loopinfo unroll for i = 1 : num_fragments_m
-            @loopinfo unroll for j = 1 : num_fragments_n
+        @loopinfo unrollfull for i = 1 : num_fragments_m
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
@@ -450,7 +450,7 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
                 # (3.3.1) Load a compute_warp.M x compute_warp.K tile of A from shared memory into registers
                 a_frags = LocalArray{Tuple{num_fragments_m}, Operator.fragtype_a(conf.operator, conf.shared_a_layout)}(undef)
 
-                @loopinfo unroll for i = 1 : num_fragments_m
+                @loopinfo unrollfull for i = 1 : num_fragments_m
                     a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
                     @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a, a_tile), a_tile)
                 end
@@ -458,14 +458,14 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
                 # (3.3.2) Load a compute_warp.K x compute_warp.N tile of B from shared memory into registers
                 b_frags = LocalArray{Tuple{num_fragments_n}, Operator.fragtype_b(conf.operator, conf.shared_b_layout)}(undef)
 
-                @loopinfo unroll for j = 1 : num_fragments_n
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                     @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b, b_tile), b_tile)
                 end
 
                 # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp
-                @loopinfo unroll for i = 1 : num_fragments_m
-                    @loopinfo unroll for j = 1 : num_fragments_n
+                @loopinfo unrollfull for i = 1 : num_fragments_m
+                    @loopinfo unrollfull for j = 1 : num_fragments_n
                         @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[i], b_frags[j], c_frags[i, j])
                     end
                 end
@@ -480,8 +480,8 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
     shmem_d = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_d_layout), Layout.physical_size(conf.shared_d_layout, (M = conf.block_shape.M, N = W)))
 
     @loopinfo unroll for s = 0 : SLICES - 1
-        @loopinfo unroll for i = 1 : num_fragments_m
-            @loopinfo unroll for j = 1 : num_fragments_n
+        @loopinfo unrollfull for i = 1 : num_fragments_m
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
@@ -573,8 +573,8 @@ end
 
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
@@ -650,12 +650,12 @@ end
     # ld.shared(0 : compute_op_shape.K, stage = 1)
     warp_tile = translate_offset(warp_tile_mn, (M = 0, N = 0, K = 0))
 
-    @loopinfo unroll for i = 1 : num_fragments_m
+    @loopinfo unrollfull for i = 1 : num_fragments_m
         a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
         @inbounds @immutable a_frags[1, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a, a_tile), a_tile)
     end
 
-    @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for j = 1 : num_fragments_n
         b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
         @inbounds @immutable b_frags[1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b, b_tile), b_tile)
     end
@@ -676,7 +676,8 @@ end
     end
 
     @loopinfo unrollcount=1 for block_k = k_begin : block_tile.size.K : k_end - 1
-        @loopinfo unroll for (i, warp_k) = enumerate(0 : conf.compute_op_shape.K : block_tile.size.K - 1)
+        @loopinfo unrollfull for i = 1 : block_tile.size.K ÷ conf.compute_op_shape.K
+            local warp_k = (i - 1) * conf.compute_op_shape.K
             cur_stage = mod1(i, 2)
             nxt_stage = mod1(i + 1, 2)
 
@@ -720,19 +721,19 @@ end
             # ld.shared((warp_k + compute_op_shape.K) % block_shape.K, stage = nxt_stage)
             warp_tile = translate_offset(warp_tile_mn, (M = 0, N = 0, K = (warp_k + conf.compute_op_shape.K) % block_tile.size.K))
 
-            @loopinfo unroll for i = 1 : num_fragments_m
+            @loopinfo unrollfull for i = 1 : num_fragments_m
                 a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
                 @inbounds @immutable a_frags[nxt_stage, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a, a_tile), a_tile)
             end
 
-            @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                 @inbounds @immutable b_frags[nxt_stage, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b, b_tile), b_tile)
             end
 
             # mma(cur_stage)
-            @loopinfo unroll for i = 1 : num_fragments_m
-                @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[cur_stage, i], b_frags[cur_stage, j], c_frags[i, j])
                 end
             end
@@ -747,8 +748,8 @@ end
 
     warp_tile = subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds Operator.store_d(conf.operator, conf.shared_d_layout, shmem_d, transf_rf2sh_d(c_frags[i, j], tile), tile)
         end
@@ -834,8 +835,8 @@ end
 
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
@@ -916,12 +917,12 @@ end
     warp_mma_k = 0
     warp_k = warp_mma_k * conf.compute_op_shape.K
     warp_tile = translate_offset(warp_tile_mn, (M = 0, N = 0, K = warp_k))
-    @loopinfo unroll for i = 1 : num_fragments_m
+    @loopinfo unrollfull for i = 1 : num_fragments_m
         a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
         @inbounds @immutable a_frags[warp_mma_k % 2 + 1, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, view(shmem_a, :, :, 1), a_tile), a_tile)
     end
 
-    @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for j = 1 : num_fragments_n
         b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
         @inbounds @immutable b_frags[warp_mma_k % 2 + 1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, 1), b_tile), b_tile)
     end
@@ -934,7 +935,7 @@ end
         block_k_next = k_begin + main_loop_it_next * block_tile.size.K
 
         NUM_WARP_MMA_K_ITERS = conf.block_shape.K ÷ conf.compute_op_shape.K
-        @loopinfo unroll for warp_mma_k = 0 : NUM_WARP_MMA_K_ITERS - 1
+        @loopinfo unrollfull for warp_mma_k = 0 : NUM_WARP_MMA_K_ITERS - 1
             warp_k = warp_mma_k * conf.compute_op_shape.K
             warp_tile = translate_offset(warp_tile_mn, (M = 0, N = 0, K = warp_k))
 
@@ -972,12 +973,12 @@ end
             end
 
             # ld.shared(main_loop_it, warp_mma_k_next)
-            @loopinfo unroll for i = 1 : num_fragments_m
+            @loopinfo unrollfull for i = 1 : num_fragments_m
                 a_tile = translate_offset(warp_tile_next.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
                 @inbounds @immutable a_frags[warp_mma_k_next % 2 + 1, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, view(shmem_a, :, :, main_loop_it_next_warp_k % 2 + 1), a_tile), a_tile)
             end
 
-            @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 b_tile = translate_offset(warp_tile_next.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                 @inbounds @immutable b_frags[warp_mma_k_next % 2 + 1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, main_loop_it_next_warp_k % 2 + 1), b_tile), b_tile)
             end
@@ -998,8 +999,8 @@ end
             end
 
             # mma(main_loop_it, warp_mma_k)
-            @loopinfo unroll for i = 1 : num_fragments_m
-                @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[warp_mma_k % 2 + 1, i], b_frags[warp_mma_k % 2 + 1, j], c_frags[i, j])
                 end
             end
@@ -1016,8 +1017,8 @@ end
 
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds Operator.store_d(conf.operator, conf.shared_d_layout, shmem_d, transf_rf2sh_d(c_frags[i, j], tile), tile)
         end
@@ -1152,8 +1153,8 @@ end
 
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
@@ -1242,7 +1243,7 @@ end
             # (3.3.1) Load a compute_warp.M x compute_warp.K tile of A from shared memory into registers
             a_frags = LocalArray{Tuple{num_fragments_m}, Operator.fragtype_a(conf.operator, conf.shared_a_layout)}(undef)
 
-            @loopinfo unroll for i = 1 : num_fragments_m
+            @loopinfo unrollfull for i = 1 : num_fragments_m
                 a_tile = translate_offset(warp_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
                 @inbounds @immutable a_frags[i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
             end
@@ -1261,15 +1262,15 @@ end
                     @inbounds @immutable b_frags[j + 1] = transf_sh2rf_b(b2, b_tile2)
                 end
             else
-                @loopinfo unroll for j = 1 : num_fragments_n
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     b_tile = translate_offset(warp_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                     @inbounds @immutable b_frags[j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
                 end
             end
 
             # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_warp.K matrix product within one warp
-            @loopinfo unroll for i = 1 : num_fragments_m
-                @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[i], b_frags[j], c_frags[i, j])
                 end
             end
@@ -1308,8 +1309,8 @@ end
 
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds Operator.store_d(conf.operator, conf.shared_d_layout, shmem_d, transf_rf2sh_d(c_frags[i, j], tile), tile)
         end
@@ -1375,8 +1376,8 @@ end
 
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
         end
@@ -1455,7 +1456,7 @@ end
         shmem_a_stage = view(shmem_a, :, :, stage)
         shmem_b_stage = view(shmem_b, :, :, stage)
         step_tile = translate_offset(warp_tile_mn, (M = 0, N = 0, K = warp_k))
-        @loopinfo unroll for i = 1 : num_fragments_m
+        @loopinfo unrollfull for i = 1 : num_fragments_m
             a_tile = translate_offset(step_tile.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
             @inbounds @immutable a_frags[buf, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, shmem_a_stage, a_tile), a_tile)
         end
@@ -1470,7 +1471,7 @@ end
                 @inbounds @immutable b_frags[buf, j + 1] = transf_sh2rf_b(b2, b_tile2)
             end
         else
-            @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 b_tile = translate_offset(step_tile.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
                 @inbounds @immutable b_frags[buf, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, shmem_b_stage, b_tile), b_tile)
             end
@@ -1502,7 +1503,8 @@ end
     # registers, 0.8-0.9 moves per tensor-core instruction in p127). (Its names must not be the
     # kernel's: a closure that assigns to a variable of the kernel boxes it, e.g. kt_next above.)
     @inline function k_step(kt, s, a_frags, b_frags, c_frags)
-        @loopinfo unroll for (step, warp_k) = enumerate(0 : conf.compute_op_shape.K : block_tile.size.K - 1)
+        @loopinfo unrollfull for step = 1 : block_tile.size.K ÷ conf.compute_op_shape.K
+            local warp_k = (step - 1) * conf.compute_op_shape.K
             cur_buf = mod1(step, 2)
             nxt_buf = mod1(step + 1, 2)
 
@@ -1529,8 +1531,8 @@ end
 
             # (3.3.3) Compute a compute_warp.M x compute_warp.N x compute_op_shape.K matrix
             #         product within one warp
-            @loopinfo unroll for i = 1 : num_fragments_m
-                @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @loopinfo unrollfull for j = 1 : num_fragments_n
                     @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[cur_buf, i], b_frags[cur_buf, j], c_frags[i, j])
                 end
             end
@@ -1542,10 +1544,10 @@ end
         # (BLOCK_K = OP_K). Then move them into buffer 1 (register moves the compiler
         # can rename away), or that K-tile would compute with the previous one's.
         if isodd(block_tile.size.K ÷ conf.compute_op_shape.K)
-            @loopinfo unroll for i = 1 : num_fragments_m
+            @loopinfo unrollfull for i = 1 : num_fragments_m
                 @inbounds @immutable a_frags[1, i] = a_frags[2, i]
             end
-            @loopinfo unroll for j = 1 : num_fragments_n
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 @inbounds @immutable b_frags[1, j] = b_frags[2, j]
             end
         end
@@ -1580,8 +1582,8 @@ end
 
     warp_tile = @inbounds subdivide(block_tile.MN, Tile(conf.compute_warp).MN, warpId, conf.warps_per_block)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             @inbounds Operator.store_d(conf.operator, conf.shared_d_layout, shmem_d, transf_rf2sh_d(c_frags[i, j], tile), tile)
         end
@@ -1689,8 +1691,8 @@ base_kernel(kernel) = kernel
 
         sync_c(conf.shared_c_layout)
 
-        @loopinfo unroll for i = 1 : num_fragments_m
-            @loopinfo unroll for j = 1 : num_fragments_n
+        @loopinfo unrollfull for i = 1 : num_fragments_m
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
@@ -1720,8 +1722,8 @@ end
     shmem_d = @inbounds CuDynamicSharedArray(Layout.eltype(conf.shared_d_layout), Layout.physical_size(conf.shared_d_layout, (M = conf.block_shape.M, N = W)))
 
     @loopinfo unroll for s = 0 : SLICES - 1
-        @loopinfo unroll for i = 1 : num_fragments_m
-            @loopinfo unroll for j = 1 : num_fragments_n
+        @loopinfo unrollfull for i = 1 : num_fragments_m
+            @loopinfo unrollfull for j = 1 : num_fragments_n
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
@@ -1817,8 +1819,8 @@ is_direct(kernel) = false
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
     c_frags = LocalArray{Tuple{num_fragments_m, num_fragments_n}, Operator.fragtype_accum(conf.operator, conf.shared_c_layout)}(undef)
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             frag = Operator.load_c_direct(conf.operator, conf.global_c_layout, c, tile, (M = block_i, N = block_j), transf_gl2sh_c)
             @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(frag, tile), tile, epilogue)
@@ -1833,8 +1835,8 @@ end
     num_fragments_m = conf.compute_warp.M ÷ conf.compute_op_shape.M
     num_fragments_n = conf.compute_warp.N ÷ conf.compute_op_shape.N
 
-    @loopinfo unroll for i = 1 : num_fragments_m
-        @loopinfo unroll for j = 1 : num_fragments_n
+    @loopinfo unrollfull for i = 1 : num_fragments_m
+        @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             Operator.store_d_direct(conf.operator, conf.global_d_layout, d, transf_rf2sh_d(@inbounds(c_frags[i, j]), tile), tile,
                                     (M = block_i, N = block_j), transf_sh2gl_d)
