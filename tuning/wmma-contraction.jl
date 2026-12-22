@@ -1136,6 +1136,7 @@ effective_loops(row) = TILE_LOOPS === :off ? "rolled" : TILE_LOOPS === :on ? "co
 # copies: the sliced kernels' scheme of passing C and D through shared memory (see
 # Kernel.SLICE_COPIES; a configuration's COPIES, which tune.jl's phase 3 chooses)
 function kernel_string_to_function(str; copies::Symbol = Kernel.SLICE_COPIES[])
+    startswith(str, "hopper_ttgt") && return hopper_ttgt_kernel(str)
     if kernel_direct(str)
         return Kernel.matmul_direct(kernel_string_to_function(kernel_base(str)))
     elseif occursin("_sliced_", str)
@@ -1152,6 +1153,20 @@ function kernel_string_to_function(str; copies::Symbol = Kernel.SLICE_COPIES[])
         error("Unknown kernel string: $str")
     end
 end
+
+# ALGO_TTGT on Hopper (Configs.HopperTTGT; phase 3 of tune.jl adds these configurations on GPUs
+# where GemmKernels.Hopper.available()): hopper_ttgt_<layout>_s<stages>, with _epiwg for an
+# epilogue warpgroup of its own (setmaxnreg 40/56/208; without it, the producer warpgroup's other
+# warps store D, 56/224). The tile is the configuration's BLOCK_M x BLOCK_N.
+function hopper_ttgt_kernel(str)
+    m = match(r"^hopper_ttgt_(keep|kmajor)_s(\d+)(_epiwg)?$", str)
+    m === nothing && error("Unknown kernel string: $str")
+    epiwg = m.captures[3] !== nothing
+    config = epiwg ? (S = parse(Int, m.captures[2]), EPIWG = true, RDEC = 40, REPI = 56, RINC = 208) :
+                     (S = parse(Int, m.captures[2]), EPIWG = false, RDEC = 56, REPI = 56, RINC = 224)
+    return Configs.HopperTTGT(Symbol(m.captures[1]), config)
+end
+is_hopper_ttgt(str) = startswith(String(str), "hopper_ttgt")
 
 function cta_swizzle_string_to_function(str)
     if startswith(str, "horizontal-")

@@ -1359,8 +1359,37 @@ function pipelined_config(problem, config)
     return merge(c, (; kernel_str = replace(String(c.kernel_str), "singlestage" => "pipelined"), EDGE = edge))
 end
 
+# ALGO_TTGT on Hopper (21 December 2026; GemmKernels.Hopper, Configs.HopperTTGT): on a GPU where
+# GemmKernels.Hopper.available(), phase 3 also times the contraction by TTGT, the operands
+# permuted for the Hopper GEMM kernel (wgmma, TMA), which writes D in place, with each of
+# GK_TTGT_CONFIGS (tile and stages, see hopper_ttgt_kernel; default the three fastest of the
+# prototype), next to the sweep's candidates; each checked once against cuTENSOR's result first.
+# On the H100 NVL (p180), the default 128 x 256 with 3 stages ran TCCG TC20-30 at 90-104% of
+# cuTENSOR's own choice, which is TTGT with cuBLAS's kernels there, and 3-4 times as fast as
+# the sweep's GETT kernels. GK_TTGT: auto (the default; on such GPUs), on, or off. Contractions
+# ALGO_TTGT cannot do (not FP16, β ≠ 0, element-wise operations) are left to the sweep's.
+const TTGT_MODE = let v = get(ENV, "GK_TTGT", "auto")
+    v in ("auto", "on", "off") || error("GK_TTGT must be auto, on or off, not $v")
+    v
+end
+const TTGT_CONFIGS = [let f = split(strip(c), ':')
+                          (kernel_str = String(f[1]), BLOCK_M = parse(Int, f[2]), BLOCK_N = parse(Int, f[3]))
+                      end for c in split(get(ENV, "GK_TTGT_CONFIGS",
+                          "hopper_ttgt_keep_s3:128:256,hopper_ttgt_keep_s4:128:192,hopper_ttgt_keep_s5_epiwg:128:128"), ',')]
+ttgt_enabled() = TTGT_MODE == "on" || (TTGT_MODE == "auto" && GemmKernels.Hopper.available())
+# a TTGT configuration as a row like the sweep's (`template`, one of the problem's candidates):
+# its tile, K-tiles of 64, a consumer warpgroup (4 warps) per 64 rows, wgmma's shape
+ttgt_row(template, c) = merge(as_namedtuple(template),
+    (; kernel_str = c.kernel_str, BLOCK_M = c.BLOCK_M, BLOCK_N = c.BLOCK_N, BLOCK_K = 64,
+       WARPS_M = c.BLOCK_M ÷ 16, WARPS_N = 1, OP_M = 64, OP_N = c.BLOCK_N, OP_K = 16, OPERATOR = "wgmma",
+       SPLIT_K = 1, INDEXING = "default", EDGE = "pad", PERMUTE = "none", ALPHA = "accumulators",
+       COPIES = "", MAXREGS = "", LOOPS = effective_loops(template), SHARED = effective_shared(template),
+       DIRECT = effective_direct(template)))
+
 function phase3_variants(problem, config)
     out = []
+    # (a TTGT configuration is timed as it is: see TTGT_MODE)
+    is_hopper_ttgt(config.kernel_str) && return out
     params = create_params(config)
     placements = ALPHA_CHOICE && iszero(problem.beta) && (params.SPLIT_K == 1 || ALPHA_SPLITK) ?
                  ("fragments", "accumulators") : (string(ALPHA_PLACEMENT),)
@@ -1548,6 +1577,51 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                                    maxregs = isempty(maxregs) ? nothing : parse(Int, maxregs),
                                    twin = (objectid(config), op, loops, shared, direct, string(copies), alpha)))
             end
+        end
+    end
+
+    # ALGO_TTGT on Hopper (see TTGT_MODE): each configuration checked once against cuTENSOR's
+    # result (on the unpadded tensors both work on)
+    cands = select_configs(candidate_configs, problem)
+    # (a TTGT configuration uses only its own fields of the row; a problem for which the sweep
+    # measured no candidate, e.g. TC12 in a 3-minute sweep on the H100 (p181), takes another
+    # problem's row as its template, with this problem's name and extents)
+    template = cands !== nothing && nrow(cands) > 0 ? first(eachrow(cands)) :
+               nrow(candidate_configs) > 0 ?
+                   merge(as_namedtuple(first(eachrow(candidate_configs))), (; name = problem.name, extents = problem.extents)) :
+                   nothing
+    if ttgt_enabled() && template !== nothing
+        reference = nothing
+        # (cuTENSOR with its own choice, else with GETT: the variants measured above)
+        refv = something(findfirst(v -> v.kind == :own, variants), findfirst(v -> v.kind == :gett, variants), 0)
+        for c in TTGT_CONFIGS
+            row = ttgt_row(template, c)
+            params = create_params(row)
+            args = try
+                prepare(problem, data...; params...)
+            catch err
+                err isa ArgumentError || err isa GemmKernels.ConfigError || rethrow()
+                println("Phase 3: $(problem.name): no TTGT ($(c.kernel_str)): ", first(sprint(showerror, err), 200))
+                break   # (the contraction, not the configuration)
+            end
+            if reference === nothing && refv > 0
+                initialize_data(problem, data...)
+                variants[refv].run()
+                reference = Float32.(Array(Configs.padded_view(data[4], Tuple(problem.extents[problem.modes[1]]))))
+            end
+            if reference !== nothing
+                initialize_data(problem, data...)
+                out = Float32.(Array(execute(problem, data...; args...)))
+                err = maximum(abs.(out .- reference)) / max(maximum(abs.(reference)), eps(Float32))
+                if !(err < 1f-2)
+                    println("Phase 3: $(problem.name): TTGT $(c.kernel_str) $(c.BLOCK_M)x$(c.BLOCK_N) WRONG (relative error $err): not timed")
+                    continue
+                end
+            end
+            push!(variants, (; kind = :ours, config = row, alpha = "accumulators", copies = "", times = Float64[], clocks = Float64[],
+                               run = () -> execute(problem, data...; args...), plan = args.plan,
+                               init = () -> initialize_data(problem, data...),
+                               maxregs = nothing, twin = (:ttgt, c.kernel_str, c.BLOCK_M, c.BLOCK_N)))
         end
     end
 
