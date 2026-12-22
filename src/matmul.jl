@@ -18,8 +18,8 @@ const MAXREGS = Ref{Union{Nothing,Int}}(nothing)
 # local memory (32 registers and 6-7 KB of local memory per thread, 100-500 times as slow as with
 # 4 warps on the A100) and on the RTX 2080 Ti such a kernel made an illegal memory access (p165,
 # 21 December 2026). Kernels that spill only a little keep well under 1 KB. The tuner sets 2048
-# (GK_LOCAL_MEMORY_LIMIT, wmma-contraction.jl). Raising LLVM's threshold
-# (JULIA_LLVM_ARGS=-pragma-unroll-threshold=262144) unrolls such loops (255 registers, 1-1.5 KB).
+# (GK_LOCAL_MEMORY_LIMIT, wmma-contraction.jl). The fragment loops now carry full-unroll metadata
+# (kernel.jl), which LLVM follows whatever its threshold: such a kernel keeps about 1 KB.
 const LOCAL_MEMORY_LIMIT = Ref{Union{Nothing,Int}}(nothing)
 # the cache file of the kernel planned last (the tuner keeps those of its best configurations)
 const LAST_KERNEL_CACHE_PATH = Ref{String}("")

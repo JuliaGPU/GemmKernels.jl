@@ -695,17 +695,22 @@ function wait_if_throttling(dev=NVML.Device(parent_uuid(device())))
     end
 end
 
-# LLVM's options for the workers, which compile and run the kernels (21 December 2026): LLVM's
-# pragma unroll threshold raised (GK_UNROLL_THRESHOLD, default 262144; "llvm": LLVM's own), unless
-# JULIA_LLVM_ARGS already sets one. With LLVM's own threshold, the fragment loops of kernels with
-# few warps per tile stay loops, their fragments in local memory (TCCG TC19 with 256 x 32 tiles and
-# 2 warps: 28 ms instead of 0.84; an illegal memory access on the RTX 2080 Ti), and with CUDA.jl
-# 5.11 one A100 kernel (256 x 128 x 64, mma.sync, pipelined_async_db_3) computed wrong results.
-# On the A100 sweep's two best kernels per TC the raised threshold changed the times by 0.91-1.06,
-# geometric mean 1.000 (a100unroll job 15808914). The kernel cache's keys include JULIA_LLVM_ARGS.
+# LLVM's options for the workers, which compile and run the kernels: JULIA_LLVM_ARGS as given, and
+# LLVM's own pragma unroll threshold unless GK_UNROLL_THRESHOLD sets one (e.g. 262144; "llvm" or
+# unset: LLVM's own). From 21 December 2026 the workers raised it to 262144 by default, so that the
+# fragment loops of kernels with few warps per tile were unrolled (TCCG TC19 with 256 x 32 tiles and
+# 2 warps: 28 ms instead of 0.84 on the A100). The fragment loops now carry full-unroll metadata of
+# their own (kernel.jl), and the raised threshold did more harm than good with CUDA.jl 6.6 (p212,
+# 22 December 2026): it made the compilation of the large TCs' kernels 5-10 times slower, so that
+# 151 configurations of TC12 and TC20-30 in an A100 sweep hit the 180-second compile limit (each
+# restarting a worker) and those TCs got 65-99 configurations measured in 12 minutes (on the H100
+# 44-91, against 256-406 in its first sweep); and on the H100 it made the first sweep's best kernels
+# for TC12, TC20 and TC28 up to 2.6 times slower.
+# With LLVM's own threshold and the full-unroll metadata, TC19's 2-warp kernel keeps 1 KB of local
+# memory (under the tuner's limit) and runs as fast as with the raised threshold.
 function worker_llvm_args()
     args = get(ENV, "JULIA_LLVM_ARGS", "")
-    threshold = get(ENV, "GK_UNROLL_THRESHOLD", "262144")
+    threshold = get(ENV, "GK_UNROLL_THRESHOLD", "llvm")
     (threshold == "llvm" || occursin("pragma-unroll-threshold", args)) && return args
     return strip("$args -pragma-unroll-threshold=$threshold")
 end
