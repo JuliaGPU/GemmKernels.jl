@@ -989,7 +989,7 @@ function precheck_config(config; max_shmem)
     # multiples of the copy tiles, which is left to the worker: in the TCCG suite they are)
     EDGE in ("pad", "partial", "partialk") || return rejected
     # ContractionPlan: known operands to permute (ALGO_TGETT)
-    PERMUTE in ("none", "A", "B", "AB") || return rejected
+    PERMUTE == "none" || Symbol(PERMUTE) in GemmKernels.Tensors.PERMUTES || return rejected
     multiples = Configs.padding_multiples(BLOCK_M, BLOCK_N, BLOCK_K, EDGE)
     # partial K tiles only differ from partial edge tiles where K is not a multiple of BLOCK_K;
     # setUpGETTKernel requires K to be a multiple of the copies along K (8 elements at most)
