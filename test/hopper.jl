@@ -112,6 +112,29 @@ using LinearAlgebra
             end
         end
 
+        # several blocks of 64 rows per consumer (WM), consumers side by side along the columns (CN), tiles of
+        # more than 256 rows or columns, and D's offsets in shared memory (SOFF) or not
+        @testcase "tile $(c.BM) x $(c.BN), WM $(c.WM), CN $(c.CN), DROWS $(DROWS), SOFF $(SOFF), $M x $N x $K" for DROWS in (false, true), SOFF in (true, false),
+                (M, N, K, c) in [
+                (1032, 1000, 520, (BM = 128, BN = 256, WM = 2, CN = 2, S = 3)), (1032, 1000, 520, (BM = 192, BN = 192, WM = 3, CN = 2, S = 3)),
+                (1160, 1000, 264, (BM = 128, BN = 288, WM = 2, CN = 2, S = 3)), (72, 4096, 72, (BM = 384, BN = 72, WM = 3, CN = 1, S = 3)),
+                (72, 4096, 72, (BM = 512, BN = 72, WM = 4, CN = 1, S = 2)), (1000, 760, 200, (BM = 256, BN = 72, WM = 2, CN = 1, S = 4)),
+                (4096, 72, 72, (BM = 64, BN = 512, WM = 1, CN = 2, S = 2)), (1032, 1000, 2000, (BM = 256, BN = 160, WM = 2, CN = 1, S = 3, SPLITK = 3)),
+                (1001, 777, 264, (BM = 320, BN = 112, WM = 5, CN = 2, S = 3))]
+            c = merge(c, (; DROWS, SOFF, RDEC = 72, RINC = 208))
+            for (transA, transB) in ((false, false), (false, true), (true, false), (true, true))
+                (transA ? K : M) % 8 == 0 && (transB ? N : K) % 8 == 0 || continue     # (TMA's rows)
+                @test hopper_error(M, N, K, transA, transB; c...) < tol
+                @test hopper_error(M, N, K, transA, transB; alpha = 2, c...) < tol
+            end
+        end
+        @testcase "tile errors" begin
+            C = CUDA.zeros(Float16, 512, 384); A = CUDA.zeros(Float16, 512, 256); B = CUDA.zeros(Float16, 256, 384)
+            for c in ((BM = 128, WM = 3), (BM = 576, BN = 40), (BN = 264,), (BN = 256, CN = 3), (BN = 32, CN = 2), (BM = 512, WM = 1, BN = 40))
+                @test_throws ArgumentError Hopper.plan_matmul(C, A, B; c...)
+            end
+        end
+
         # A and B as views of larger matrices (their leading dimensions those of the parents)
         @testcase "strided operands" begin
             M, N, K = 520, 264, 200
