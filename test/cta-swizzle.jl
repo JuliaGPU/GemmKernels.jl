@@ -37,6 +37,29 @@ end
         end
     end
 
+    @testcase "Region: a part of the output" begin
+        # two parts, the second with tiles of its own, cover the output once
+        for (inner, inner2) in ((CTASwizzle.HorizontallyTiled{4}, CTASwizzle.VerticallyTiled{2}), (CTASwizzle.Identity, CTASwizzle.HorizontallyTiled{1})),
+            (M, N, at, dim) in ((200, 330, 96, :M), (200, 330, 128, :N), (64, 64, 16, :M))
+            R(S, x...) = CTASwizzle.Region{S, x...}
+            parts = dim == :M ? ((R(inner, 0, 0, at, N), block_shape), (R(inner2, at, 0, M, N), (M = 24, N = 16, K = 8))) :
+                                ((R(inner, 0, 0, M, at), block_shape), (R(inner2, 0, at, M, N), (M = 24, N = 16, K = 8)))
+            count = zeros(Int, M, N)
+            for (swizzle, block) in parts
+                @test CTASwizzle.region_error(swizzle, block, (; M, N, K = 64)) === nothing
+                BX, BY = CTASwizzle.number_of_blocks(swizzle, block, (; M, N, K = 64))
+                for by in 1:BY, bx in 1:BX
+                    i, j = CTASwizzle.cta_swizzle(swizzle, (x = bx, y = by), block, (; M, N, K = 64))
+                    count[i+1:min(i + block.M, M), j+1:min(j + block.N, N)] .+= 1
+                end
+            end
+            @test all(==(1), count)
+        end
+        # not a part of the output, or one that ends within a tile
+        @test CTASwizzle.region_error(CTASwizzle.Region{CTASwizzle.Identity, 0, 0, 24, 64}, block_shape, (M = 64, N = 64, K = 64)) !== nothing
+        @test CTASwizzle.region_error(CTASwizzle.Region{CTASwizzle.Identity, 0, 0, 80, 64}, block_shape, (M = 64, N = 64, K = 64)) !== nothing
+    end
+
     @testcase "LebesgueCurve" begin
         for rows in 1:33, cols in 1:33
             matmul_shape = (M = rows * block_shape.M, N = cols * block_shape.N, K = 64)

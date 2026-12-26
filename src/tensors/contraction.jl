@@ -96,6 +96,14 @@ mutable struct ContractionPlan
     passA
     passB
 
+    # The rest of the output in a second launch, with a block shape of its own, or nothing. With one
+    # block per SM (or a few), every round of tiles takes as long however few tiles the last one has:
+    # TCCG TC12 in tiles of 256 x 128 is 820 tiles, 7.6 rounds on an A100's 108 SMs, in 8 rounds. This plan's
+    # tile order is then a CTASwizzle.Region with whole rounds, `tail` another plan for the same contraction whose Region
+    # is the rest. Only its kernel runs, on the operands this plan has permuted (and transformed), so the two must agree on
+    # those: set_tail! checks it.
+    tail::Union{Nothing, ContractionPlan}
+
     function ContractionPlan(desc::ContractionDescriptor, α, a, b, β, c, d;
                              algo::ALGO=ALGO_GETT, operator=Operator.WMMAOp,
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
@@ -125,7 +133,7 @@ mutable struct ContractionPlan
                 throw(ArgumentError("ALGO_TTGT: Hopper's wgmma kernel only (operator = Operator.WMMAOp, not $operator)"))
             algorithmPlan = setUpTTGT(desc, α, β; layout, hopperConfig)
             return new(desc, algo, algorithmPlan, operator, nothing, desc.computeType(α), desc.computeType(β),
-                       nothing, nothing, nothing, nothing, elementwisePlacement, nothing, nothing)
+                       nothing, nothing, nothing, nothing, elementwisePlacement, nothing, nothing, nothing)
         elseif algo == ALGO_GETT || algo == ALGO_TGETT
             algorithmPlan =
                 setUpGETTKernel(desc, operator, blockShape, warpsPerBlock, computeWarp, α, β;
@@ -189,7 +197,7 @@ mutable struct ContractionPlan
         end
 
         return new(desc, algo, algorithmPlan, operator, matmulPlan, α, β, permA, permB, nothing, nothing,
-                   elementwisePlacement, nothing, nothing)
+                   elementwisePlacement, nothing, nothing, nothing)
     end
 
     function ContractionPlan(
@@ -232,6 +240,37 @@ mutable struct ContractionPlan
                                permute, alphaPlacement, sharedPadding, fuseModes, directPointers,
                                elementwisePlacement, layout, hopperConfig)
     end
+end
+
+"""
+    set_tail!(plan::ContractionPlan, tail::ContractionPlan)
+
+Runs `tail`'s kernel after `plan`'s in `contraction!(plan, ...)`: two plans for the same contraction whose tile orders are
+`CTASwizzle.Region`s that together cover the output once. Returns `plan`.
+"""
+function set_tail!(plan::ContractionPlan, tail::ContractionPlan)
+    plan.algo in (ALGO_GETT, ALGO_TGETT) && tail.algo == plan.algo ||
+        throw(ArgumentError("set_tail!: ALGO_GETT or ALGO_TGETT for both plans, not $(plan.algo) and $(tail.algo)"))
+    (plan.permA, plan.permB, plan.placement, plan.alpha, plan.beta) == (tail.permA, tail.permB, tail.placement, tail.alpha, tail.beta) ||
+        throw(ArgumentError("set_tail!: the plans permute or transform the operands differently"))
+    p, t = plan.matmulPlan.conf, tail.matmulPlan.conf
+    p.matmul_shape == t.matmul_shape || throw(GemmKernels.ConfigError("set_tail!: the plans pad the tensors differently ($(p.matmul_shape), $(t.matmul_shape))"))
+    p.cta_swizzle <: CTASwizzle.Region && t.cta_swizzle <: CTASwizzle.Region ||
+        throw(ArgumentError("set_tail!: both plans need a CTASwizzle.Region as their tile order"))
+    (; M, N) = p.matmul_shape
+    (m0, n0, m1, n1), (a0, b0, a1, b1) = p.cta_swizzle.parameters[2:5], t.cta_swizzle.parameters[2:5]
+    rows = (m0, n0, m1, n1) == (0, 0, a0, N) && (b0, a1, b1) == (0, M, N)
+    cols = (m0, n0, m1, n1) == (0, 0, M, b0) && (a0, a1, b1) == (0, M, N)
+    rows || cols || throw(ArgumentError("set_tail!: the plans' parts do not cover the $M x $N output once"))
+    plan.tail = tail
+    return plan
+end
+
+# the kernel, and that of the rest of the output (tail) if there is one
+function run_kernels(plan::ContractionPlan, a, b, c, d)
+    GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
+    plan.tail === nothing || GemmKernels.matmul(plan.tail.matmulPlan, a, b, c, d)
+    return
 end
 
 # ALGO_TGETT: permute the operands the plan permutes into its buffers (allocated on first use);
@@ -326,11 +365,11 @@ function contraction!(plan::ContractionPlan, α, a, b, β, c, d;
 
     if plan.algo == ALGO_GETT
         a, b = elementwise_passes!(plan, a, b)
-        GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
+        run_kernels(plan, a, b, c, d)
     elseif plan.algo == ALGO_TGETT
         a, b = permuted_operands!(plan, a, b)
         a, b = elementwise_passes!(plan, a, b)
-        GemmKernels.matmul(plan.matmulPlan, a, b, c, d)
+        run_kernels(plan, a, b, c, d)
     elseif plan.algo == ALGO_TTGT
         ttgt_contraction!(plan.algorithmPlan, α, a, b, d)
     else
