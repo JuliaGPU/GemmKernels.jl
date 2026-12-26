@@ -707,10 +707,47 @@ contiguous elements, 16-byte aligned. `config`: the fields of [`DEFAULT_CONFIG`]
 `SPLITK` > 1 the K-tiles are split into that many parts (fewer where they would be empty), for
 outputs with too few tiles to fill the GPU, at the cost of a workspace of FP32 partial sums and a
 second kernel that sums them.
+
+`tail`: the last rows or columns of the GEMM in a second launch with another configuration. With
+one block per SM, every round of tiles takes as long however few tiles the last one has: on an
+H100 NVL (132 SMs), 5120 x 5136 x 5136 is 6.08 rounds of work, in 7 rounds. `tail = (; dim, main,
+config...)`: the first `main` tiles along `dim` (`:rows` or `:cols`) by the configuration above, the
+rest by the same one with `config` merged into it, e.g. smaller tiles, more of which fill a round
+(p222: 5-8% faster on six of seven large GEMMs). `nothing` (the default): one launch.
 """
 function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVector{Int32}, alpha,
                    a::CC.StridedCuArray{Float16}, lda::Integer, b::CC.StridedCuArray{Float16}, ldb::Integer,
+                   K::Integer, MR::Integer, NR::Integer; tail::Union{Nothing,NamedTuple} = nothing,
+                   TA::Bool = false, TB::Bool = false, config...)
+    tail === nothing && return plan_gemm_part(d, rowoff, coloff, alpha, a, lda, b, ldb, K, MR, NR; TA, TB, config...)
+    dim, main = get(tail, :dim, :rows), get(tail, :main, 0)
+    dim in (:rows, :cols) || throw(ArgumentError("tail: dim must be :rows or :cols, not $dim"))
+    length(rowoff) >= MR && length(coloff) >= NR || throw(DimensionMismatch("the offset tables are shorter than MR, NR"))
+    first_config = merge(DEFAULT_CONFIG, Base.structdiff(values(config), NamedTuple{(:VEC8, :sms)}))
+    tail_config = merge(values(config), Base.structdiff(tail, NamedTuple{(:dim, :main)}))
+    n, tile = dim === :rows ? (MR, first_config.BM) : (NR, first_config.BN)
+    n1 = main * tile
+    0 < n1 < n || throw(ArgumentError("tail: $main tiles of $tile leave nothing for one of the two parts of $n $dim"))
+    p1, p2 = if dim === :rows
+        plan_gemm_part(d, view(rowoff, 1:n1), coloff, alpha, a, lda, b, ldb, K, n1, NR; TA, TB, config...),
+        plan_gemm_part(d, view(rowoff, n1+1:n), coloff, alpha, a, lda, b, ldb, K, n - n1, NR; TA, TB,
+                       skip_a = TA ? n1 : n1 * lda, tail_config...)
+    else
+        plan_gemm_part(d, rowoff, view(coloff, 1:n1), alpha, a, lda, b, ldb, K, MR, n1; TA, TB, config...),
+        plan_gemm_part(d, rowoff, view(coloff, n1+1:n), alpha, a, lda, b, ldb, K, MR, n - n1; TA, TB,
+                       skip_b = TB ? n1 : n1 * ldb, tail_config...)
+    end
+    return GemmPlan(p1.kernel, p1.args, p1.threads, p1.blocks, p1.shmem, (p1.keep, p2),
+                    merge(p1.config, (; tail = merge(p2.config, (; dim, main)))),
+                    () -> (p1.post === nothing || p1.post(); p2()))
+end
+
+# one launch (or, with split-K, two): plan_gemm without a tail, on the operands from element
+# `skip_a` and `skip_b` on (the rows' and columns' parts of plan_gemm's `tail`)
+function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVector{Int32}, alpha,
+                   a::CC.StridedCuArray{Float16}, lda::Integer, b::CC.StridedCuArray{Float16}, ldb::Integer,
                    K::Integer, MR::Integer, NR::Integer; TA::Bool = false, TB::Bool = false, VEC8 = nothing,
+                   skip_a::Integer = 0, skip_b::Integer = 0,
                    sms = CC.attribute(device(), CC.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT), config...)
     available() || error("Hopper.plan_gemm needs CUDA.jl 6 and a device of compute capability 9.0 " *
                          "(here: CUDA.jl $(CUDA6 ? "6" : "5 or older"), compute capability $(capability(device())))")
@@ -730,17 +767,21 @@ function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVecto
     # (the consumers can only grow into what the others gave up)
     (RDEC == 0) == (RINC == 0) && (!EPIWG || RINC == 0 || REPI > 0) ||
         throw(ArgumentError("setmaxnreg $RDEC / $REPI / $RINC: RINC needs RDEC (and REPI with EPIWG), and the other way round"))
-    RINC == 0 || 128 * (RDEC + EPIWG * REPI) + NC * 128 * RINC <= 65536 ||
-        throw(ArgumentError("setmaxnreg $RDEC / $REPI / $RINC: more than 64K registers"))
+    # (setmaxnreg.inc takes from what the block's threads were launched with, not from all of the
+    # SM's 64K registers: at most a multiple of 8 per thread, e.g. 96 for 640 threads. Asking for more
+    # waits forever: BM = 192 with EPIWG and RINC = 128 hung, p225)
+    pool = nthreads * min(248, 8 * (65536 ÷ (8 * nthreads)))
+    RINC == 0 || 128 * (RDEC + EPIWG * REPI) + NC * 128 * RINC <= pool ||
+        throw(ArgumentError("setmaxnreg $RDEC / $REPI / $RINC: more than the $pool registers that $nthreads threads can be launched with"))
     length(rowoff) >= MR && length(coloff) >= NR || throw(DimensionMismatch("the offset tables are shorter than MR, NR"))
     MR >= 1 && NR >= 1 && K >= 1 || throw(ArgumentError("empty GEMM ($MR x $NR x $K)"))
     lda % 8 == 0 && ldb % 8 == 0 ||
         throw(ArgumentError("leading dimensions $lda and $ldb: TMA needs multiples of 8 FP16 elements (16 bytes)"))
-    opmap(x, ld, MN, B, T) = T ?
-        (ld >= MN || throw(ArgumentError("leading dimension $ld < $MN")); tensor_map(pointer(x), (MN, K), (2ld,), (64, 64))) :
-        (ld >= K || throw(ArgumentError("leading dimension $ld < K = $K")); tensor_map(pointer(x), (K, MN), (2ld,), (64, B)))
-    tma = opmap(a, lda, MR, BM, TA)
-    tmb = opmap(b, ldb, NR, BN, TB)
+    opmap(x, skip, ld, MN, B, T) = T ?
+        (ld >= MN || throw(ArgumentError("leading dimension $ld < $MN")); tensor_map(pointer(x) + 2skip, (MN, K), (2ld,), (64, 64))) :
+        (ld >= K || throw(ArgumentError("leading dimension $ld < K = $K")); tensor_map(pointer(x) + 2skip, (K, MN), (2ld,), (64, B)))
+    tma = opmap(a, skip_a, lda, MR, BM, TA)
+    tmb = opmap(b, skip_b, ldb, NR, BN, TB)
     if VEC8 === nothing
         ro, co = Array(rowoff), Array(coloff)
         VEC8 = reinterpret(UInt, pointer(d)) % 16 == 0 && NR % 8 == 0 && all(x -> x % 8 == 0, view(ro, 1:MR)) &&

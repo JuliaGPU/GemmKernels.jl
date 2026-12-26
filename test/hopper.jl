@@ -77,6 +77,27 @@ using LinearAlgebra
             @test plan.config.SPLITK == cld(cld(K, 64), cld(cld(K, 64), splitk))   # (no empty parts)
         end
 
+        # the last rows or columns in a second launch (plan_gemm's `tail`): both dimensions, every
+        # layout of the operands, other tiles, split-K in either part
+        @testcase "tail $tail, $M x $N x $K" for (M, N, K, main, tail) in [
+                (1032, 1000, 520, (;), (dim = :rows, main = 6, BN = 128, S = 4)),
+                (1032, 1000, 520, (;), (dim = :cols, main = 3, BM = 64, BN = 128, S = 5, RINC = 240)),
+                (520, 1000, 2000, (SPLITK = 2,), (dim = :rows, main = 5, BM = 192, BN = 128, S = 4, RINC = 152, SPLITK = 3)),
+                (1001, 777, 264, (;), (dim = :rows, main = 1, SPLITK = 2))]
+            for (transA, transB) in ((false, false), (false, true), (true, false), (true, true))
+                (transA ? K : M) % 8 == 0 && (transB ? N : K) % 8 == 0 || continue     # (TMA's rows)
+                @test hopper_error(M, N, K, transA, transB; main..., tail) < tol
+                @test hopper_error(M, N, K, transA, transB; alpha = 2, main..., tail) < tol
+            end
+        end
+        @testcase "tail errors" begin
+            C = CUDA.zeros(Float16, 512, 384); A = CUDA.zeros(Float16, 512, 256); B = CUDA.zeros(Float16, 256, 384)
+            for tail in ((dim = :rows, main = 0), (dim = :rows, main = 3), (dim = :other, main = 1), (dim = :cols, main = 1, NOPE = 1))
+                @test_throws ArgumentError Hopper.plan_matmul(C, A, B; tail)
+            end
+            @test Hopper.plan_matmul(C, A, B; tail = (dim = :rows, main = 2, BN = 128)).config.tail.BN == 128
+        end
+
         # A and B as views of larger matrices (their leading dimensions those of the parents)
         @testcase "strided operands" begin
             M, N, K = 520, 264, 200
@@ -105,6 +126,8 @@ using LinearAlgebra
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; BN = 96)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; S = 6)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; RDEC = 0)
+            # more registers than the block's 640 threads can be launched with (it would hang)
+            @test_throws ArgumentError Hopper.plan_matmul(C, A, B; BM = 192, BN = 128, EPIWG = true, RINC = 128)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; NOPE = 1)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; SPLITK = 0)
         end
@@ -152,6 +175,7 @@ using LinearAlgebra
             modeD, modeA, modeB, ext = ttgt_cases[1][2:end]
             @test ttgt_error(modeD, modeA, modeB, ext; alpha = 2) < tol
             @test ttgt_error(modeD, modeA, modeB, ext; hopperConfig = (BN = 128, S = 4)) < tol
+            @test ttgt_error(modeD, modeA, modeB, ext; hopperConfig = (tail = (dim = :rows, main = 3, BN = 128, S = 4),)) < tol
             a = CUDA.zeros(Float16, 24, 24); b = CUDA.zeros(Float16, 24, 24); d = CUDA.zeros(Float16, 24, 24)
             plan(; algo = Tensors.ALGO_TTGT, β = 0, A = a, kw...) =
                 Tensors.ContractionPlan(1, A, TensorDescriptor(A), [1, 3], b, TensorDescriptor(b), [3, 2],
