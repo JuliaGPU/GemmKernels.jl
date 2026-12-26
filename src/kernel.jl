@@ -271,13 +271,13 @@ slice_count(::MatmulSinglestageSliced{SLICES}) where {SLICES} = SLICES
 @inline slice_scheme(conf, ::Val{SLICES}, ::Val{COPIES}) where {SLICES, COPIES} =
     slice_scheme(Val(COPIES), Val(SLICES), Val(conf.block_shape.M), Val(conf.block_shape.N),
                  Val(conf.compute_warp.N), Val(conf.compute_op_shape.N), Val(conf.mem_cd_warp),
-                 Val(conf.mem_cd_thread), Val(conf.is_cd_col_major))
+                 Val(conf.mem_cd_thread), Val(conf.is_cd_col_major), Val(conf.warps_per_block))
 
 @generated function slice_scheme(::Val{COPIES}, ::Val{SLICES}, ::Val{BM}, ::Val{BN}, ::Val{WN}, ::Val{OPN},
-                                 ::Val{mem_warp}, ::Val{mem_thread}, ::Val{col_major}) where
-                                 {COPIES, SLICES, BM, BN, WN, OPN, mem_warp, mem_thread, col_major}
+                                 ::Val{mem_warp}, ::Val{mem_thread}, ::Val{col_major}, ::Val{WARPS}) where
+                                 {COPIES, SLICES, BM, BN, WN, OPN, mem_warp, mem_thread, col_major, WARPS}
     COPIES === :block && return :(Val(:block))
-    slice_warp_shape(BM, BN ÷ SLICES, mem_warp, mem_thread, col_major) === nothing && return :(Val(:block))
+    slice_warp_shape(BM, BN ÷ SLICES, mem_warp, mem_thread, col_major, WARPS) === nothing && return :(Val(:block))
     if COPIES === :interleaved
         part = WN ÷ SLICES
         (BN % WN == 0 && WN % SLICES == 0 && part % OPN == 0 && part % mem_thread.N == 0) ||
@@ -288,20 +288,23 @@ end
 
 # the shape of the warp tiles of the copies of a slice (:slice, :interleaved), or nothing where
 # none fits
-function slice_warp_shape(BM, W, mem_warp, mem_thread, col_major)
+function slice_warp_shape(BM, W, mem_warp, mem_thread, col_major, warps)
     n = mem_warp.M * mem_warp.N
     # as get_config lays mem_cd_warp out within the block tile
     shape = GemmKernels.adjacent_elements(n, (M = BM, N = W), col_major)
     shape.M * shape.N == n && BM % shape.M == 0 && W % shape.N == 0 &&
         shape.M % mem_thread.M == 0 && shape.N % mem_thread.N == 0 || return nothing
+    # (a slice may have fewer warp tiles than the block has warps)
+    shares_evenly((BM ÷ shape.M, W ÷ shape.N), warps) &&
+        shares_evenly((shape.M ÷ mem_thread.M, shape.N ÷ mem_thread.N), 32) || return nothing
     return shape
 end
 
 # the warp tile of the copies of a slice, or nothing (copies = :block, or where none fits)
 @generated function slice_warp_tile(::Val{COPIES}, ::Val{BM}, ::Val{W}, ::Val{mem_warp}, ::Val{mem_thread},
-                                    ::Val{col_major}) where {COPIES, BM, W, mem_warp, mem_thread, col_major}
+                                    ::Val{col_major}, ::Val{WARPS}) where {COPIES, BM, W, mem_warp, mem_thread, col_major, WARPS}
     COPIES === :block && return :(nothing)
-    shape = slice_warp_shape(BM, W, mem_warp, mem_thread, col_major)
+    shape = slice_warp_shape(BM, W, mem_warp, mem_thread, col_major, WARPS)
     shape === nothing && return :(nothing)
     return :(Tile($shape))
 end
@@ -316,7 +319,7 @@ end
 @inline function slice_copy_tiles(::Val{SCHEME}, conf, ::Val{SLICES}, s, warpId) where {SCHEME, SLICES}
     W = conf.block_shape.N ÷ SLICES
     warp = slice_warp_tile(Val(:slice), Val(conf.block_shape.M), Val(W), Val(conf.mem_cd_warp),
-                           Val(conf.mem_cd_thread), Val(conf.is_cd_col_major))
+                           Val(conf.mem_cd_thread), Val(conf.is_cd_col_major), Val(conf.warps_per_block))
     slice = Tile((M = conf.block_shape.M, N = W))
     SCHEME === :slice && (slice = translate_offset(slice, (M = 0, N = s * W)))
     return parallelise(slice, warp, warpId, conf.warps_per_block, conf.is_cd_col_major), false
@@ -739,6 +742,19 @@ end
             end
         end
 
+        # Every K-tile starts with stage 1, and the last step loaded the next K-tile's first
+        # fragments into stage mod1(STEPS + 1, 2): stage 2 for an odd number of steps (a block
+        # of 48 along K with operators of 16). Then move them into stage 1 (as the
+        # double-buffered asynchronous kernel does).
+        if isodd(block_tile.size.K ÷ conf.compute_op_shape.K)
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @inbounds @immutable a_frags[1, i] = a_frags[2, i]
+            end
+            @loopinfo unrollfull for j = 1 : num_fragments_n
+                @inbounds @immutable b_frags[1, j] = b_frags[2, j]
+            end
+        end
+
         sync_threads()
     end
 
@@ -972,15 +988,17 @@ end
                 sync_threads()
             end
 
-            # ld.shared(main_loop_it, warp_mma_k_next)
+            # ld.shared(main_loop_it, warp_mma_k_next) (with a single step, into stage 1, before the mma below reads it:
+            # the shared memory still holds this K-tile, as the next one is loaded after it was stored)
+            stage_next = NUM_WARP_MMA_K_ITERS == 1 ? 1 : (warp_mma_k + 1) % 2 + 1
             @loopinfo unrollfull for i = 1 : num_fragments_m
                 a_tile = translate_offset(warp_tile_next.MK, (M = (i-1)*conf.compute_op_shape.M, K = 0))
-                @inbounds @immutable a_frags[warp_mma_k_next % 2 + 1, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, view(shmem_a, :, :, main_loop_it_next_warp_k % 2 + 1), a_tile), a_tile)
+                @inbounds @immutable a_frags[stage_next, i] = transf_sh2rf_a(Operator.load_a(conf.operator, conf.shared_a_layout, view(shmem_a, :, :, main_loop_it_next_warp_k % 2 + 1), a_tile), a_tile)
             end
 
             @loopinfo unrollfull for j = 1 : num_fragments_n
                 b_tile = translate_offset(warp_tile_next.KN, (K = 0, N = (j-1)*conf.compute_op_shape.N))
-                @inbounds @immutable b_frags[warp_mma_k_next % 2 + 1, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, main_loop_it_next_warp_k % 2 + 1), b_tile), b_tile)
+                @inbounds @immutable b_frags[stage_next, j] = transf_sh2rf_b(Operator.load_b(conf.operator, conf.shared_b_layout, view(shmem_b, :, :, main_loop_it_next_warp_k % 2 + 1), b_tile), b_tile)
             end
 
             if warp_mma_k == 0 # first iteration of inner warp loop.
@@ -1003,6 +1021,17 @@ end
                 @loopinfo unrollfull for j = 1 : num_fragments_n
                     @inbounds @immutable c_frags[i, j] = Operator.mma(conf.operator, a_frags[warp_mma_k % 2 + 1, i], b_frags[warp_mma_k % 2 + 1, j], c_frags[i, j])
                 end
+            end
+        end
+
+        # with an odd number of steps, the next K-tile's first fragments are in stage 2
+        # (see matmul_pipelined): move them into stage 1, where its first step reads them
+        if isodd(NUM_WARP_MMA_K_ITERS) && NUM_WARP_MMA_K_ITERS > 1
+            @loopinfo unrollfull for i = 1 : num_fragments_m
+                @inbounds @immutable a_frags[1, i] = a_frags[2, i]
+            end
+            @loopinfo unrollfull for j = 1 : num_fragments_n
+                @inbounds @immutable b_frags[1, j] = b_frags[2, j]
             end
         end
     end

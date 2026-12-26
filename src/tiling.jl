@@ -200,7 +200,7 @@ end
 # Parallelisation
 # ----------------
 
-export parallelise, subdivide
+export parallelise, subdivide, shares_evenly
 
 """
     parallelise(tile, tiling_size, idx, size)
@@ -210,7 +210,7 @@ cooperating entities (e.g. warps, threads, ...).
 
 Unlike [`subdivide`](@ref), the `tile` need not be completely covered by
 `count` tiles of size `tiling_size`. If that's not the case, the subtiles
-are evenly parallelised across all cooperating entities.
+are evenly parallelised across all cooperating entities (see [`shares_evenly`](@ref)).
 
 Returns a [`TileIterator`](@ref) that iterates over the [`Tile`](@ref)s of
 the calling entity.
@@ -275,11 +275,80 @@ end
     return (tile_at_state(it, state), state + idxs)
 end
 
+# How `count` entities share a grid of `num_tiles` tiles. A tile's position is the sum of a base,
+# which depends on the entity (a run-time value), and an offset, which depends on the iteration (a
+# constant once the loop is unrolled). Numbering the tiles column-major, with entity `idx` taking
+# tiles idx, idx + count, idx + 2count, ..., the positions of `idx` and of the multiple of `count`
+# only add up to the position of their sum if no dimension carries into the next, i.e. if in every
+# dimension the number of (remaining) entities divides the number of tiles or the other way
+# around: always for powers of two, but not for 4 entities and 3 x 4 tiles. (Before, such block
+# shapes silently gave wrong results.)
+function carry_free(num_tiles, count)
+    count >= prod(num_tiles) && return true     # one tile per entity at most
+    for n in num_tiles
+        if count % n == 0
+            count ÷= n
+        else
+            return n % count == 0
+        end
+    end
+    return true
+end
+
+"""
+    entity_split(num_tiles, count)
+
+The number of entities along each dimension, such that `count` entities in that arrangement share
+a grid of `num_tiles` tiles evenly (each number divides the number of tiles along its dimension),
+with as many as possible along the first dimensions; or `nothing` if there is none.
+"""
+function entity_split(num_tiles::Tuple, count::Integer)
+    isempty(num_tiles) && return count == 1 ? () : nothing
+    for e in gcd(first(num_tiles), count):-1:1
+        first(num_tiles) % e == 0 && count % e == 0 || continue
+        rest = entity_split(Base.tail(num_tiles), count ÷ e)
+        rest === nothing || return (e, rest...)
+    end
+    return nothing
+end
+
+"""
+    shares_evenly(num_tiles, count)
+
+Whether [`parallelise`](@ref) can divide a grid of `num_tiles` tiles over `count` entities: evenly,
+or at most one tile per entity.
+"""
+shares_evenly(num_tiles::Tuple, count::Integer) =
+    count >= prod(num_tiles) || (prod(num_tiles) % count == 0 && (carry_free(num_tiles, count) || entity_split(num_tiles, count) !== nothing))
+
+# the entity_split of an iterator that needs one, or nothing where the numbering above does
+@generated function iterator_split(::TileIterator{tile_size, parent_size, names, T, S, idxs, col_major}) where {tile_size, parent_size, names, T, S, idxs, col_major}
+    num_tiles = map(div, Tuple(parent_size), Tuple(tile_size))
+    carry_free(num_tiles, idxs) && return :(nothing)
+    split = entity_split(num_tiles, idxs)
+    split === nothing && error("$idxs entities cannot share $(join(num_tiles, " x ")) tiles evenly")
+    return :($split)
+end
+
+# The base and offset, in tiles, of the calling entity's tile at iterator state `state`, with
+# `split` entities along each dimension: entity (e1, e2, ...) takes every split[i]-th tile along
+# dimension i, from e_i on. (The entity's and the iteration's position both column-major.)
+@inline split_position(idx, ::Tuple{}) = ()
+@inline split_position(idx, extents::Tuple) =
+    (Int((idx % UInt32) % (first(extents) % UInt32)), split_position((idx % UInt32) ÷ (first(extents) % UInt32), Base.tail(extents))...)
+
 # The tile of the calling entity at iterator state `state` (1, 1 + idxs, 1 + 2idxs, ...).
 @inline function tile_at_state(it::TileIterator{tile_size, parent_size, names, T, S, idxs, col_major}, state) where {tile_size, parent_size, names, T, S, idxs, col_major}
-    # Calculate base and offset in number of tiles
-    @inbounds base   = Tuple(it.parent.base)   .+ (Tuple(it.subtile_indices[it.idx]) .- 1) .* Tuple(tile_size)
-    @inbounds offset = Tuple(it.parent.offset) .+ (Tuple(it.subtile_indices[state])  .- 1) .* Tuple(tile_size)
+    split = iterator_split(it)
+    if split === nothing
+        # Calculate base and offset in number of tiles
+        @inbounds base   = Tuple(it.parent.base)   .+ (Tuple(it.subtile_indices[it.idx]) .- 1) .* Tuple(tile_size)
+        @inbounds offset = Tuple(it.parent.offset) .+ (Tuple(it.subtile_indices[state])  .- 1) .* Tuple(tile_size)
+    else
+        own = map(div, size(it.subtile_indices), split)    # tiles per entity along each dimension
+        base   = Tuple(it.parent.base)   .+ split_position(it.idx - 1, split) .* Tuple(tile_size)
+        offset = Tuple(it.parent.offset) .+ split_position((state - 1) ÷ idxs, own) .* split .* Tuple(tile_size)
+    end
 
     # Create tile
     tile = Tile{tile_size, names, T}(NamedTuple{names, T}(base), NamedTuple{names, T}(offset))

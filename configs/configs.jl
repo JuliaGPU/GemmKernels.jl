@@ -685,6 +685,14 @@ end
 # Pad (extents_1, extents_2, ...) to (extents_1 + padding_1, extents_2 + padding_2, ...)
 # such that (extents_1 + padding_1) * (extents_2 + padding_2) * ... is a multiple of multiple.
 function find_minimal_padding(extents, multiple)
+    # A block dimension that is not a power of two: every extent is padded to a multiple of some
+    # divisor of it (which includes the smallest product that is a multiple).
+    if !ispow2(multiple)
+        divisors = filter(d -> multiple % d == 0, 1:multiple)
+        res = [x for x in Iterators.product((unique(cld(e, d) * d for d in divisors) for e in extents)...) if prod(x) % multiple == 0]
+        return res[argmin(map(prod, res))]
+    end
+
     # For now, let's do a "smart" brute force search. I think we can do this
     # iteratively, by increasing a particular extent to the next multiple of
     # the smallest power of two that does not divide the extent. e.g. a

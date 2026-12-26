@@ -45,7 +45,7 @@ end
 
     @testcase "the warp tiles of the copies of a slice" begin
         warp_tile(copies, BM, W, mem_warp, mem_thread, col_major) =
-            Kernel.slice_warp_tile(Val(copies), Val(BM), Val(W), Val(mem_warp), Val(mem_thread), Val(col_major))
+            Kernel.slice_warp_tile(Val(copies), Val(BM), Val(W), Val(mem_warp), Val(mem_thread), Val(col_major), Val(8))
         # D column-major: 256 elements, 128 rows by 2 columns, as in the block tile
         @test warp_tile(:slice, 128, 32, (M = 128, N = 2), (M = 8, N = 1), true) isa GemmKernels.Tiling.Tile{(M = 128, N = 2)}
         @test warp_tile(:slice, 64, 32, (M = 64, N = 4), (M = 8, N = 1), true) isa GemmKernels.Tiling.Tile{(M = 64, N = 4)}
@@ -58,7 +58,7 @@ end
         # SLICES parts that hold whole fragments (and whole copy tiles)
         scheme(copies, slices, BM, BN, WN, OPN, mem_warp, mem_thread, col_major) =
             Kernel.slice_scheme(Val(copies), Val(slices), Val(BM), Val(BN), Val(WN), Val(OPN), Val(mem_warp),
-                                Val(mem_thread), Val(col_major))
+                                Val(mem_thread), Val(col_major), Val(8))
         # TCCG TC9's best on the RTX 2080 Ti: 128 x 128, 2 x 4 warps of 64 x 32, operator N = 8, 4 slices
         @test scheme(:interleaved, 4, 128, 128, 32, 8, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:interleaved)
         @test scheme(:slice, 4, 128, 128, 32, 8, (M = 128, N = 2), (M = 8, N = 1), true) === Val(:slice)
