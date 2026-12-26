@@ -6,13 +6,19 @@ using GemmKernels.Operator
 # mode as their stride-1 mode (TCCG TC14, TC28 and TC30: no order of K suits both). In GEMM order,
 # A is stored as (M modes, K modes) and B as (K modes, N modes), M and N in the order of C's
 # modes and K in A's order, so that the GETT layouts copy both contiguously.
+# With transposeA (transposeB), A (B) is stored as (K modes, M modes) ((N modes, K modes)) instead:
+# B's tiles are then read in rows of BLOCK_N elements, not of BLOCK_K, in fewer and longer pieces.
 export gemm_order
-function gemm_order(modeA, modeB, modeC)
+function gemm_order(modeA, modeB, modeC; transposeA=false, transposeB=false)
     M = filter(in(modeA), modeC)
     N = filter(in(modeB), modeC)
     K = filter(in(modeB), modeA)
-    return vcat(M, K), vcat(K, N)
+    return transposeA ? vcat(K, M) : vcat(M, K), transposeB ? vcat(N, K) : vcat(K, N)
 end
+# the operands to permute (ContractionPlan's permute): :A, :B or :AB, a transposed one followed by t
+const PERMUTES = (:A, :B, :AB, :At, :Bt, :AtB, :ABt, :AtBt)
+permutes_operand(permute::Symbol, op::Char) = permute != :none && occursin(op, String(permute))
+transposes_operand(permute::Symbol, op::Char) = permute != :none && occursin(op * 't', String(permute))
 
 permuted_size(x, perm) = ntuple(i -> size(x, perm[i]), length(perm))
 
@@ -30,7 +36,8 @@ end
 # the descriptor of the contraction with A and/or B in GEMM order, the permutations of their
 # modes, and stand-ins for the permuted operands
 function permuted_operands(desc::ContractionDescriptor, permute::Symbol, a, b)
-    targetA, targetB = gemm_order(desc.modeA, desc.modeB, desc.modeC)
+    targetA, targetB = gemm_order(desc.modeA, desc.modeB, desc.modeC; transposeA = transposes_operand(permute, 'A'),
+                                  transposeB = transposes_operand(permute, 'B'))
     function permuted(tdesc, modes, target, x)
         perm = [findfirst(==(m), modes) for m in target]
         extent = tdesc.extent[perm]
@@ -40,11 +47,11 @@ function permuted_operands(desc::ContractionDescriptor, permute::Symbol, a, b)
     end
     descA, modeA, permA = desc.descA, desc.modeA, nothing
     descB, modeB, permB = desc.descB, desc.modeB, nothing
-    if permute in (:A, :AB)
+    if permutes_operand(permute, 'A')
         descA, permA, a = permuted(desc.descA, desc.modeA, targetA, a)
         modeA = targetA
     end
-    if permute in (:B, :AB)
+    if permutes_operand(permute, 'B')
         descB, permB, b = permuted(desc.descB, desc.modeB, targetB, b)
         modeB = targetB
     end
@@ -120,8 +127,8 @@ mutable struct ContractionPlan
             throw(ArgumentError("elementwisePlacement must be :fragments, :shared or :pass, not :$elementwisePlacement"))
         permA, permB = nothing, nothing
         if algo == ALGO_TGETT
-            permute in (:A, :B, :AB) ||
-                throw(ArgumentError("ALGO_TGETT permutes A, B or both (permute = :A, :B or :AB), not permute = :$permute"))
+            permute in PERMUTES ||
+                throw(ArgumentError("ALGO_TGETT permutes A, B or both (permute = :A, :B or :AB, a t after an operand to transpose it), not permute = :$permute"))
             desc, permA, permB, a, b = permuted_operands(desc, permute, a, b)
         elseif permute != :none
             throw(ArgumentError("permute = :$permute needs algo = ALGO_TGETT"))

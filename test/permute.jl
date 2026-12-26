@@ -177,13 +177,13 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                         ("1.2.3.4-5.1.6.2-6.4.5.3", [16, 24, 16, 24, 16, 24], [1, 2], [3, 4], [5, 6])]
 
         @testcase "$name, PERMUTE = $permute, $kernel, $edge" for (name, extents, PERM_M, PERM_N, PERM_K) in contractions,
-                                                                  permute in ["A", "B", "AB"],
+                                                                  permute in ["A", "B", "AB", "At", "Bt", "ABt", "AtB", "AtBt"],
                                                                   kernel in kernels, edge in ["pad", "partial"]
             problem = WMMATensorContraction(; name, extents, data_type = Float16, compute_type = Float16,
                                               accumulate_type = Float32, zero_c = true)
             params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
                         OP_M = 16, OP_N = 16, OP_K = 16, kernel,
-                        is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
+                        is_A_col_major = !occursin("At", permute), is_B_col_major = !occursin("Bt", permute), is_D_col_major = true,
                         PERM_M, PERM_N, PERM_K, cta_swizzle = CTASwizzle.Identity,
                         EDGE = edge, PERMUTE = permute)
             @test run_contraction(problem, params)

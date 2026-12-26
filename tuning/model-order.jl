@@ -101,8 +101,9 @@ function permuted_problem(p::Problem, permute::AbstractString)
     permute == "none" && return p
     D, A, B = p.modes
     M = filter(in(A), D); N = filter(in(B), D); K = filter(in(B), A)
-    A2 = occursin('A', permute) ? vcat(M, K) : A
-    B2 = occursin('B', permute) ? vcat(K, N) : B
+    # (a t after the operand: transposed, Tensors.gemm_order)
+    A2 = occursin("At", permute) ? vcat(K, M) : occursin('A', permute) ? vcat(M, K) : A
+    B2 = occursin("Bt", permute) ? vcat(N, K) : occursin('B', permute) ? vcat(K, N) : B
     Problem(join(join.([D, A2, B2], '.'), '-'), p.extents)
 end
 # Measured permutations: the tuner times Tensors.permute_tensor! on each operand of a problem
@@ -136,9 +137,11 @@ end
 # the PERMUTE values worth trying: an operand already in GEMM order is never permuted
 function permute_options(p::Problem, values)
     D, A, B = p.modes
-    q = permuted_problem(p, "AB")
-    needA = q.modes[2] != A; needB = q.modes[3] != B
-    filter(v -> v == "none" || ((occursin('A', v) <= needA) && (occursin('B', v) <= needB)), collect(values))
+    filter(collect(values)) do v
+        v == "none" && return true
+        q = permuted_problem(p, v)
+        (!occursin('A', v) || q.modes[2] != A) && (!occursin('B', v) || q.modes[3] != B)
+    end
 end
 
 # ------------------------------------------------------------------------------------------
