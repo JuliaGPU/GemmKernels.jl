@@ -602,6 +602,7 @@ const CLOCK_SPIN = 0.2
 const IDLE_GAP = 5.0
 const MAX_CLOCK_SEEN = Ref(0.0)     # on this worker, in MHz
 const LAST_MEASURED = Ref(0.0)      # on this worker, time()
+include(joinpath(@__DIR__, "normal-clock.jl"))
 
 ############################################################################################
 
@@ -1198,9 +1199,11 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
     # after a measurement is far below the highest seen
     function spin()
         t0 = time()
-        while time() - t0 < CLOCK_SPIN
+        while time() - t0 < CLOCK_SPIN || (length(CLOCK_READINGS) < 9 && time() - t0 < 2)
             execute(problem, data...; args...)
             synchronize()
+            # (this process's first readings: see normal-clock.jl)
+            length(CLOCK_READINGS) < 9 && time() - t0 > CLOCK_SPIN / 2 && note_clock(sm_clock())
         end
     end
     spinning = 0.0
@@ -1208,7 +1211,9 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
         spinning += @elapsed spin()
     end
     # one measurement (`measure` returns a time) and the SM clock right after it
-    function checked(measure)
+    clock_who = (problem.name, repr_row(config), hasproperty(config, :MAXREGS) ? string(config.MAXREGS) : "")
+    checked(measure) = at_normal_clock(() -> checked_low(measure); who = clock_who, again = () -> (spinning += @elapsed spin()))
+    function checked_low(measure)
         local t, c
         for attempt in 1:3
             t = measure()
@@ -1276,8 +1281,12 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             result = execute(problem, data...; args...)
         end
         cur_time = device_time(prof)
-        push!(measurements, cur_time)
-        push!(clocks, sm_clock())
+        # (not repeated here: it does not count at another clock than the normal one)
+        clock = note_clock(sm_clock())
+        if !clock_is_off(clock)
+            push!(measurements, cur_time)
+            push!(clocks, clock)
+        end
     end
     copying = @elapsed begin
         # NOTE: we adapt, since the result may be a non-contiguous view,
@@ -1691,9 +1700,20 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
         end
     end
 
-    # warm-up: compile everything before the profiled runs
-    for v in variants
-        v.run()
+    # warm-up: compile everything before the profiled runs. One of our variants that turns out not
+    # to fit only now (a register limit can make ptxas spill more to local memory than
+    # GemmKernels.LOCAL_MEMORY_LIMIT) is left out; it does not stop the run
+    filter!(variants) do v
+        try
+            v.run()
+            synchronize()
+            note_clock(sm_clock())
+            return true
+        catch err
+            v.kind == :ours && err isa GemmKernels.ConfigError || rethrow()
+            println("Phase 3: $(problem.name): a variant left out (register limit $(something(v.maxregs, "none"))): ", first(sprint(showerror, err), 200))
+            return false
+        end
     end
     synchronize()
 
@@ -1723,12 +1743,15 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             # pause, longer after long runs, and wait out any throttling
             pause = benchmark_pause(v.times)
             pause > 0 && sleep(pause)
-            fill_phase3_data(v)
-            wait_if_throttling()
-            flush_l2()
-            prof = CUDA.@profile concurrent=false v.run()
-            push!(v.times, device_time(prof))
-            push!(v.clocks, sm_clock())
+            t, c = at_normal_clock(; who = objectid(v), again = () -> sleep(0.05)) do
+                fill_phase3_data(v)
+                wait_if_throttling()
+                flush_l2()
+                prof = CUDA.@profile concurrent=false v.run()
+                device_time(prof), sm_clock()
+            end
+            push!(v.times, t)
+            push!(v.clocks, c)
             next!(p)
         end
         if r == 1 && PHASE3_DROP > 0 && BENCHMARK_SAMPLES > 1
@@ -1766,11 +1789,14 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             k = mod1(r + j, length(distinct))
             pause = benchmark_pause(fresh[k])
             pause > 0 && sleep(pause)
-            fill_phase3_data(distinct[k])
-            wait_if_throttling()
-            flush_l2()
-            prof = CUDA.@profile concurrent=false distinct[k].run()
-            push!(fresh[k], device_time(prof))
+            t, _ = at_normal_clock(; who = objectid(distinct[k]), again = () -> sleep(0.05)) do
+                fill_phase3_data(distinct[k])
+                wait_if_throttling()
+                flush_l2()
+                prof = CUDA.@profile concurrent=false distinct[k].run()
+                device_time(prof), sm_clock()
+            end
+            push!(fresh[k], t)
         end
         if !isempty(PHASE3_CONFIRM_LOG)
             open(PHASE3_CONFIRM_LOG, "a") do io
@@ -1856,12 +1882,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
             for j in 0:length(picks)-1
                 k = mod1(r + j, length(picks))
                 v = picks[k][2]
-                fill_phase3_data(v); wait_if_throttling(); clean_l2()
-                push!(clean_times[k], device_time(CUDA.@profile concurrent=false v.run()))
-                fill_phase3_data(v); wait_if_throttling(); clean_l2()
-                push!(wb_times[k], device_time(CUDA.@profile concurrent=false begin
-                    v.run()
-                    l2_read_pass()
+                push!(clean_times[k], first(at_normal_clock(; who = objectid(v), again = () -> sleep(0.05)) do
+                    fill_phase3_data(v); wait_if_throttling(); clean_l2()
+                    device_time(CUDA.@profile concurrent=false v.run()), sm_clock()
+                end))
+                push!(wb_times[k], first(at_normal_clock(; who = (objectid(v), "wb"), again = () -> sleep(0.05)) do
+                    fill_phase3_data(v); wait_if_throttling(); clean_l2()
+                    device_time(CUDA.@profile concurrent=false begin
+                        v.run()
+                        l2_read_pass()
+                    end), sm_clock()
                 end))
             end
         end
@@ -1882,6 +1912,7 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
                 join(["$kind $(us(median(clean_times[k]))) -> $(us(median(wb_times[k] .- read_pass))) us" for (k, (kind, _)) in enumerate(picks)], ", "))
     end
 
+    CLOCK_TOLERANCE > 0 && println("Phase 3: $(problem.name): normal SM clock $(normal_clock()) MHz; so far $(CLOCK_REPEATS[]) runs repeated for another clock, $(CLOCK_GIVEN_UP[]) without getting it")
     return baseline_times, baseline_own_times, best_config, baseline_clocks, baseline_own_clocks
 end
 
@@ -2095,12 +2126,14 @@ function main()
                     while need_more_measurements(measurements)
                         pause = benchmark_pause(measurements)
                         pause > 0 && sleep(pause)
-                        wait_if_throttling()
-                        flush_l2()
-                        prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
-                        cur_time = device_time(prof)
+                        cur_time, c = at_normal_clock(; who = (problem.name, algo), again = () -> sleep(0.05)) do
+                            wait_if_throttling()
+                            flush_l2()
+                            prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)
+                            device_time(prof), sm_clock()
+                        end
                         push!(measurements, cur_time)
-                        push!(clocks, sm_clock())
+                        push!(clocks, c)
                     end
 
                     prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; args...)

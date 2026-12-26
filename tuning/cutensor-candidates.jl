@@ -119,6 +119,8 @@ const WORKER_CODE = quote
     sm_clock() = try Float64(get(NVML.clock_info(nvdev()), :sm, NaN)) catch; NaN end
     power_w() = try Float64(NVML.power_usage(nvdev())) catch; NaN end
     temp_c() = try Float64(NVML.temperature(nvdev())) catch; NaN end
+    # (times count only at the GPU's normal clock)
+    include(joinpath($DIR, "normal-clock.jl"))
 
     const STATE = Ref{Any}(nothing)
     function setup_problem(problem)
@@ -194,13 +196,22 @@ const WORKER_CODE = quote
         best = Inf
         lastdf = nothing
         clocks = Float64[]; clock_best = NaN
+        # (this process's first readings of the clock, for its normal clock)
+        t0 = time()
+        while length(CLOCK_READINGS) < 9 && time() - t0 < 2
+            execute_baseline(problem, data...; plan); synchronize()
+            time() - t0 > 0.1 && note_clock(sm_clock())
+        end
         for _ in 1:samples
-            flush_l2()
-            prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; plan)
-            c = sm_clock()
+            local df
+            t, c = at_normal_clock(; again = () -> sleep(0.05)) do
+                flush_l2()
+                prof = CUDA.@profile concurrent=false execute_baseline(problem, data...; plan)
+                clock = sm_clock()
+                df = DataFrame(prof.device)
+                sum(df.stop .- df.start), clock
+            end
             push!(clocks, c)
-            df = DataFrame(prof.device)
-            t = sum(df.stop .- df.start)
             t < best && (clock_best = c)
             best = min(best, t)
             lastdf = df
@@ -211,13 +222,17 @@ const WORKER_CODE = quote
         if WRITEBACK
             alone, together = Inf, Inf
             for _ in 1:samples
-                l2_read_pass(); synchronize()
-                alone = min(alone, sum(begin df = DataFrame((CUDA.@profile concurrent=false l2_read_pass()).device); df.stop .- df.start end))
-                l2_read_pass(); synchronize()
-                together = min(together, sum(begin df = DataFrame((CUDA.@profile concurrent=false begin
-                    execute_baseline(problem, data...; plan)
-                    l2_read_pass()
-                end).device); df.stop .- df.start end))
+                alone = min(alone, first(at_normal_clock(; again = () -> sleep(0.05)) do
+                    l2_read_pass(); synchronize()
+                    sum(begin df = DataFrame((CUDA.@profile concurrent=false l2_read_pass()).device); df.stop .- df.start end), sm_clock()
+                end))
+                together = min(together, first(at_normal_clock(; again = () -> sleep(0.05)) do
+                    l2_read_pass(); synchronize()
+                    sum(begin df = DataFrame((CUDA.@profile concurrent=false begin
+                        execute_baseline(problem, data...; plan)
+                        l2_read_pass()
+                    end).device); df.stop .- df.start end), sm_clock()
+                end))
             end
             wb = together - alone
         end
