@@ -307,7 +307,13 @@ const MODEL_FACTORS = let f = get(ENV, "GK_MODEL_FACTORS", ""), d = copy(KERNEL_
     end
     (; kernel = d, partial = pf, file = isempty(f) ? nothing : f, throughputs = t)
 end
-kernel_factor(k) = REVISION == 1 ? 1.0 : MODEL_FACTORS.kernel[base_kernel(k)]
+# (async kernels of more stages than were calibrated: as those of 4)
+function kernel_factor(k)
+    REVISION == 1 && return 1.0
+    b = String(base_kernel(k))
+    haskey(MODEL_FACTORS.kernel, b) && return MODEL_FACTORS.kernel[b]
+    return MODEL_FACTORS.kernel[replace(b, r"^(pipelined_async_(?:db_)?)\d+$" => s"\g<1>4")]
+end
 
 # Revision 3: the estimate of registers per thread no longer rejects a structure (it rejected
 # TCCG TC28's two fastest structures, with 4 x 8 warps, which run fine); a structure over it
