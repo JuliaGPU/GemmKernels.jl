@@ -226,8 +226,10 @@ strided_efficiency(vec_dims, other_dims, ext, wv, wo) =
     min(STRIDED_CAP, STRIDED_BASE * sector_efficiency(vec_dims, other_dims, ext, wv, wo) / (2 / 32))
 
 # adjacent_elements(num, (d1, d2), col_major): the elements along d1 and d2
-adjacent(num, d1, d2, col_major) = col_major ? (min(num, d1), num ÷ min(num, d1)) :
-                                               (num ÷ min(num, d2), min(num, d2))
+function adjacent(num, d1, d2, col_major)
+    span = min(num, col_major ? d1 & -d1 : d2 & -d2)
+    return col_major ? (span, num ÷ span) : (num ÷ span, span)
+end
 
 # ------------------------------------------------------------------------------------------
 # Kernels

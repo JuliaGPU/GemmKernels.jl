@@ -126,17 +126,50 @@ function heuristic_block_shape(shared_a_layout, shared_b_layout, shared_c_layout
 end
 
 # Helper function that returns the logical size of a set of adjacent elements, taking care not
-# to make the size larger than the parent tile
+# to make the size larger than the parent tile. `num` is a power of two; along the contiguous
+# dimension the set spans at most the largest power of two that divides the parent tile's size
+# (all of it, if that is a power of two), so that sets of this size cover the parent tile.
 function adjacent_elements(num, parent_size, is_col_major)
     p = Tuple(parent_size)
+    span(x) = min(num, x & -x)
 
     if is_col_major
-        t = (min(num, p[1]), num ÷ min(num, p[1]))
+        t = (span(p[1]), num ÷ span(p[1]))
     else
-        t = (num ÷ min(num, p[2]), min(num, p[2]))
+        t = (num ÷ span(p[2]), span(p[2]))
     end
 
     return typeof(parent_size)(t)
+end
+
+# The numbers of `tile`-sized tiles along the dimensions of `parent`, or nothing if they do not cover it
+function tiles_in(parent, tile)
+    all(Tuple(parent) .% Tuple(tile) .== 0) || return nothing
+    return Tuple(parent) .÷ Tuple(tile)
+end
+
+# Whether the warps of a block can copy its tile `parent` in warp tiles `warp`, and the threads of
+# a warp those in thread tiles `thread`: everything covered, and shared evenly
+function can_copy(parent, warp, thread, warps)
+    outer, inner = tiles_in(parent, warp), tiles_in(warp, thread)
+    outer !== nothing && inner !== nothing || return false
+    return prod(outer) >= warps && Tiling.shares_evenly(outer, warps) &&
+           prod(inner) >= 32 && Tiling.shares_evenly(inner, 32)
+end
+
+# The number of elements each thread copies at a time of the block's tile `parent` of a matrix
+# with elements of `bytes` bytes: as many as fit in 16 bytes (to enable vectorisation), a power
+# of two, such that the copies cover the tile and the warps and threads share them evenly;
+# 0 if there is none. (For tiles of powers of two always 16 bytes' worth, or all of a thread's share.)
+function elements_per_thread(bytes, parent, warps, is_col_major)
+    n = min(16 ÷ bytes, prod(parent) ÷ (32 * warps))
+    n >= 1 || return 0
+    n = prevpow(2, n)
+    while n >= 1
+        can_copy(parent, adjacent_elements(32n, parent, is_col_major), adjacent_elements(n, parent, is_col_major), warps) && return n
+        n ÷= 2
+    end
+    return 0
 end
 
 check_operator_config(::Type{T}) where {T} = nothing
@@ -213,12 +246,6 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
         throw(ConfigError("The block shape is too small. The dimensions of the block shape must adhere to the following constraints: BLOCK_M * BLOCK_K ≥ 128, BLOCK_K * BLOCK_N ≥ 128, BLOCK_K ≥ 8."))
     end
 
-    # Block shapes with other dimensions silently give wrong results (e.g. BLOCK_M = 72 or 80
-    # in tensor contractions), so reject them until they are supported.
-    if !all(ispow2, Tuple(block_shape))
-        throw(ConfigError("Unsupported block shape $(block_shape): BLOCK_M, BLOCK_N and BLOCK_K must be powers of two."))
-    end
-
     op_shape = Operator.shape(operator)
 
     if block_shape.M < 2 * op_shape.M || block_shape.N < 2 * op_shape.N || block_shape.K < op_shape.K
@@ -240,6 +267,18 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
             K = op_shape.K
         )
         warps_per_block_default = min(block_shape.M ÷ op_shape.M, 4) * min(block_shape.N ÷ op_shape.N, 2)
+    end
+
+    # That need not divide a block shape that is not a power of two: then the arrangement of at
+    # most 8 warps with the most warps that does (and of those, the closest to 4 x 2's 2:1)
+    if any((block_shape.M, block_shape.N) .% (compute_warp_default.M, compute_warp_default.N) .!= 0) ||
+       any((compute_warp_default.M, compute_warp_default.N) .% (op_shape.M, op_shape.N) .!= 0)
+        fits = [(wm, wn) for wm in 1:8 for wn in 1:8 if wm * wn <= 8 &&
+                block_shape.M % (wm * op_shape.M) == 0 && block_shape.N % (wn * op_shape.N) == 0]
+        isempty(fits) && throw(ConfigError("The block shape $(block_shape) must be a multiple of the operator shape $(op_shape)"))
+        wm, wn = argmin(((wm, wn),) -> (-wm * wn, abs(log2(wm / wn) - 1)), fits)
+        compute_warp_default = (M = block_shape.M ÷ wm, N = block_shape.N ÷ wn, K = op_shape.K)
+        warps_per_block_default = wm * wn
     end
 
     # Each warp computes exactly one compute_warp tile of the block (the kernels keep one tile's
@@ -275,14 +314,18 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
     # 1) The tiles should encompass 128 bits (16 bytes) to enable vectorisation.
     # 2) The tiles should be as small as possible (i.e. each thread exactly 128 bits) to enable coalescing.
 
-    num_elems_per_thread_a = min(16 ÷ sizeof(Layout.eltype(global_a_layout)), (block_shape.M * block_shape.K) ÷ (32 * warps_per_block))
-    num_elems_per_thread_b = min(16 ÷ sizeof(Layout.eltype(global_b_layout)), (block_shape.K * block_shape.N) ÷ (32 * warps_per_block))
-    num_elems_per_thread_c = min(16 ÷ sizeof(Layout.eltype(global_c_layout)), (block_shape.M * block_shape.N) ÷ (32 * warps_per_block))
-
-    # For the memory stages, we need at least one element per block.
-    (num_elems_per_thread_a >= 1) || throw(ConfigError("Need at least one element per thread for copying the A matrix"))
-    (num_elems_per_thread_b >= 1) || throw(ConfigError("Need at least one element per thread for copying the B matrix"))
-    (num_elems_per_thread_c >= 1) || throw(ConfigError("Need at least one element per thread for copying the C matrix"))
+    # (Block shapes need not be powers of two, but the block's warps must be able to share the copies evenly.)
+    block_a, block_b = (M = block_shape.M, K = block_shape.K), (K = block_shape.K, N = block_shape.N)
+    block_cd = (M = block_shape.M, N = block_shape.N)
+    function copy_elements(layout, parent, is_col_major, name)
+        prod(parent) >= 32 * warps_per_block || throw(ConfigError("Need at least one element per thread for copying the $name matrix"))
+        n = elements_per_thread(sizeof(Layout.eltype(layout)), parent, warps_per_block, is_col_major)
+        n >= 1 || throw(ConfigError("Unsupported block shape $(block_shape) with $warps_per_block warps: the warps cannot share the copies of a $(join(Tuple(parent), " x ")) tile of $name evenly"))
+        return n
+    end
+    num_elems_per_thread_a = copy_elements(global_a_layout, block_a, is_a_col_major, "A")
+    num_elems_per_thread_b = copy_elements(global_b_layout, block_b, is_b_col_major, "B")
+    num_elems_per_thread_c = copy_elements(global_c_layout, block_cd, is_cd_col_major, "C")
 
     mem_a_warp = get(params, :mem_a_warp,
         adjacent_elements(32 * num_elems_per_thread_a, (M = block_shape.M, K = block_shape.K), is_a_col_major))
@@ -302,6 +345,13 @@ function get_config(; gemm_shape, operator, global_a_layout, global_c_layout, kw
     prod(mem_a_warp) * warps_per_block ≤ block_shape.M * block_shape.K || throw(ConfigError("mem_a_warp is too big for the selected block shape: need at least one iteration in the memory copy loop!"))
     prod(mem_b_warp) * warps_per_block ≤ block_shape.K * block_shape.N || throw(ConfigError("mem_b_warp is too big for the selected block shape: need at least one iteration in the memory copy loop!"))
     prod(mem_cd_warp) * warps_per_block ≤ block_shape.M * block_shape.N || throw(ConfigError("mem_cd_warp is too big for the selected block shape: need at least one iteration in the memory copy loop!"))
+
+    # and that the copies cover the block, each warp and thread taking as many as the others
+    for (name, parent, warp, thread) in (("A", block_a, mem_a_warp, mem_a_thread), ("B", block_b, mem_b_warp, mem_b_thread),
+                                         ("C", block_cd, mem_cd_warp, mem_cd_thread))
+        can_copy(parent, warp, thread, warps_per_block) ||
+            throw(ConfigError("The $warps_per_block warps cannot share the copies of $name evenly: a $parent tile in warp tiles $warp and thread tiles $thread"))
+    end
 
     # Check sizes of tiles
     check_tile_multiple(num, den, dims, msg) = all([num[dim] % den[dim] == 0 for dim in dims]) || throw(ConfigError(msg))
