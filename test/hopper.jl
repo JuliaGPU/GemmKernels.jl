@@ -98,6 +98,20 @@ using LinearAlgebra
             @test Hopper.plan_matmul(C, A, B; tail = (dim = :rows, main = 2, BN = 128)).config.tail.BN == 128
         end
 
+        # tiles whose width is no multiple of 64, 256 rows, and a K that ends within a K-tile, for every
+        # layout of the operands; with C's contiguous runs along the kernel's rows too (DROWS)
+        @testcase "tile $(c.BM) x $(c.BN), DROWS $(DROWS), $M x $N x $K" for DROWS in (false, true), (M, N, K, c) in [
+                (296, 1024, 312, (BM = 128, BN = 152, S = 4)), (72, 4096, 72, (BM = 192, BN = 72, S = 4, RINC = 144)),
+                (312, 2000, 296, (BM = 64, BN = 160, S = 5, RINC = 240)), (1000, 760, 40, (BM = 256, BN = 72, S = 3, RINC = 104)),
+                (520, 1032, 1000, (BM = 128, BN = 216, S = 3, KEEP1 = false)), (520, 1032, 16, (BM = 128, BN = 40, S = 6, ILV = true)),
+                (300, 1032, 4096, (BM = 64, BN = 160, S = 5, RINC = 240, SPLITK = 5))]
+            for (transA, transB) in ((false, false), (false, true), (true, false), (true, true))
+                (transA ? K : M) % 8 == 0 && (transB ? N : K) % 8 == 0 || continue     # (TMA's rows)
+                @test hopper_error(M, N, K, transA, transB; c..., DROWS) < tol
+                @test hopper_error(N, M, K, transB, transA; alpha = 2, c..., DROWS) < tol skip = !((transB ? K : N) % 8 == 0 && (transA ? M : K) % 8 == 0)
+            end
+        end
+
         # A and B as views of larger matrices (their leading dimensions those of the parents)
         @testcase "strided operands" begin
             M, N, K = 520, 264, 200
@@ -123,7 +137,7 @@ using LinearAlgebra
             @test Array(C) == first
             @test_throws DimensionMismatch Hopper.plan_matmul(C, B, A)
             @test_throws ArgumentError Hopper.plan_matmul(CUDA.zeros(Float16, 511, 384), CUDA.zeros(Float16, 511, 256), B)
-            @test_throws ArgumentError Hopper.plan_matmul(C, A, B; BN = 96)
+            @test_throws ArgumentError Hopper.plan_matmul(C, A, B; BN = 100)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; S = 6)
             @test_throws ArgumentError Hopper.plan_matmul(C, A, B; RDEC = 0)
             # more registers than the block's 640 threads can be launched with (it would hang)
@@ -166,10 +180,21 @@ using LinearAlgebra
                       ("odd", [1, 2], [3, 1], [2, 3], Dict(1 => 13, 2 => 40, 3 => 64)),
                       ("TC13", [1, 2], [1, 3, 4], [4, 2, 3], Dict(1 => 40, 2 => 48, 3 => 16, 4 => 24)),
                       ("TC14", [1, 2], [3, 1, 4], [4, 3, 2], Dict(1 => 40, 2 => 48, 3 => 16, 4 => 24)),
-                      ("TC2", [1, 2, 3], [4, 3, 1], [2, 4], Dict(1 => 40, 2 => 16, 3 => 24, 4 => 48))]
+                      ("TC2", [1, 2, 3], [4, 3, 1], [2, 4], Dict(1 => 40, 2 => 16, 3 => 24, 4 => 48)),
+                      ("TC9", [1, 2, 3, 4], [5, 1], [5, 2, 3, 4], Dict(1 => 72, 2 => 24, 3 => 16, 4 => 6, 5 => 72)),
+                      ("TC11", [1, 2, 3, 4], [5, 3], [1, 2, 5, 4], Dict(1 => 16, 2 => 20, 3 => 72, 4 => 6, 5 => 72)),
+                      ("TC15", [1, 2, 3], [1, 3, 4], [4, 2], Dict(1 => 40, 2 => 296, 3 => 24, 4 => 312))]
         @testcase "ALGO_TTGT $name, layout $layout" for (name, modeD, modeA, modeB, ext) in ttgt_cases,
-                                                        layout in [:keep, :kmajor, :auto]
+                                                        layout in [:keep, :kmajor, :auto, :swap]
             @test ttgt_error(modeD, modeA, modeB, ext; layout) < tol
+        end
+        # tiles that fit the extents (as in TCCG TC9, TC11, TC15): no permutation, TC11's B read in slices
+        @testcase "ALGO_TTGT $name, tiles of $(c.BM) x $(c.BN), $layout" for (name, layout, c) in [
+                ("TC9", :auto, (BM = 192, BN = 72, S = 4, RINC = 144)), ("TC11", :swap, (BM = 192, BN = 72, S = 4, RINC = 144)),
+                ("TC11", :swap, (BM = 128, BN = 72, S = 5)),
+                ("TC15", :swap, (BM = 128, BN = 152, S = 4)), ("TC15", :auto, (BM = 64, BN = 192, S = 5, RINC = 240))]
+            modeD, modeA, modeB, ext = only(x[2:end] for x in ttgt_cases if x[1] == name)
+            @test ttgt_error(modeD, modeA, modeB, ext; layout, hopperConfig = c) < tol
         end
         @testcase "ALGO_TTGT plans" begin
             modeD, modeA, modeB, ext = ttgt_cases[1][2:end]

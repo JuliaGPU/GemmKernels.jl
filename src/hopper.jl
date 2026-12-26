@@ -170,6 +170,18 @@ on the mbarrier at `mbar`. What lies beyond the tensor's extents arrives as zero
     }
     attributes #0 = { alwaysinline }""", "entry"), Cvoid, Tuple{UInt32,UInt64,Int32,Int32,UInt32}, dst, tmap, c0, c1, mbar)
 
+"""
+    Hopper.tma_load_3d(dst, tmap, c0, c1, c2, mbar)
+
+[`tma_load_2d`](@ref) for a tensor map of three dimensions.
+"""
+@inline tma_load_3d(dst::UInt32, tmap::UInt64, c0::Int32, c1::Int32, c2::Int32, mbar::UInt32) = Base.llvmcall(("""
+    define void @entry(i32 %d, i64 %t, i32 %c0, i32 %c1, i32 %c2, i32 %m) #0 {
+      call void asm sideeffect "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [\$0], [\$1, {\$2, \$3, \$4}], [\$5];", "r,l,r,r,r,r,~{memory}"(i32 %d, i64 %t, i32 %c0, i32 %c1, i32 %c2, i32 %m)
+      ret void
+    }
+    attributes #0 = { alwaysinline }""", "entry"), Cvoid, Tuple{UInt32,UInt64,Int32,Int32,Int32,UInt32}, dst, tmap, c0, c1, c2, mbar)
+
 ## wgmma
 
 """
@@ -228,12 +240,12 @@ memory, in bytes; encoded in units of 16) and swizzle mode (1: 128 bytes, as TMA
 `wgmma.mma_async` m64nNk16, FP16 operands, FP32 accumulators: D (64 x N, N ÷ 2 values per
 thread of the warpgroup, the tuple `d`) = A (64 x 16) * B (16 x N) (+ D if `scale_d` != 0),
 A and B in shared memory through their descriptors `da` and `db`; TA = 1 (TB = 1): A (B)
-MN-major in shared memory, else K-major. N = 64, 128, 192 or 256. Returns the new accumulators;
+MN-major in shared memory, else K-major. N: a multiple of 8 from 40 to 256. Returns the new accumulators;
 asynchronous until [`wgmma_wait`](@ref). Register i (0-based) of a thread holds row 8 *
 ((i % 4) ÷ 2) below the thread's first row, column 8 * (i ÷ 4) + i % 2 after its first.
 """
 function wgmma end
-for N in (64, 128, 192, 256), TA in (0, 1), TB in (0, 1)
+for N in 40:8:256, TA in (0, 1), TB in (0, 1)
     R = N ÷ 2
     outs = join(("\$$i" for i in 0:R-1), ", ")
     asm = "{\\0A\\09.reg .pred p;\\0A\\09setp.ne.b32 p, \$$(2R + 2), 0;\\0A\\09" *
@@ -308,6 +320,13 @@ end
     }
     attributes #0 = { alwaysinline }""", "entry"), NTuple{4,UInt32}, Tuple{UInt32}, addr)
 
+@inline st_shared_u16(addr::UInt32, v::UInt16) = Base.llvmcall(("""
+    define void @entry(i32 %a, i16 %v) #0 {
+      call void asm sideeffect "st.shared.b16 [\$0], \$1;", "r,h,~{memory}"(i32 %a, i16 %v)
+      ret void
+    }
+    attributes #0 = { alwaysinline }""", "entry"), Cvoid, Tuple{UInt32,UInt16}, addr, v)
+
 @inline pack_half2(a::Float32, b::Float32) =
     UInt32(reinterpret(UInt16, Float16(a))) | (UInt32(reinterpret(UInt16, Float16(b))) << 16)
 
@@ -357,13 +376,23 @@ devaddr(a::CuArray) = reinterpret(UInt64, pointer(a))
 # TB false): one TMA box of 64 K x BM (or BN), 128-byte rows. MN-major (true): BM ÷ 64 boxes of
 # 64 MN x 64 K, 8192 bytes apart, each 64 rows of K of 128 bytes (LBO 8192 between the 64-wide
 # atoms, SBO 1024, 2048 bytes per 16 along K).
-@inline function load_stage!(base, mb0, tma, tmb, s, kt, m0, n0, ::Val{BM}, ::Val{BN}, ::Val{S},
-                             ::Val{TA}, ::Val{TB}, ::Val{ILV}) where {BM,BN,S,TA,TB,ILV}
+# BN that is not a multiple of 64 (MN-major): the last box is loaded whole, its rest unused (pitch_mn).
+# SLICED (the A role, MN-major): the operand is MR ÷ MS matrices of MS x K behind each other (free modes
+# on both sides of the contracted ones), read through a tensor map of three dimensions, MS a multiple of 64.
+@inline pitch_mn(::Val{BN}, ::Val{TB}) where {BN,TB} = TB ? 64 * cld(BN, 64) : BN
+@inline function load_stage!(base, mb0, tma, tmb, s, kt, m0, n0, MS, ::Val{BM}, ::Val{BN}, ::Val{S},
+                             ::Val{TA}, ::Val{TB}, ::Val{ILV}, ::Val{SLICED}) where {BM,BN,S,TA,TB,ILV,SLICED}
+    PN = pitch_mn(Val(BN), Val(TB))
     mb = mb0 + u32(8s)
-    mbar_expect_tx(mb, u32((BM + BN) * 128))
-    abase = stage_a(base, s, Val(BM), Val(BN), Val(S), Val(ILV))
-    bbase = stage_b(base, s, Val(BM), Val(BN), Val(S), Val(ILV))
-    if TA
+    mbar_expect_tx(mb, u32((BM + PN) * 128))
+    abase = stage_a(base, s, Val(BM), Val(PN), Val(S), Val(ILV))
+    bbase = stage_b(base, s, Val(BM), Val(PN), Val(S), Val(ILV))
+    if TA && SLICED
+        for j in 0:(BM ÷ 64)-1
+            q = (m0 + 64j) ÷ MS
+            tma_load_3d(abase + u32(8192j), tma, i32(m0 + 64j - q * MS), i32(64kt), i32(q), mb)
+        end
+    elseif TA
         for j in 0:(BM ÷ 64)-1
             tma_load_2d(abase + u32(8192j), tma, i32(m0 + 64j), i32(64kt), mb)
         end
@@ -371,7 +400,7 @@ devaddr(a::CuArray) = reinterpret(UInt64, pointer(a))
         tma_load_2d(abase, tma, i32(64kt), i32(m0), mb)
     end
     if TB
-        for j in 0:(BN ÷ 64)-1
+        for j in 0:(PN ÷ 64)-1
             tma_load_2d(bbase + u32(8192j), tmb, i32(n0 + 64j), i32(64kt), mb)
         end
     else
@@ -398,6 +427,18 @@ end
                                                 opdesc(a0, ks - 1, Val(TA)), opdesc(b0, ks - 1, Val(TB)), acc, UInt32(1)))
     return acc
 end
+# the last K-tile's first KL steps, where K ends in it
+@inline function mma_klast(acc, a0, b0, ::Val{BN}, ::Val{TA}, ::Val{TB}, ::Val{KL}) where {BN,TA,TB,KL}
+    KL >= 1 && (acc = wgmma(Val(BN), Val(TA ? 1 : 0), Val(TB ? 1 : 0), opdesc(a0, 0, Val(TA)), opdesc(b0, 0, Val(TB)), acc, UInt32(1)))
+    KL >= 2 && (acc = wgmma(Val(BN), Val(TA ? 1 : 0), Val(TB ? 1 : 0), opdesc(a0, 1, Val(TA)), opdesc(b0, 1, Val(TB)), acc, UInt32(1)))
+    KL >= 3 && (acc = wgmma(Val(BN), Val(TA ? 1 : 0), Val(TB ? 1 : 0), opdesc(a0, 2, Val(TA)), opdesc(b0, 2, Val(TB)), acc, UInt32(1)))
+    return acc
+end
+
+# the staging tile's pitch, in halves: rows of BN halves and 0 or 8 more, so that the 8 rows a warp
+# writes at once fall in different banks (the pitch in 4-byte words an odd multiple of 4)
+@inline spitch(n) = n + (isodd(n ÷ 8) ? 0 : 8)
+@inline staging_bytes(BM, BN, DROWS) = DROWS ? 2 * BN * spitch(BM) : 2 * BM * spitch(BN)
 
 # The tile order of the persistent kernel: groups of G row tiles, column tiles in turn within a
 # group, rows fastest within a column of the group; the blocks at work at once then share G
@@ -412,16 +453,26 @@ end
 end
 
 # a consumer's accumulators (rows row0 and row0 + 8 of the tile, columns 8j + col0 and + 1),
-# times alpha, into the staging tile as FP16 (rows of BN + 8 halves: the 8 rows a warp writes at
-# once fall in different banks)
+# times alpha, into the staging tile as FP16 (rows of spitch(BN) halves); DROWS: the tile
+# column-major, columns of spitch(BM) halves, for a D whose contiguous runs are along the rows
 @generated function stage_acc!(sbase::UInt32, acc::NTuple{R,Float32}, alpha::Float32, row0::Int, col0::Int,
-                               ::Val{BN}) where {R,BN}
+                               ::Val{BM}, ::Val{BN}, ::Val{DROWS}) where {R,BM,BN,DROWS}
     ex = Expr(:block, Expr(:meta, :inline))
+    if DROWS
+        P = spitch(BM)
+        for j in 0:(R ÷ 4)-1, (i, row, col) in ((1, 0, 0), (2, 0, 1), (3, 8, 0), (4, 8, 1))
+            push!(ex.args, :(st_shared_u16(sbase + u32(2 * ((col0 + $(8j + col)) * $P + row0 + $row)),
+                                           reinterpret(UInt16, Float16(alpha * acc[$(4j + i)])))))
+        end
+        push!(ex.args, :(return nothing))
+        return ex
+    end
+    P = spitch(BN)
     for j in 0:(R ÷ 4)-1
         push!(ex.args, quote
-            st_shared_u32(sbase + u32(2 * (row0 * $(BN + 8) + col0 + $(8j))),
+            st_shared_u32(sbase + u32(2 * (row0 * $P + col0 + $(8j))),
                           pack_half2(alpha * acc[$(4j + 1)], alpha * acc[$(4j + 2)]))
-            st_shared_u32(sbase + u32(2 * ((row0 + 8) * $(BN + 8) + col0 + $(8j))),
+            st_shared_u32(sbase + u32(2 * ((row0 + 8) * $P + col0 + $(8j))),
                           pack_half2(alpha * acc[$(4j + 3)], alpha * acc[$(4j + 4)]))
         end)
     end
@@ -432,8 +483,12 @@ end
 # the epilogue's loop: thread te of NTH stores the staged tiles to D, 16 bytes at a time (VEC8:
 # D's columns in runs of 8 contiguous elements, 16-byte aligned) or an element at a time
 @inline function epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
-                                ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}) where {NTH,BM,BN,G,VEC8}
-    SP = BN + 8
+                                ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}, ::Val{DROWS}) where {NTH,BM,BN,G,VEC8,DROWS}
+    if DROWS        # the same with rows and columns exchanged: runs of 8 along the rows
+        epilogue_loop_rows!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, Val(NTH), TM, TN, NT, MR, NR, Val(BM), Val(BN), Val(G), Val(VEC8))
+        return
+    end
+    SP = spitch(BN)
     n = 0
     tile = blockIdx().x - 1
     p8 = reinterpret(LLVMPtr{NTuple{4,VecElement{UInt32}},1}, pointer(d))
@@ -459,6 +514,46 @@ end
                             w = x[q ÷ 2 + 1]
                             h = reinterpret(Float16, UInt16(q % 2 == 0 ? (w & 0xffff) : (w >> 16)))
                             @inbounds d[ro + coloff[col + q + 1] + 1] = h
+                        end
+                    end
+                end
+            end
+            idx += NTH
+        end
+        mbar_arrive(epi_empty)
+        n += 1
+        tile += gridDim().x
+    end
+end
+
+@inline function epilogue_loop_rows!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
+                                     ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}) where {NTH,BM,BN,G,VEC8}
+    SP = spitch(BM)
+    n = 0
+    tile = blockIdx().x - 1
+    p8 = reinterpret(LLVMPtr{NTuple{4,VecElement{UInt32}},1}, pointer(d))
+    while tile < NT
+        tm, tn = tile_mn(tile, TM, TN, Val(G))
+        m0, n0 = tm * BM, tn * BN
+        mbar_wait(epi_full, u32(n & 1))
+        idx = te
+        while idx < BN * (BM ÷ 8)
+            c = idx ÷ (BM ÷ 8)
+            r8 = idx - c * (BM ÷ 8)
+            row, col = m0 + 8r8, n0 + c
+            if row < MR && col < NR
+                x = ld_shared_v4(sbase + u32(2 * (c * SP + 8r8)))
+                co = @inbounds coloff[col + 1]
+                if VEC8
+                    ro = @inbounds rowoff[row + 1]
+                    unsafe_store!(p8, (VecElement(x[1]), VecElement(x[2]), VecElement(x[3]), VecElement(x[4])),
+                                  (ro + co) ÷ 8 + 1, Val(16))
+                else
+                    for q in 0:7
+                        if row + q < MR
+                            w = x[q ÷ 2 + 1]
+                            h = reinterpret(Float16, UInt16(q % 2 == 0 ? (w & 0xffff) : (w >> 16)))
+                            @inbounds d[co + rowoff[row + q + 1] + 1] = h
                         end
                     end
                 end
@@ -536,22 +631,25 @@ consumer keeps one group of wgmmas in flight while it waits for the next stage. 
 producer RDEC, epilogue warpgroup REPI, consumers RINC registers per thread (0: none). Split-K
 (SPLIT; P parts of KC K-tiles, part-major work items): the consumers store FP32 partial sums into
 the workspace `ws` instead of handing their tiles to the epilogue, and
-[`splitk_reduce_kernel`](@ref) sums them into D. Launch it through [`plan_gemm`](@ref).
+[`splitk_reduce_kernel`](@ref) sums them into D. KL < 4: the last K-tile has only KL steps of 16 (without
+split-K). DROWS: D's contiguous runs are along the rows. SLICED: the A role is MR ÷ MS matrices of
+MS x K (MN-major). Launch it through [`plan_gemm`](@ref).
 """
 function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64, KT32::Int32,
                      MR32::Int32, NR32::Int32, ws, P32::Int32, KC32::Int32, ::Val{BM}, ::Val{BN}, ::Val{S},
                      ::Val{KEEP1}, ::Val{G}, ::Val{VEC8}, ::Val{TA}, ::Val{TB}, ::Val{RDEC}, ::Val{REPI},
-                     ::Val{RINC}, ::Val{EPIWG}, ::Val{ILV},
-                     ::Val{SPLIT}) where {BM,BN,S,KEEP1,G,VEC8,TA,TB,RDEC,REPI,RINC,EPIWG,ILV,SPLIT}
+                     ::Val{RINC}, ::Val{EPIWG}, ::Val{ILV}, ::Val{SPLIT}, ::Val{KL}, ::Val{DROWS}, ::Val{SLICED},
+                     MS32::Int32) where {BM,BN,S,KEEP1,G,VEC8,TA,TB,RDEC,REPI,RINC,EPIWG,ILV,SPLIT,KL,DROWS,SLICED}
     KT, MR, NR = Int(KT32), Int(MR32), Int(NR32)
+    MS = Int(MS32)
+    PN = pitch_mn(Val(BN), Val(TB))        # the B-role tile's columns in shared memory
     P, KC = Int(P32), Int(KC32)            # split-K: P parts of KC K-tiles (P = 1: KC = KT)
     TM, TN = cld(MR, BM), cld(NR, BN)
     NT = TM * TN
     NW = NT * P                            # work items: part-major, the tiles in tile_mn's order
     NC = BM ÷ 64
-    SP = BN + 8                                        # the staging tile's row pitch, in halves
-    sm, base = aligned_dynamic_smem(S * (BM + BN) * 128 + BM * SP * 2, 1024)
-    sbase = base + u32(S * (BM + BN) * 128)            # the staging tile
+    sm, base = aligned_dynamic_smem(S * (BM + PN) * 128 + staging_bytes(BM, BN, DROWS), 1024)
+    sbase = base + u32(S * (BM + PN) * 128)            # the staging tile
     mbar = CuStaticSharedArray(UInt64, 2S + 2)
     full0 = smem_u32(pointer(mbar))
     empty0 = full0 + u32(8S)
@@ -576,7 +674,7 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             # consumers store their partial sums themselves)
             SPLIT && return
             epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 32, Val(96), TM, TN, NT, MR, NR,
-                           Val(BM), Val(BN), Val(G), Val(VEC8))
+                           Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS))
         elseif t == 0
             it = 0
             s, ph = 0, UInt32(0)
@@ -587,7 +685,7 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
                 m0, n0 = tm * BM, tn * BN
                 for kt in part*KC:min(KT, (part + 1) * KC)-1
                     it >= S && mbar_wait(empty0 + u32(8s), ph ⊻ UInt32(1))
-                    load_stage!(base, full0, tma, tmb, s, kt, m0, n0, Val(BM), Val(BN), Val(S), Val(TA), Val(TB), Val(ILV))
+                    load_stage!(base, full0, tma, tmb, s, kt, m0, n0, MS, Val(BM), Val(BN), Val(S), Val(TA), Val(TB), Val(ILV), Val(SLICED))
                     it += 1
                     s, ph = next_stage(s, ph, Val(S))
                 end
@@ -600,7 +698,7 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
         REPI > 0 && setmaxnreg_dec(Val(REPI))
         SPLIT && return
         epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 128 * (NC + 1), Val(128), TM, TN, NT, MR, NR,
-                       Val(BM), Val(BN), Val(G), Val(VEC8))
+                       Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS))
         return
     end
     RINC > 0 && setmaxnreg_inc(Val(RINC))
@@ -614,11 +712,12 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
         part = w ÷ NT
         k0 = part * KC
         acc = ntuple(_ -> 0f0, Val(BN ÷ 2))
-        for kt in k0:min(KT, k0 + KC)-1
+        # (KL < 4: K ends within the last K-tile, which comes after the loop; no split-K then)
+        for kt in k0:(KL < 4 ? KT - 1 : min(KT, k0 + KC))-1
             mbar_wait(full0 + u32(8s), ph)
             wgmma_fence()
-            acc = mma_ktile(acc, stage_a(base, s, Val(BM), Val(BN), Val(S), Val(ILV)) + u32(c * 64 * 128),
-                            stage_b(base, s, Val(BM), Val(BN), Val(S), Val(ILV)), Val(BN), Val(TA), Val(TB))
+            acc = mma_ktile(acc, stage_a(base, s, Val(BM), Val(PN), Val(S), Val(ILV)) + u32(c * 64 * 128),
+                            stage_b(base, s, Val(BM), Val(PN), Val(S), Val(ILV)), Val(BN), Val(TA), Val(TB))
             wgmma_commit()
             if KEEP1
                 wgmma_wait(Val(1))
@@ -630,16 +729,26 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             sp = s
             s, ph = next_stage(s, ph, Val(S))
         end
-        if KEEP1
+        if KEEP1 && (KL == 4 || KT > 1)
             wgmma_wait(Val(0))
             tw == 0 && mbar_arrive(empty0 + u32(8sp))
+        end
+        if KL < 4
+            mbar_wait(full0 + u32(8s), ph)
+            wgmma_fence()
+            acc = mma_klast(acc, stage_a(base, s, Val(BM), Val(PN), Val(S), Val(ILV)) + u32(c * 64 * 128),
+                            stage_b(base, s, Val(BM), Val(PN), Val(S), Val(ILV)), Val(BN), Val(TA), Val(TB), Val(KL))
+            wgmma_commit()
+            wgmma_wait(Val(0))
+            tw == 0 && mbar_arrive(empty0 + u32(8s))
+            s, ph = next_stage(s, ph, Val(S))
         end
         if SPLIT
             tm, tn = tile_mn(w - part * NT, TM, TN, Val(G))
             store_partials!(ws, acc, part * MR * NR, tm * BM + 64c + 16wq + l ÷ 4, tn * BN + 2 * (l % 4), MR, NR)
         else
             n >= 1 && mbar_wait(epi_empty, u32((n - 1) & 1))     # the epilogue is done with the last tile
-            stage_acc!(sbase, acc, alpha, 64c + 16wq + l ÷ 4, 2 * (l % 4), Val(BN))
+            stage_acc!(sbase, acc, alpha, 64c + 16wq + l ÷ 4, 2 * (l % 4), Val(BM), Val(BN), Val(DROWS))
             mbar_arrive(epi_full)
             n += 1
         end
@@ -688,7 +797,7 @@ on TCCG TC12 and TC20-30 1.5% faster in the geometric mean (0.7-2.0%, all 12 fas
 p216, 22 December 2026), and the fastest for large plain GEMMs at the power cap (p203).
 """
 const DEFAULT_CONFIG = (BM = 128, BN = 256, S = 3, G = 16, KEEP1 = true, EPIWG = false,
-                        RDEC = 56, REPI = 56, RINC = 224, ILV = false, SPLITK = 1)
+                        RDEC = 56, REPI = 56, RINC = 224, ILV = false, SPLITK = 1, DROWS = false)
 
 # opt-in shared memory per block on compute capability 9.0
 const MAX_SHMEM = 227 * 1024
@@ -714,6 +823,9 @@ H100 NVL (132 SMs), 5120 x 5136 x 5136 is 6.08 rounds of work, in 7 rounds. `tai
 config...)`: the first `main` tiles along `dim` (`:rows` or `:cols`) by the configuration above, the
 rest by the same one with `config` merged into it, e.g. smaller tiles, more of which fill a round
 (p222: 5-8% faster on six of seven large GEMMs). `nothing` (the default): one launch.
+
+`slices = (MS, stride)` (24 December 2026): the A-role operand is MR ÷ MS matrices of MS x K (TA; MS a
+multiple of 64), each `stride` elements after the one before.
 """
 function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVector{Int32}, alpha,
                    a::CC.StridedCuArray{Float16}, lda::Integer, b::CC.StridedCuArray{Float16}, ldb::Integer,
@@ -721,9 +833,10 @@ function plan_gemm(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVecto
                    TA::Bool = false, TB::Bool = false, config...)
     tail === nothing && return plan_gemm_part(d, rowoff, coloff, alpha, a, lda, b, ldb, K, MR, NR; TA, TB, config...)
     dim, main = get(tail, :dim, :rows), get(tail, :main, 0)
+    dim === :rows && get(config, :slices, nothing) !== nothing && throw(ArgumentError("tail: not along the rows of a sliced operand"))
     dim in (:rows, :cols) || throw(ArgumentError("tail: dim must be :rows or :cols, not $dim"))
     length(rowoff) >= MR && length(coloff) >= NR || throw(DimensionMismatch("the offset tables are shorter than MR, NR"))
-    first_config = merge(DEFAULT_CONFIG, Base.structdiff(values(config), NamedTuple{(:VEC8, :sms)}))
+    first_config = merge(DEFAULT_CONFIG, Base.structdiff(values(config), NamedTuple{(:VEC8, :sms, :slices)}))
     tail_config = merge(values(config), Base.structdiff(tail, NamedTuple{(:dim, :main)}))
     n, tile = dim === :rows ? (MR, first_config.BM) : (NR, first_config.BN)
     n1 = main * tile
@@ -747,17 +860,17 @@ end
 function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::CuVector{Int32}, alpha,
                    a::CC.StridedCuArray{Float16}, lda::Integer, b::CC.StridedCuArray{Float16}, ldb::Integer,
                    K::Integer, MR::Integer, NR::Integer; TA::Bool = false, TB::Bool = false, VEC8 = nothing,
-                   skip_a::Integer = 0, skip_b::Integer = 0,
+                   skip_a::Integer = 0, skip_b::Integer = 0, slices::Union{Nothing,NTuple{2,Int}} = nothing,
                    sms = CC.attribute(device(), CC.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT), config...)
     available() || error("Hopper.plan_gemm needs CUDA.jl 6 and a device of compute capability 9.0 " *
                          "(here: CUDA.jl $(CUDA6 ? "6" : "5 or older"), compute capability $(capability(device())))")
     cfg = merge(DEFAULT_CONFIG, values(config))
     keys(cfg) == keys(DEFAULT_CONFIG) ||
         throw(ArgumentError("unknown configuration fields $(setdiff(keys(cfg), keys(DEFAULT_CONFIG)))"))
-    (; BM, BN, S, G, KEEP1, EPIWG, RDEC, REPI, RINC, ILV, SPLITK) = cfg
+    (; BM, BN, S, G, KEEP1, EPIWG, RDEC, REPI, RINC, ILV, SPLITK, DROWS) = cfg
     SPLITK >= 1 || throw(ArgumentError("SPLITK = $SPLITK: at least 1"))
-    BM in (64, 128, 192) || throw(ArgumentError("BM = $BM: 64, 128 or 192 (64 rows per consumer warpgroup)"))
-    BN in (64, 128, 192, 256) || throw(ArgumentError("BN = $BN: 64, 128, 192 or 256 (wgmma's N)"))
+    BM in (64, 128, 192, 256) || throw(ArgumentError("BM = $BM: 64, 128, 192 or 256 (64 rows per consumer warpgroup)"))
+    BN % 8 == 0 && 40 <= BN <= 256 || throw(ArgumentError("BN = $BN: a multiple of 8 from 40 to 256 (wgmma's N)"))
     S >= 1 && G >= 1 || throw(ArgumentError("S = $S, G = $G: at least 1"))
     for r in (RDEC, REPI, RINC)
         r == 0 || (r % 8 == 0 && 24 <= r <= 256) || throw(ArgumentError("setmaxnreg $r: 0, or a multiple of 8 from 24 to 256"))
@@ -780,23 +893,33 @@ function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::Cu
     opmap(x, skip, ld, MN, B, T) = T ?
         (ld >= MN || throw(ArgumentError("leading dimension $ld < $MN")); tensor_map(pointer(x) + 2skip, (MN, K), (2ld,), (64, 64))) :
         (ld >= K || throw(ArgumentError("leading dimension $ld < K = $K")); tensor_map(pointer(x) + 2skip, (K, MN), (2ld,), (64, B)))
-    tma = opmap(a, skip_a, lda, MR, BM, TA)
+    MS = MR
+    tma = if slices === nothing
+        opmap(a, skip_a, lda, MR, BM, TA)
+    else        # rows per slice, and the elements from one slice to the next
+        MS, slice_stride = slices
+        TA && skip_a == 0 && MS % 64 == 0 && MR % MS == 0 && lda >= MS ||
+            throw(ArgumentError("slices of $MS rows: MN-major, a multiple of 64 and a divisor of MR = $MR"))
+        tensor_map(pointer(a), (MS, K, MR ÷ MS), (2lda, 2slice_stride), (64, 64, 1))
+    end
     tmb = opmap(b, skip_b, ldb, NR, BN, TB)
     if VEC8 === nothing
         ro, co = Array(rowoff), Array(coloff)
-        VEC8 = reinterpret(UInt, pointer(d)) % 16 == 0 && NR % 8 == 0 && all(x -> x % 8 == 0, view(ro, 1:MR)) &&
-               all(i -> co[i] == co[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && co[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, 1:NR)
+        (runs, n, other, no) = DROWS ? (ro, MR, co, NR) : (co, NR, ro, MR)
+        VEC8 = reinterpret(UInt, pointer(d)) % 16 == 0 && n % 8 == 0 && all(x -> x % 8 == 0, view(other, 1:no)) &&
+               all(i -> runs[i] == runs[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && runs[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, 1:n)
     end
     # split-K: P parts of KC K-tiles each (no empty part), FP32 partial sums in a workspace
     KT = cld(K, 64)
     KC = cld(KT, SPLITK)
     P = cld(KT, KC)
+    KL = P > 1 ? 4 : min(4, cld(K - 64 * (KT - 1), 16))      # the last K-tile's steps
     MR * NR * P < typemax(Int32) || throw(ArgumentError("split-K: a workspace of $(MR * NR * P) elements"))
     ws = CuArray{Float32}(undef, P > 1 ? P * MR * NR : 1)
     args = (d, rowoff, coloff, Float32(alpha), devaddr(tma), devaddr(tmb), Int32(KT), Int32(MR), Int32(NR),
             ws, Int32(P), Int32(KC), Val(BM), Val(BN), Val(S), Val(KEEP1), Val(G), Val(VEC8), Val(TA), Val(TB),
-            Val(RDEC), Val(REPI), Val(RINC), Val(EPIWG), Val(ILV), Val(P > 1))
-    shmem = S * (BM + BN) * 128 + BM * (BN + 8) * 2 + 1024
+            Val(RDEC), Val(REPI), Val(RINC), Val(EPIWG), Val(ILV), Val(P > 1), Val(KL), Val(DROWS), Val(slices !== nothing), Int32(MS))
+    shmem = S * (BM + pitch_mn(Val(BN), Val(TB))) * 128 + staging_bytes(BM, BN, DROWS) + 1024
     shmem <= MAX_SHMEM || throw(ArgumentError("$S stages of $BM x $BN: $shmem bytes of shared memory, more than $MAX_SHMEM"))
     # @static: CUDA.jl 5's @cuda rejects the arch keyword when the macro expands, before available() can refuse
     k = @static if SM90A === nothing
@@ -841,6 +964,8 @@ function plan_matmul(C::CuMatrix{Float16}, A::CC.StridedCuMatrix{Float16}, B::CC
     # (M x K: A itself, MN-major, or Aᵀ stored K x M, K-major)
     rowoff = CuArray(Int32.(M .* (0:N-1)))
     coloff = CuArray(Int32.(0:M-1))
+    # (DROWS: the two exchanged, C's contiguous runs along the kernel's rows)
+    get(config, :DROWS, false) && return plan_gemm(C, coloff, rowoff, alpha, A, lda, B, ldb, K, M, N; TA = !transA, TB = transB, config...)
     plan_gemm(C, rowoff, coloff, alpha, B, ldb, A, lda, K, N, M; TA = transB, TB = !transA, config...)
 end
 
