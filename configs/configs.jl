@@ -1175,7 +1175,34 @@ struct HopperTTGT
     config::NamedTuple
 end
 
+# The rest of the output in a second launch (Tensors.set_tail!): "m<tiles>:<M>x<N>:w<WARPS_M>x<WARPS_N>:<kernel>:<swizzle>"
+# or "n<tiles>:...": the first <tiles> rows (m) or columns (n) of tiles by the configuration itself, the rest in tiles of M x N
+# with that kernel and tile order (both as the tuner's strings), all other options the same.
+function parse_tail(str)
+    m = match(r"^([mn])(\d+):(\d+)x(\d+):w(\d+)x(\d+):([a-z0-9_]+):([a-z0-9-]+)$", str)
+    m === nothing && throw(ArgumentError("TAIL: not $str"))
+    i(k) = parse(Int, m.captures[k])
+    return (; dim = m.captures[1] == "m" ? :M : :N, main = i(2), BLOCK_M = i(3), BLOCK_N = i(4), WARPS_M = i(5), WARPS_N = i(6),
+              kernel_str = String(m.captures[7]), cta_swizzle_str = String(m.captures[8]))
+end
+
+function prepare_with_tail(tc::TensorContraction, a, b, c, d; TAIL, BLOCK_M, BLOCK_N, WARPS_M, WARPS_N, kernel, cta_swizzle, params...)
+    (; dim, main, tail_kernel, tail_swizzle, tail) = TAIL
+    get(params, :EDGE, "pad") == "pad" && throw(GemmKernels.ConfigError("TAIL: not with padded tensors (EDGE = pad)"))
+    D, A, B = tc.modes
+    M, N = prod(tc.extents[m] for m in intersect(D, A); init = 1), prod(tc.extents[m] for m in intersect(D, B); init = 1)
+    at = main * (dim == :M ? BLOCK_M : BLOCK_N)
+    0 < at < (dim == :M ? M : N) || throw(GemmKernels.ConfigError("TAIL: $main tiles leave nothing for one of the two launches"))
+    R(S, x...) = GemmKernels.CTASwizzle.Region{S, x...}
+    first_, rest = dim == :M ? (R(cta_swizzle, 0, 0, at, N), R(tail_swizzle, at, 0, M, N)) : (R(cta_swizzle, 0, 0, M, at), R(tail_swizzle, 0, at, M, N))
+    p = prepare(tc, a, b, c, d; BLOCK_M, BLOCK_N, WARPS_M, WARPS_N, kernel, cta_swizzle = first_, params...)
+    q = prepare(tc, a, b, c, d; tail..., kernel = tail_kernel, cta_swizzle = rest, params...)
+    Tensors.set_tail!(p.plan, q.plan)
+    return p
+end
+
 function prepare(tc::TensorContraction, a, b, c, d;
+                                        TAIL=nothing,
                                         BLOCK_M, BLOCK_N, BLOCK_K,
                                         WARPS_M, WARPS_N,
                                         OP_M, OP_N, OP_K,
@@ -1187,6 +1214,11 @@ function prepare(tc::TensorContraction, a, b, c, d;
                                         DIRECT=nothing, MAXREGS=nothing, EW_PLACE="fragments")
     @assert tc.a_type == tc.b_type == tc.c_type == tc.d_type
     data_type = tc.a_type
+
+    TAIL === nothing ||
+        return prepare_with_tail(tc, a, b, c, d; TAIL, BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
+                                 is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, elementwise_op,
+                                 SPLIT_K, INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED, DIRECT, MAXREGS, EW_PLACE)
 
     if kernel isa HopperTTGT
         elementwise_op == "none" || throw(ArgumentError("ALGO_TTGT: no element-wise operations"))

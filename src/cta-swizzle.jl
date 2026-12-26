@@ -209,4 +209,41 @@ end
     block_i * block_shape.M, block_j * block_shape.N
 end
 
+# -----------------------------
+# A part of the output's tiles
+# -----------------------------
+
+# The rows M0 (0-based) up to but not including M1 and the columns N0 up to N1 of the output only, in the
+# order of the swizzle `Inner` on that rectangle: for a multiplication in more than one launch, each
+# with block shapes of its own (Tensors.ContractionPlan's `tail`). The rectangle's tiles start at
+# (M0, N0), which need not be a multiple of the block shape. A rectangle that ends before the output
+# does must end with a whole tile (its last tiles would compute what lies beyond it too); Region.check says so.
+# Not with split-K, whose workspace is numbered by the output's tiles.
+
+export Region
+
+struct Region{Inner, M0, N0, M1, N1} end
+
+@inline region_shape(::Type{Region{Inner, M0, N0, M1, N1}}) where {Inner, M0, N0, M1, N1} = (M = M1 - M0, N = N1 - N0)
+
+function region_error(::Type{Region{Inner, M0, N0, M1, N1}}, block_shape, matmul_shape) where {Inner, M0, N0, M1, N1}
+    0 <= M0 < M1 <= matmul_shape.M && 0 <= N0 < N1 <= matmul_shape.N ||
+        return "rows $M0 to $M1, columns $N0 to $N1 are not a part of the $(matmul_shape.M) x $(matmul_shape.N) output"
+    (M1 == matmul_shape.M || (M1 - M0) % block_shape.M == 0) && (N1 == matmul_shape.N || (N1 - N0) % block_shape.N == 0) ||
+        return "rows $M0 to $M1, columns $N0 to $N1 end within a tile of $(block_shape.M) x $(block_shape.N)"
+    return nothing
+end
+region_error(swizzle_type, block_shape, matmul_shape) = nothing
+
+is_supported(R::Type{Region{Inner, M0, N0, M1, N1}}, block_shape, matmul_shape) where {Inner, M0, N0, M1, N1} =
+    region_error(R, block_shape, matmul_shape) === nothing && is_supported(Inner, block_shape, region_shape(R))
+
+@inline number_of_blocks(R::Type{Region{Inner, M0, N0, M1, N1}}, block_shape, matmul_shape) where {Inner, M0, N0, M1, N1} =
+    number_of_blocks(Inner, block_shape, region_shape(R))
+
+@inline function cta_swizzle(R::Type{Region{Inner, M0, N0, M1, N1}}, blockIdx, block_shape, matmul_shape) where {Inner, M0, N0, M1, N1}
+    block_i, block_j = cta_swizzle(Inner, blockIdx, block_shape, region_shape(R))
+    M0 + block_i, N0 + block_j
+end
+
 end

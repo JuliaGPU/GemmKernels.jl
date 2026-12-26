@@ -1168,7 +1168,14 @@ function create_params(row)
     # (GemmKernels.MAXREGS[], as a script sets it)
     MAXREGS = maxregs_of(row)
 
-    (; BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
+    # the rest of the output in a second launch (Configs.parse_tail): the TAIL column where there is one
+    TAIL = if hasproperty(row, :TAIL) && !ismissing(row.TAIL) && !isempty(row.TAIL)
+        t = Configs.parse_tail(row.TAIL)
+        (; t.dim, t.main, tail_kernel = kernel_string_to_function(t.kernel_str; copies = COPIES),
+           tail_swizzle = cta_swizzle_string_to_function(t.cta_swizzle_str), tail = (; t.BLOCK_M, t.BLOCK_N, t.WARPS_M, t.WARPS_N))
+    end
+
+    (; TAIL, BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, OP_M, OP_N, OP_K, kernel,
        is_A_col_major, is_B_col_major, is_D_col_major, PERM_M, PERM_N, PERM_K, cta_swizzle, SPLIT_K,
        INDEXING, EDGE, PERMUTE, ALPHA, OPERATOR, LOOPS, SHARED, DIRECT, MAXREGS)
 end

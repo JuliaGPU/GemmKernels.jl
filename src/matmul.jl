@@ -117,6 +117,16 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
                      split_k::Integer = 1,
                      maxregs::Union{Nothing,Int} = MAXREGS[])
     threads = conf.warps_per_block * 32
+    # a part of the output's tiles only (CTASwizzle.Region): whole tiles, copies that start where the
+    # layouts expect them to (at multiples of their size), and no split-K
+    if conf.cta_swizzle <: CTASwizzle.Region
+        problem = CTASwizzle.region_error(conf.cta_swizzle, conf.block_shape, conf.matmul_shape)
+        problem === nothing || throw(ConfigError("CTASwizzle.Region: $problem"))
+        M0, N0 = conf.cta_swizzle.parameters[2:3]
+        all(==(0), (M0 % conf.mem_a_thread.M, M0 % conf.mem_cd_thread.M, N0 % conf.mem_b_thread.N, N0 % conf.mem_cd_thread.N)) ||
+            throw(ConfigError("CTASwizzle.Region: row $M0 and column $N0 are not multiples of the copies ($(conf.mem_a_thread), $(conf.mem_b_thread), $(conf.mem_cd_thread))"))
+        split_k == 1 || throw(ConfigError("CTASwizzle.Region: not with split-K"))
+    end
     blocks = CTASwizzle.number_of_blocks(conf.cta_swizzle, conf.block_shape, conf.matmul_shape)
 
     # The sliced kernels copy D themselves (in slices), so only with the default epilogue
