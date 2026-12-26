@@ -23,6 +23,11 @@
 #            (p206, 22 December 2026): TCCG TC13's A kept as it is and only B permuted (48 us
 #            against 94 for both), TC14's A MN-major (52 us against 75 for a K-major transpose).
 #            D's stride-1 mode stays the columns' first wherever :keep's plan has it there.
+#   :swap    (24 December 2026) as :auto, but the rows along D's stride-1 mode (the kernel's DROWS): for a
+#            contraction whose other operand has few free elements, so that the tile's width (any multiple of 8,
+#            the rows only multiples of 64) can fit those (TCCG TC9, TC11, TC15). An operand of the
+#            rows with free modes on both sides of the contracted ones needs no permutation where the ones
+#            before them make a multiple of 64: the kernel reads it in slices (TC11).
 # Restrictions (ArgumentError otherwise): FP16 A, B and D, β = 0, no unary operations, every mode
 # either free (in D and one operand) or contracted (in A and B, not in D), A and B dense, a GPU
 # where GemmKernels.Hopper.available().
@@ -45,6 +50,7 @@ mutable struct TTGTPlan <: AbstractAlgorithmPlan
     vec8::Bool                  # D's columns in runs of 8 contiguous elements (16-byte stores)
     config::NamedTuple          # Hopper.plan_gemm's configuration
     layout::Symbol
+    slices::Union{Nothing,NTuple{2,Int}}      # plan_gemm's
     # (made on first use: no CUDA context needed to plan)
     rowbuf
     colbuf
@@ -78,7 +84,7 @@ mode_orders(v) = length(v) > 4 ? [collect(v)] : length(v) <= 1 ? [collect(v)] :
                  [vcat([v[i]], o) for i in eachindex(v) for o in mode_orders(deleteat!(collect(v), i))]
 
 function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, hopperConfig = (;))
-    layout in (:keep, :kmajor, :auto) || throw(ArgumentError("ALGO_TTGT: layout must be :keep, :kmajor or :auto, not :$layout"))
+    layout in (:keep, :kmajor, :auto, :swap) || throw(ArgumentError("ALGO_TTGT: layout must be :keep, :kmajor, :auto or :swap, not :$layout"))
     for (name, d) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
         d.dataType == Float16 || throw(ArgumentError("ALGO_TTGT: $name is $(d.dataType), not Float16"))
     end
@@ -105,12 +111,14 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
     E(modes) = prod((ext[m] for m in modes); init = 1)
     # the columns run along D's stride-1 mode
     d1 = modeD[argmin(desc.descD.stride)]
-    cols_from_A = d1 in Mm
+    swap = layout == :swap
+    cols_from_A = (d1 in Mm) != swap
     rowfree, colfree = cols_from_A ? (Nm, Mm) : (Mm, Nm)
     rowmodes, colmodes = cols_from_A ? (modeB, modeA) : (modeA, modeB)
     K, MR, NR = E(Km), E(rowfree), E(colfree)
     Kord, rmodes, cmodes, TA, TB = Km, rowfree, colfree, false, false
-    if layout in (:keep, :auto)
+    slices = nothing
+    if layout in (:keep, :auto, :swap)
         r1, c1 = rowmodes[1], colmodes[1]
         Kord = r1 in Km ? [r1; filter(!=(r1), Km)] : c1 in Km ? [c1; filter(!=(c1), Km)] : Km
         TA = !(r1 in Km) && MR % 8 == 0
@@ -118,9 +126,17 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
         TB = !(c1 in Km) && NR % 8 == 0
         TB && (cmodes = [c1; filter(!=(c1), colfree)])
     end
-    if layout == :auto
+    if swap         # free modes, all contracted ones, free modes?
+        ks = findall(in(Km), rowmodes)
+        before, after = rowmodes[1:ks[1]-1], rowmodes[ks[end]+1:end]
+        if !isempty(before) && !isempty(after) && length(ks) == ks[end] - ks[1] + 1 && before[1] == d1 && E(before) % 64 == 0
+            slices = (E(before), E(before) * K)
+            Kord, rmodes, TA = rowmodes[ks], [before; after], true
+        end
+    end
+    if layout in (:auto, :swap)
         tma_ok(ta, tb) = (ta ? MR : K) % 8 == 0 && (tb ? NR : K) % 8 == 0
-        weight(kord, rm, cm, ta, tb) = permute_weight(rowmodes, ta ? [rm; kord] : [kord; rm]) * E(rowmodes) +
+        weight(kord, rm, cm, ta, tb) = (slices === nothing ? permute_weight(rowmodes, ta ? [rm; kord] : [kord; rm]) * E(rowmodes) : 0.0) +
                                        permute_weight(colmodes, tb ? [cm; kord] : [kord; cm]) * E(colmodes)
         best = tma_ok(TA, TB) ? weight(Kord, rmodes, cmodes, TA, TB) : Inf
         rm = [m for m in rowmodes if m in rowfree]
@@ -129,11 +145,15 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
         # candidate may not give that up where :keep's plan has it (TCCG TC2 and TC5 on the H100,
         # p208: 7 and 12% slower without it, the permutation saved notwithstanding)
         cms = cmodes[1] == d1 ? unique([[d1; filter(!=(d1), cm)]]) : unique([cm, [d1; filter(!=(d1), cm)]])
+        # (:swap: the same for the rows)
+        swap && rowmodes[1] != d1 && (rm = [d1; filter(!=(d1), rm)])
         for kord in mode_orders(Km), cmc in cms, ta in (false, true), tb in (false, true)
             tma_ok(ta, tb) || continue
+            slices === nothing || (ta && kord == Kord) || continue
             w = weight(kord, rm, cmc, ta, tb)
             if w < 0.99best
-                best, Kord, rmodes, cmodes, TA, TB = w, kord, rm, cmc, ta, tb
+                best, Kord, cmodes, TA, TB = w, kord, cmc, ta, tb
+                slices === nothing && (rmodes = rm)
             end
         end
     end
@@ -158,11 +178,12 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
         return off
     end
     rowoff, coloff = offsets(rmodes), offsets(cmodes)
-    vec8 = NR % 8 == 0 && all(x -> x % 8 == 0, rowoff) &&
-           all(i -> coloff[i] == coloff[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && coloff[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, eachindex(coloff))
-    return TTGTPlan(cols_from_A ? :B : :A, perm_of(rowmodes, rtarget), perm_of(colmodes, ctarget),
+    runs, others = swap ? (rowoff, coloff) : (coloff, rowoff)
+    vec8 = length(runs) % 8 == 0 && all(x -> x % 8 == 0, others) &&
+           all(i -> runs[i] == runs[8 * ((i - 1) ÷ 8) + 1] + (i - 1) % 8 && runs[8 * ((i - 1) ÷ 8) + 1] % 8 == 0, eachindex(runs))
+    return TTGTPlan(cols_from_A ? :B : :A, slices === nothing ? perm_of(rowmodes, rtarget) : nothing, perm_of(colmodes, ctarget),
                     [ext[m] for m in rtarget], [ext[m] for m in ctarget], TA, TB, K, MR, NR, rowoff, coloff,
-                    vec8, merge(Hopper.DEFAULT_CONFIG, hopperConfig), layout, nothing, nothing, nothing, nothing, nothing)
+                    vec8, merge(Hopper.DEFAULT_CONFIG, hopperConfig, (; DROWS = swap)), layout, slices, nothing, nothing, nothing, nothing, nothing)
 end
 
 # D = α ⋅ A ⋅ B: the permutations into the plan's buffers, then the GEMM (planned again when an
@@ -182,8 +203,9 @@ function ttgt_contraction!(p::TTGTPlan, α, a, b, d)
     key = (pointer(rsrc), pointer(csrc), pointer(d), α)
     if p.key != key
         vec8 = p.vec8 && reinterpret(UInt, pointer(d)) % 16 == 0
-        p.gemm = Hopper.plan_gemm(d, p.devtables..., α, rsrc, p.TA ? p.MR : p.K, csrc, p.TB ? p.NR : p.K,
-                                  p.K, p.MR, p.NR; TA = p.TA, TB = p.TB, VEC8 = vec8, p.config...)
+        lda = p.slices !== nothing ? p.slices[1] : p.TA ? p.MR : p.K
+        p.gemm = Hopper.plan_gemm(d, p.devtables..., α, rsrc, lda, csrc, p.TB ? p.NR : p.K,
+                                  p.K, p.MR, p.NR; TA = p.TA, TB = p.TB, VEC8 = vec8, (p.slices === nothing ? (;) : (; slices = p.slices))..., p.config...)
         p.key = key
     end
     p.gemm()
