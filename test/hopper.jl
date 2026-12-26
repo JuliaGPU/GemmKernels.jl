@@ -116,11 +116,11 @@ using LinearAlgebra
         # more than 256 rows or columns, and D's offsets in shared memory (SOFF) or not
         @testcase "tile $(c.BM) x $(c.BN), WM $(c.WM), CN $(c.CN), DROWS $(DROWS), SOFF $(SOFF), $M x $N x $K" for DROWS in (false, true), SOFF in (true, false),
                 (M, N, K, c) in [
-                (1032, 1000, 520, (BM = 128, BN = 256, WM = 2, CN = 2, S = 3)), (1032, 1000, 520, (BM = 192, BN = 192, WM = 3, CN = 2, S = 3)),
-                (1160, 1000, 264, (BM = 128, BN = 288, WM = 2, CN = 2, S = 3)), (72, 4096, 72, (BM = 384, BN = 72, WM = 3, CN = 1, S = 3)),
-                (72, 4096, 72, (BM = 512, BN = 72, WM = 4, CN = 1, S = 2)), (1000, 760, 200, (BM = 256, BN = 72, WM = 2, CN = 1, S = 4)),
-                (4096, 72, 72, (BM = 64, BN = 512, WM = 1, CN = 2, S = 2)), (1032, 1000, 2000, (BM = 256, BN = 160, WM = 2, CN = 1, S = 3, SPLITK = 3)),
-                (1001, 777, 264, (BM = 320, BN = 112, WM = 5, CN = 2, S = 3))]
+                (1032, 1000, 520, (BM = 128, BN = 256, WM = 2, CN = 2, S = 3)), (1032, 1000, 520, (BM = 192, BN = 192, WM = 3, CN = 2, S = 2)),
+                (1160, 1000, 264, (BM = 128, BN = 288, WM = 2, CN = 2, S = 2)), (72, 4096, 72, (BM = 384, BN = 72, WM = 3, CN = 1, S = 2)),
+                (72, 4096, 72, (BM = 512, BN = 40, WM = 4, CN = 1, S = 2)), (1000, 760, 200, (BM = 256, BN = 72, WM = 2, CN = 1, S = 3)),
+                (4096, 72, 72, (BM = 64, BN = 512, WM = 1, CN = 2, S = 2)), (1032, 1000, 2000, (BM = 256, BN = 160, WM = 2, CN = 1, S = 2, SPLITK = 3)),
+                (1001, 777, 264, (BM = 320, BN = 112, WM = 5, CN = 2, S = 2))]
             c = merge(c, (; DROWS, SOFF, RDEC = 72, RINC = 208))
             for (transA, transB) in ((false, false), (false, true), (true, false), (true, true))
                 (transA ? K : M) % 8 == 0 && (transB ? N : K) % 8 == 0 || continue     # (TMA's rows)
@@ -218,6 +218,16 @@ using LinearAlgebra
                 ("TC15", :swap, (BM = 128, BN = 152, S = 4)), ("TC15", :auto, (BM = 64, BN = 192, S = 5, RINC = 240))]
             modeD, modeA, modeB, ext = only(x[2:end] for x in ttgt_cases if x[1] == name)
             @test ttgt_error(modeD, modeA, modeB, ext; layout, hopperConfig = c) < tol
+        end
+        # the rows' operand in slices that are no multiple of 64 (TCCG TC16's B), D's runs along the columns and along the rows
+        @testcase "ALGO_TTGT slices of $m, tiles of $(c.BM) x $(c.BN), $layout" for m in (72, 104, 312), (layout, c) in [
+                (:slices, (BM = 64, BN = 160, S = 3)), (:slices, (BM = 128, BN = 72, S = 3, EPIWG = true, RDEC = 56, RINC = 144)), (:slices, (BM = 64, BN = 320, CN = 2, S = 2, RDEC = 72, RINC = 208))]
+            ext = Dict(1 => 152, 2 => m, 3 => 24, 4 => 104)
+            @test ttgt_error([1, 2, 3], [1, 4], [2, 4, 3], ext; layout, hopperConfig = c) < tol
+        end
+        @testcase "ALGO_TTGT slices of $m, D's runs along the rows" for m in (72, 104, 320)
+            ext = Dict(1 => m, 2 => 152, 3 => 24, 4 => 104)
+            @test ttgt_error([1, 2, 3], [2, 4], [1, 4, 3], ext; layout = :swap, hopperConfig = (BM = 128, BN = 152, S = 3)) < tol
         end
         @testcase "ALGO_TTGT plans" begin
             modeD, modeA, modeB, ext = ttgt_cases[1][2:end]

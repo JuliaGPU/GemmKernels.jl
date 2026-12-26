@@ -84,7 +84,7 @@ mode_orders(v) = length(v) > 4 ? [collect(v)] : length(v) <= 1 ? [collect(v)] :
                  [vcat([v[i]], o) for i in eachindex(v) for o in mode_orders(deleteat!(collect(v), i))]
 
 function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, hopperConfig = (;))
-    layout in (:keep, :kmajor, :auto, :swap) || throw(ArgumentError("ALGO_TTGT: layout must be :keep, :kmajor, :auto or :swap, not :$layout"))
+    layout in (:keep, :kmajor, :auto, :swap, :slices) || throw(ArgumentError("ALGO_TTGT: layout must be :keep, :kmajor, :auto, :swap or :slices, not :$layout"))
     for (name, d) in (("A", desc.descA), ("B", desc.descB), ("D", desc.descD))
         d.dataType == Float16 || throw(ArgumentError("ALGO_TTGT: $name is $(d.dataType), not Float16"))
     end
@@ -118,7 +118,7 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
     K, MR, NR = E(Km), E(rowfree), E(colfree)
     Kord, rmodes, cmodes, TA, TB = Km, rowfree, colfree, false, false
     slices = nothing
-    if layout in (:keep, :auto, :swap)
+    if layout in (:keep, :auto, :swap, :slices)
         r1, c1 = rowmodes[1], colmodes[1]
         Kord = r1 in Km ? [r1; filter(!=(r1), Km)] : c1 in Km ? [c1; filter(!=(c1), Km)] : Km
         TA = !(r1 in Km) && MR % 8 == 0
@@ -126,15 +126,16 @@ function setUpTTGT(desc::ContractionDescriptor, α, β; layout::Symbol = :keep, 
         TB = !(c1 in Km) && NR % 8 == 0
         TB && (cmodes = [c1; filter(!=(c1), colfree)])
     end
-    if swap         # free modes, all contracted ones, free modes?
+    if swap || layout == :slices         # free modes, all contracted ones, free modes?
         ks = findall(in(Km), rowmodes)
         before, after = rowmodes[1:ks[1]-1], rowmodes[ks[end]+1:end]
-        if !isempty(before) && !isempty(after) && length(ks) == ks[end] - ks[1] + 1 && before[1] == d1 && E(before) % 64 == 0
+        if !isempty(before) && !isempty(after) && length(ks) == ks[end] - ks[1] + 1 && (!swap || before[1] == d1) && E(before) % 8 == 0 && E(before) >= 64
             slices = (E(before), E(before) * K)
             Kord, rmodes, TA = rowmodes[ks], [before; after], true
         end
     end
-    if layout in (:auto, :swap)
+    layout == :slices && slices === nothing && throw(ArgumentError("ALGO_TTGT: the rows' operand is not made of slices"))
+    if layout in (:auto, :swap, :slices)
         tma_ok(ta, tb) = (ta ? MR : K) % 8 == 0 && (tb ? NR : K) % 8 == 0
         weight(kord, rm, cm, ta, tb) = (slices === nothing ? permute_weight(rowmodes, ta ? [rm; kord] : [kord; rm]) * E(rowmodes) : 0.0) +
                                        permute_weight(colmodes, tb ? [cm; kord] : [kord; cm]) * E(colmodes)

@@ -334,6 +334,14 @@ end
     }
     attributes #0 = { alwaysinline }""", "entry"), Int32, Tuple{UInt32}, addr)
 
+# the same value, computed anew where it stands
+@inline opaque(v::UInt32) = Base.llvmcall(("""
+    define i32 @entry(i32 %v) #0 {
+      %r = call i32 asm sideeffect "mov.u32 \$0, \$1;", "=r,r,~{memory}"(i32 %v)
+      ret i32 %r
+    }
+    attributes #0 = { alwaysinline }""", "entry"), UInt32, Tuple{UInt32}, v)
+
 # a barrier among N threads of the block (whole warps: the epilogue's), apart from sync_threads()
 for N in (96, 128)
     @eval @inline sync_epilogue(::Val{$N}) = Base.llvmcall(($("""
@@ -346,8 +354,13 @@ for N in (96, 128)
         attributes #1 = { convergent nounwind }"""), "entry"), Cvoid, Tuple{})
 end
 
-@inline pack_half2(a::Float32, b::Float32) =
-    UInt32(reinterpret(UInt16, Float16(a))) | (UInt32(reinterpret(UInt16, Float16(b))) << 16)
+# two FP32 as FP16, `a` in the lower half, in one instruction (sm_90)
+@inline pack_half2(a::Float32, b::Float32) = Base.llvmcall(("""
+    define i32 @entry(float %a, float %b) #0 {
+      %r = call i32 asm "cvt.rn.f16x2.f32 \$0, \$1, \$2;", "=r,f,f"(float %b, float %a)
+      ret i32 %r
+    }
+    attributes #0 = { alwaysinline }""", "entry"), UInt32, Tuple{Float32,Float32}, a, b)
 
 # ------------------------------------------------------------------------------------------
 # Host side: TMA tensor maps
@@ -409,9 +422,9 @@ devaddr(a::CuArray) = reinterpret(UInt64, pointer(a))
     mbar_expect_tx(mb, u32((BM + PN) * 128))
     abase = stage_a(base, s, Val(BM), Val(PN), Val(S), Val(ILV))
     bbase = stage_b(base, s, Val(BM), Val(PN), Val(S), Val(ILV))
-    if TA && SLICED
+    if TA && SLICED > 0
         for j in 0:(BM ÷ 64)-1
-            q = (m0 + 64j) ÷ MS
+            q = SLICED == 2 ? m0 ÷ MS : (m0 + 64j) ÷ MS     # (2: a tile stays in its slice, and reads zeros past it)
             tma_load_3d(abase + u32(8192j), tma, i32(m0 + 64j - q * MS), i32(64kt), i32(q), mb)
         end
     elseif TA
@@ -492,20 +505,23 @@ end
     ex = Expr(:block, Expr(:meta, :inline))
     if DROWS
         P = spitch(BM)
-        for j in 0:(R ÷ 4)-1, (i, row, col) in ((1, 0, 0), (2, 0, 1), (3, 8, 0), (4, 8, 1))
-            push!(ex.args, :(st_shared_u16(sbase + u32(2 * ((col0 + $(8j + col)) * $P + row0 + $row)),
-                                           reinterpret(UInt16, Float16(alpha * acc[$(4j + i)])))))
+        push!(ex.args, :(at = sbase + u32(2 * (col0 * $P + row0))))
+        for j in 0:(R ÷ 4)-1, (i, row) in ((1, 0), (3, 8))
+            push!(ex.args, quote
+                x = pack_half2(alpha * acc[$(4j + i)], alpha * acc[$(4j + i + 1)])
+                st_shared_u16(at + $(UInt32(2 * (8j * P + row))), x % UInt16)
+                st_shared_u16(at + $(UInt32(2 * ((8j + 1) * P + row))), (x >> 16) % UInt16)
+            end)
         end
         push!(ex.args, :(return nothing))
         return ex
     end
     P = spitch(BN)
+    push!(ex.args, :(at = sbase + u32(2 * (row0 * $P + col0))))
     for j in 0:(R ÷ 4)-1
         push!(ex.args, quote
-            st_shared_u32(sbase + u32(2 * (row0 * $P + col0 + $(8j))),
-                          pack_half2(alpha * acc[$(4j + 1)], alpha * acc[$(4j + 2)]))
-            st_shared_u32(sbase + u32(2 * ((row0 + 8) * $P + col0 + $(8j))),
-                          pack_half2(alpha * acc[$(4j + 3)], alpha * acc[$(4j + 4)]))
+            st_shared_u32(at + $(UInt32(16j)), pack_half2(alpha * acc[$(4j + 1)], alpha * acc[$(4j + 2)]))
+            st_shared_u32(at + $(UInt32(16j + 16P)), pack_half2(alpha * acc[$(4j + 3)], alpha * acc[$(4j + 4)]))
         end)
     end
     push!(ex.args, :(return nothing))
@@ -517,16 +533,64 @@ end
 # memory, one after another. Two buffers in turn; a thread's values of the next tile are loaded while it stores this one.
 @inline offset_rounds(BM, BN, NTH) = cld(BM + BN, NTH)
 @inline offset_bytes(BM, BN, NTH) = 4 * NTH * offset_rounds(BM, BN, NTH)      # (one buffer)
-@inline function load_offsets(rowoff, coloff, te, ::Val{NTH}, tile, TM, TN, MR, NR, ::Val{BM}, ::Val{BN}, ::Val{G}) where {NTH,BM,BN,G}
+@inline function load_offsets(rowoff, coloff, te, ::Val{NTH}, tile, TM, TN, MR, NR, ::Val{BM}, ::Val{BN}, ::Val{G}, MS, TMS) where {NTH,BM,BN,G}
     tm, tn = tile_mn(tile, TM, TN, Val(G))
-    m0, n0 = tm * BM, tn * BN
+    m0, n0 = tile_row(tm, Val(BM), MS, TMS), tn * BN
     # (clamped: past the end whatever comes is not used)
     ntuple(Val(offset_rounds(BM, BN, NTH))) do q
         Base.@_inline_meta
         i = te + NTH * (q - 1)
         p = ifelse(i < BM, pointer(rowoff), pointer(coloff))
-        unsafe_load(p, ifelse(i < BM, min(m0 + i, MR - 1), min(n0 + i - BM, NR - 1)) + 1)
+        unsafe_load(p, ifelse(i < BM, min(m0 + i, MR - 1), min(n0 + i - BM, NR - 1)) + 1, Val(4))      # (Val(4): aligned; without, byte by byte)
     end
+end
+# the first row of row tile tm: with TMS > 0 the operand's slices of MS rows have TMS tiles each, the last one's rows past the slice
+# are padding (MS no multiple of 64); and the first row past the tile's slice (or the matrix)
+@inline tile_row(tm, ::Val{BM}, MS, TMS) where {BM} = TMS > 0 ? (tm ÷ TMS) * MS + (tm % TMS) * BM : tm * BM
+@inline tile_rows_end(tm, MR, MS, TMS) = TMS > 0 ? (tm ÷ TMS + 1) * MS : MR
+
+# A tile from the staging tile to D (VEC8, SOFF): the first `lines` of R lines of W whole chunks of 8 contiguous elements, the lines'
+# offsets at ob + 4(ROUT + line), the chunks' at ob + 4(RIN + 8 chunk). All of the thread's chunks written out, UNR at a time: their loads
+# together, then their stores (a loop over the chunks with divisions waited 300 cycles per store, p279).
+@generated function store_tile!(d, sbase::UInt32, ob::UInt32, lines::UInt32, te, ::Val{NTH}, ::Val{R}, ::Val{W}, ::Val{SP}, ::Val{ROUT}, ::Val{RIN}, ::Val{UNR}) where {NTH,R,W,SP,ROUT,RIN,UNR}
+    rounds = cld(R * W, NTH)
+    a, b = NTH ÷ W, NTH % W
+    ex = quote
+        Base.@_inline_meta
+        p = reinterpret(Core.LLVMPtr{UInt8,1}, pointer(d))
+        # (hidden from LLVM: it would compute all the chunks' positions once, before the loop over the tiles, and keep them in registers)
+        t = opaque(te % UInt32)
+        r = t ÷ $(UInt32(W))
+        c = t - r * $(UInt32(W))
+    end
+    for first in 1:UNR:rounds
+        qs = first:min(first + UNR - 1, rounds)
+        for q in qs
+            x, o, ok = Symbol(:x, q), Symbol(:o, q), Symbol(:ok, q)
+            partial = q * NTH > R * W          # (some threads have no chunk in the last round)
+            push!(ex.args, quote
+                $ok = r < lines
+                rr = $(partial ? :(ifelse($ok, r, 0x00000000)) : :r)
+                $x = ld_shared_v4(sbase + rr * $(UInt32(2SP)) + c * 0x00000010)
+                $o = ld_shared_i32(ob + $(UInt32(4ROUT)) + rr * 0x00000004) + ld_shared_i32(ob + $(UInt32(4RIN)) + c * 0x00000020)
+                c += $(UInt32(b))
+                $(b == 0 ? nothing : quote
+                    carry = c >= $(UInt32(W))
+                    c = ifelse(carry, c - $(UInt32(W)), c)
+                    r += carry % UInt32
+                end)
+                r += $(UInt32(a))
+            end)
+        end
+        for q in qs
+            x, o, ok = Symbol(:x, q), Symbol(:o, q), Symbol(:ok, q)
+            st = :(unsafe_store!(reinterpret(LLVMPtr{NTuple{4,VecElement{UInt32}},1}, p + 2 * Int64($o)),
+                                 (VecElement($x[1]), VecElement($x[2]), VecElement($x[3]), VecElement($x[4])), 1, Val(16)))
+            push!(ex.args, :($ok && $st))
+        end
+    end
+    push!(ex.args, :(return nothing))
+    return ex
 end
 @inline function put_offsets(obase::UInt32, te, v::NTuple{Q,Int32}, ::Val{NTH}) where {Q,NTH}
     Base.Cartesian.@nexprs 11 q -> (q <= Q && st_shared_u32(obase + u32(4 * (te + NTH * (q - 1))), v[q <= Q ? q : 1] % UInt32))
@@ -535,34 +599,37 @@ end
 
 # the epilogue's loop: thread te of NTH stores the staged tiles to D, 16 bytes at a time (VEC8:
 # D's columns in runs of 8 contiguous elements, 16-byte aligned) or an element at a time
-@inline function epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
-                                ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}, ::Val{DROWS}, obase, ::Val{SOFF}) where {NTH,BM,BN,G,VEC8,DROWS,SOFF}
+@inline function epilogue_loop!(d, rowoff, coloff, sbase, ws, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
+                                ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}, ::Val{DROWS}, obase, ::Val{SOFF}, MS, TMS) where {NTH,BM,BN,G,VEC8,DROWS,SOFF}
     if DROWS        # the same with rows and columns exchanged: runs of 8 along the rows
-        epilogue_loop_rows!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, Val(NTH), TM, TN, NT, MR, NR, Val(BM), Val(BN), Val(G), Val(VEC8), obase, Val(SOFF))
+        epilogue_loop_rows!(d, rowoff, coloff, sbase, ws, epi_full, epi_empty, te, Val(NTH), TM, TN, NT, MR, NR, Val(BM), Val(BN), Val(G), Val(VEC8), obase, Val(SOFF), MS, TMS)
         return
     end
     SP = spitch(BN)
     n = 0
     tile = blockIdx().x - 1
     p8 = reinterpret(LLVMPtr{NTuple{4,VecElement{UInt32}},1}, pointer(d))
-    v = SOFF && tile < NT ? load_offsets(rowoff, coloff, te, Val(NTH), tile, TM, TN, MR, NR, Val(BM), Val(BN), Val(G)) :
+    v = SOFF && tile < NT ? load_offsets(rowoff, coloff, te, Val(NTH), tile, TM, TN, MR, NR, Val(BM), Val(BN), Val(G), MS, TMS) :
                             ntuple(_ -> Int32(0), Val(offset_rounds(BM, BN, NTH)))
     while tile < NT
         tm, tn = tile_mn(tile, TM, TN, Val(G))
-        m0, n0 = tm * BM, tn * BN
+        m0, n0, MRE = tile_row(tm, Val(BM), MS, TMS), tn * BN, tile_rows_end(tm, MR, MS, TMS)
         ob = obase + u32((n & 1) * offset_bytes(BM, BN, NTH))
         if SOFF
             put_offsets(ob, te, v, Val(NTH))
             sync_epilogue(Val(NTH))
-            v = load_offsets(rowoff, coloff, te, Val(NTH), min(tile + gridDim().x, NT - 1), TM, TN, MR, NR, Val(BM), Val(BN), Val(G))
+            v = load_offsets(rowoff, coloff, te, Val(NTH), min(tile + gridDim().x, NT - 1), TM, TN, MR, NR, Val(BM), Val(BN), Val(G), MS, TMS)
         end
         mbar_wait(epi_full, u32(n & 1))
-        idx = te
+        # (almost all tiles)
+        whole = VEC8 && SOFF && n0 + BN <= NR
+        whole && store_tile!(d, sbase, ob, u32(min(BM, MRE - m0)), te, Val(NTH), Val(BM), Val(BN ÷ 8), Val(spitch(BN)), Val(0), Val(BM), Val(4))
+        idx = whole ? BM * (BN ÷ 8) : te
         while idx < BM * (BN ÷ 8)
             r = idx ÷ (BN ÷ 8)
             c8 = idx - r * (BN ÷ 8)
             row, col = m0 + r, n0 + 8c8
-            if row < MR && col < NR
+            if row < MRE && col < NR
                 x = ld_shared_v4(sbase + u32(2 * (r * SP + 8c8)))
                 ro = SOFF ? ld_shared_i32(ob + u32(4r)) : @inbounds rowoff[row + 1]
                 if VEC8
@@ -588,30 +655,32 @@ end
     end
 end
 
-@inline function epilogue_loop_rows!(d, rowoff, coloff, sbase, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
-                                     ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}, obase, ::Val{SOFF}) where {NTH,BM,BN,G,VEC8,SOFF}
+@inline function epilogue_loop_rows!(d, rowoff, coloff, sbase, ws, epi_full, epi_empty, te, ::Val{NTH}, TM, TN, NT, MR, NR,
+                                     ::Val{BM}, ::Val{BN}, ::Val{G}, ::Val{VEC8}, obase, ::Val{SOFF}, MS, TMS) where {NTH,BM,BN,G,VEC8,SOFF}
     SP = spitch(BM)
     n = 0
     tile = blockIdx().x - 1
     p8 = reinterpret(LLVMPtr{NTuple{4,VecElement{UInt32}},1}, pointer(d))
-    v = SOFF && tile < NT ? load_offsets(rowoff, coloff, te, Val(NTH), tile, TM, TN, MR, NR, Val(BM), Val(BN), Val(G)) :
+    v = SOFF && tile < NT ? load_offsets(rowoff, coloff, te, Val(NTH), tile, TM, TN, MR, NR, Val(BM), Val(BN), Val(G), MS, TMS) :
                             ntuple(_ -> Int32(0), Val(offset_rounds(BM, BN, NTH)))
     while tile < NT
         tm, tn = tile_mn(tile, TM, TN, Val(G))
-        m0, n0 = tm * BM, tn * BN
+        m0, n0, MRE = tile_row(tm, Val(BM), MS, TMS), tn * BN, tile_rows_end(tm, MR, MS, TMS)
         ob = obase + u32((n & 1) * offset_bytes(BM, BN, NTH))
         if SOFF
             put_offsets(ob, te, v, Val(NTH))
             sync_epilogue(Val(NTH))
-            v = load_offsets(rowoff, coloff, te, Val(NTH), min(tile + gridDim().x, NT - 1), TM, TN, MR, NR, Val(BM), Val(BN), Val(G))
+            v = load_offsets(rowoff, coloff, te, Val(NTH), min(tile + gridDim().x, NT - 1), TM, TN, MR, NR, Val(BM), Val(BN), Val(G), MS, TMS)
         end
         mbar_wait(epi_full, u32(n & 1))
-        idx = te
+        whole = VEC8 && SOFF && m0 + BM <= MRE
+        whole && store_tile!(d, sbase, ob, u32(min(BN, NR - n0)), te, Val(NTH), Val(BN), Val(BM ÷ 8), Val(spitch(BM)), Val(BM), Val(0), Val(4))
+        idx = whole ? BN * (BM ÷ 8) : te
         while idx < BN * (BM ÷ 8)
             c = idx ÷ (BM ÷ 8)
             r8 = idx - c * (BM ÷ 8)
             row, col = m0 + 8r8, n0 + c
-            if row < MR && col < NR
+            if row < MRE && col < NR
                 x = ld_shared_v4(sbase + u32(2 * (c * SP + 8r8)))
                 co = SOFF ? ld_shared_i32(ob + u32(4 * (BM + c))) : @inbounds coloff[col + 1]
                 if VEC8
@@ -620,7 +689,7 @@ end
                                   (ro + co) ÷ 8 + 1, Val(16))
                 else
                     for q in 0:7
-                        if row + q < MR
+                        if row + q < MRE
                             w = x[q ÷ 2 + 1]
                             h = reinterpret(Float16, UInt16(q % 2 == 0 ? (w & 0xffff) : (w >> 16)))
                             rq = SOFF ? ld_shared_i32(ob + u32(4 * (8r8 + q))) : @inbounds rowoff[row + q + 1]
@@ -705,7 +774,7 @@ producer RDEC, epilogue warpgroup REPI, consumers RINC registers per thread (0: 
 the workspace `ws` instead of handing their tiles to the epilogue, and
 [`splitk_reduce_kernel`](@ref) sums them into D. KL < 4: the last K-tile has only KL steps of 16 (without
 split-K). DROWS: D's contiguous runs are along the rows. SLICED: the A role is MR ÷ MS matrices of
-MS x K (MN-major). SOFF: the epilogue reads D's offsets from shared memory, where they are put a tile ahead. Launch it through [`plan_gemm`](@ref).
+MS x K (MN-major): 1 if MS is a multiple of 64 (tiles may span slices), 2 if not (each slice has tiles of its own), else 0. SOFF: the epilogue reads D's offsets from shared memory, where they are put a tile ahead. Launch it through [`plan_gemm`](@ref).
 """
 function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64, KT32::Int32,
                      MR32::Int32, NR32::Int32, ws, P32::Int32, KC32::Int32, ::Val{BM}, ::Val{BN}, ::Val{S},
@@ -719,7 +788,8 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
     CM = BM ÷ (64 * WM)                    # consumers along the rows (CN along the columns)
     NTE = EPIWG ? 128 : 96
     P, KC = Int(P32), Int(KC32)            # split-K: P parts of KC K-tiles (P = 1: KC = KT)
-    TM, TN = cld(MR, BM), cld(NR, BN)
+    TMS = SLICED == 2 ? cld(MS, BM) : 0
+    TM, TN = SLICED == 2 ? TMS * (MR ÷ MS) : cld(MR, BM), cld(NR, BN)
     NT = TM * TN
     NW = NT * P                            # work items: part-major, the tiles in tile_mn's order
     NC = CM * CN
@@ -749,8 +819,8 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             # (EPIWG false: the producer warpgroup's warps 1-3 are the epilogue; with split-K the
             # consumers store their partial sums themselves)
             SPLIT && return
-            epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 32, Val(96), TM, TN, NT, MR, NR,
-                           Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS), obase, Val(SOFF))
+            epilogue_loop!(d, rowoff, coloff, sbase, ws, epi_full, epi_empty, t - 32, Val(96), TM, TN, NT, MR, NR,
+                           Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS), obase, Val(SOFF), MS, TMS)
         elseif t == 0
             it = 0
             s, ph = 0, UInt32(0)
@@ -758,7 +828,7 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
             while w < NW
                 part = w ÷ NT
                 tm, tn = tile_mn(w - part * NT, TM, TN, Val(G))
-                m0, n0 = tm * BM, tn * BN
+                m0, n0 = tile_row(tm, Val(BM), MS, TMS), tn * BN
                 for kt in part*KC:min(KT, (part + 1) * KC)-1
                     it >= S && mbar_wait(empty0 + u32(8s), ph ⊻ UInt32(1))
                     load_stage!(base, full0, tma, tmb, s, kt, m0, n0, MS, Val(BM), Val(BN), Val(S), Val(TA), Val(TB), Val(ILV), Val(SLICED), Val(CN))
@@ -773,8 +843,8 @@ function gemm_kernel(d, rowoff, coloff, alpha::Float32, tma::UInt64, tmb::UInt64
         # the epilogue warpgroup
         REPI > 0 && setmaxnreg_dec(Val(REPI))
         SPLIT && return
-        epilogue_loop!(d, rowoff, coloff, sbase, epi_full, epi_empty, t - 128 * (NC + 1), Val(128), TM, TN, NT, MR, NR,
-                       Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS), obase, Val(SOFF))
+        epilogue_loop!(d, rowoff, coloff, sbase, ws, epi_full, epi_empty, t - 128 * (NC + 1), Val(128), TM, TN, NT, MR, NR,
+                       Val(BM), Val(BN), Val(G), Val(VEC8), Val(DROWS), obase, Val(SOFF), MS, TMS)
         return
     end
     RINC > 0 && setmaxnreg_inc(Val(RINC))
@@ -984,11 +1054,12 @@ function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::Cu
         opmap(a, skip_a, lda, MR, BM, TA)
     else        # rows per slice, and the elements from one slice to the next
         MS, slice_stride = slices
-        TA && skip_a == 0 && MS % 64 == 0 && MR % MS == 0 && lda >= MS ||
-            throw(ArgumentError("slices of $MS rows: MN-major, a multiple of 64 and a divisor of MR = $MR"))
+        TA && skip_a == 0 && MS % 8 == 0 && MR % MS == 0 && lda >= MS && (MS % 64 == 0 || SPLITK == 1) ||
+            throw(ArgumentError("slices of $MS rows: MN-major, a multiple of 8 (of 64 with split-K) and a divisor of MR = $MR"))
         tensor_map(pointer(a), (MS, K, MR ÷ MS), (2lda, 2slice_stride), (64, 64, 1))
     end
     tmb = opmap(b, skip_b, ldb, NR, BN, TB)
+    SL = slices === nothing ? 0 : MS % 64 == 0 ? 1 : 2
     if VEC8 === nothing
         ro, co = Array(rowoff), Array(coloff)
         (runs, n, other, no) = DROWS ? (ro, MR, co, NR) : (co, NR, ro, MR)
@@ -1010,7 +1081,7 @@ function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::Cu
     SOFF && (shmem += obytes)
     args = (d, rowoff, coloff, Float32(alpha), devaddr(tma), devaddr(tmb), Int32(KT), Int32(MR), Int32(NR),
             ws, Int32(P), Int32(KC), Val(BM), Val(BN), Val(S), Val(KEEP1), Val(G), Val(VEC8), Val(TA), Val(TB),
-            Val(RDEC), Val(REPI), Val(RINC), Val(EPIWG), Val(ILV), Val(P > 1), Val(KL), Val(DROWS), Val(slices !== nothing), Int32(MS),
+            Val(RDEC), Val(REPI), Val(RINC), Val(EPIWG), Val(ILV), Val(P > 1), Val(KL), Val(DROWS), Val(SL), Int32(MS),
             Val(WM), Val(CN), Val(SOFF))
     # @static: CUDA.jl 5's @cuda rejects the arch keyword when the macro expands, before available() can refuse
     k = @static if SM90A === nothing
@@ -1022,7 +1093,7 @@ function plan_gemm_part(d::CuArray{Float16}, rowoff::CuVector{Int32}, coloff::Cu
                     (@cuda launch = false arch = SM90A maxthreads = nthreads maxregs = pool ÷ nthreads gemm_kernel(args...))
     end
     attributes(k.fun)[CC.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = shmem
-    blocks = min(cld(MR, BM) * cld(NR, BN) * P, sms)
+    blocks = min((SL == 2 ? cld(MS, BM) * (MR ÷ MS) : cld(MR, BM)) * cld(NR, BN) * P, sms)
     post = nothing
     if P > 1
         rargs = (d, rowoff, coloff, ws, Float32(alpha), Int32(P), Int32(MR), Int32(NR))
