@@ -53,6 +53,20 @@ function generate_problems()
     problems
 end
 
+# Register limits during the sweep (GK_MAXREGS_SWEEP=1, 22 December 2026; default 0). ptxas chooses
+# a kernel's number of registers without regard to how many of its thread blocks then fit on an SM: a
+# TC11 kernel on the H100 with 130 registers instead of 128 ran one block of 256 threads per SM
+# instead of two, and took 43% longer; TC18's best on the A100 took 277 us with 160 registers, 200 us
+# with at most 128. So when the sweep has measured a kernel whose registers are what keeps another
+# block off the SM (not its shared memory, its
+# threads or the limit on blocks, and there are more blocks than run at once), and a limit of at
+# least REGISTER_LIMIT_SHARE of its registers lets another one on, and even then only if it would be
+# the new best with that much more throughput, the same configuration with that limit (MAXREGS) goes
+# to the front of the queue (limit_registers!, as refine! queues a new best's neighbours).
+const REGISTER_LIMITS = get(ENV, "GK_MAXREGS_SWEEP", "0") == "1"
+const REGISTER_LIMIT_SHARE = parse(Float64, get(ENV, "GK_MAXREGS_SHARE", "0.75"))
+const NO_LIMIT = REGISTER_LIMITS ? (; MAXREGS = "") : (;)
+
 function create_configs()
     DataFrame(
         # problem
@@ -81,7 +95,9 @@ function create_configs()
         PERM_N=Vector{Int}[],
         PERM_K=Vector{Int}[],
         ## CTA swizzling
-        cta_swizzle_str=String[]
+        cta_swizzle_str=String[];
+        ## a limit on the registers per thread ("": none), only with GK_MAXREGS_SWEEP=1
+        (REGISTER_LIMITS ? (; MAXREGS=String[]) : (;))...
     )
 end
 
@@ -421,6 +437,7 @@ function model_order(problem)
             gpu, valid = c -> precheck_config(c; max_shmem = gpu.smem_per_block) === nothing)
         @info "Cost model: $(length(candidates)) configurations of $(problem.name) in order, in $(round(t; digits = 1)) s"
         # the tuner adds configurations to its table by position
+        REGISTER_LIMITS && (candidates = [merge(c, NO_LIMIT) for c in candidates])
         isempty(candidates) || keys(first(candidates)) == Tuple(Symbol.(names(create_configs()))) ||
             error("the cost model's configurations have fields $(keys(first(candidates))), not the tuner's columns $(names(create_configs()))")
         (candidates, t)
@@ -457,7 +474,8 @@ const REFINE_SEED_HASHES = Dict{String, Set{UInt}}()
 # of those, the seeds from related problems (GK_SEED_RELATED): source "related" instead of "seed"
 const RELATED_SEED_HASHES = Dict{String, Set{UInt}}()
 seed_source(name, c) = hash(c) in get(RELATED_SEED_HASHES, name, ()) ? "related" :
-                       hash(c) in get(REFINE_SEED_HASHES, name, ()) ? "seed" : "refine"
+                       hash(c) in get(REFINE_SEED_HASHES, name, ()) ? "seed" :
+                       hash(c) in get(LIMITED_HASHES, name, ()) ? "registers" : "refine"
 function refine!(problem, row)
     REFINE || return 0
     keys = Tuple(Symbol.(names(create_configs())))
@@ -466,6 +484,8 @@ function refine!(problem, row)
     queue = get!(Vector{Any}, REFINE_QUEUE, problem.name)
     seen = get!(Set{UInt}, REFINE_SEEN, problem.name)
     push!(seen, hash(base))
+    # (its neighbours use other numbers of registers: each gets a limit of its own if it needs one)
+    base = merge(base, NO_LIMIT)
     p = ModelOrder.Problem(problem.name, collect(problem.extents))
     gpu = model_gpu()
     n = length(queue)
@@ -502,6 +522,46 @@ function refine!(problem, row)
     end
     foreach(c -> push!(queue, c[2]), candidates)
     return length(queue) - n
+end
+
+# how many thread blocks of a kernel fit on an SM, and what decides it
+function blocks_per_sm(threads, registers, shared_bytes, gpu)
+    by_registers = gpu.regs_per_sm ÷ (threads * 8 * cld(registers, 8))
+    by_others = min(gpu.max_threads_per_sm ÷ threads, gpu.max_blocks_per_sm, gpu.smem_per_sm ÷ max(shared_bytes, 1))
+    return max(1, min(by_registers, by_others)), by_registers < by_others
+end
+# the register limit with which one more block of the kernel would fit on an SM, or nothing if its
+# registers are not what decides, or are too many for it
+function next_register_limit(threads, registers, shared_bytes, gpu)
+    blocks, by_registers = blocks_per_sm(threads, registers, shared_bytes, gpu)
+    by_registers || return nothing
+    limit = min(255, gpu.regs_per_sm ÷ (threads * (blocks + 1)) ÷ 8 * 8)
+    REGISTER_LIMIT_SHARE * registers <= limit < registers || return nothing
+    return limit, blocks / (blocks + 1)
+end
+const LIMITED_HASHES = Dict{String, Set{UInt}}()   # (for the source column)
+# after a measurement (its time, the best one so far): queue the configuration with a register limit
+# where that can make it the best; returns the limit, or nothing
+function limit_registers!(problem, row, registers, shared_bytes, total_blocks, time, best_time)
+    REGISTER_LIMITS && isempty(row.MAXREGS) && isfinite(time) || return nothing
+    gpu = model_gpu()
+    threads = 32 * row.WARPS_M * row.WARPS_N
+    found = next_register_limit(threads, registers, shared_bytes, gpu)
+    found === nothing && return nothing
+    # (all of the kernel's blocks run at the same time already)
+    total_blocks > gpu.sms * first(blocks_per_sm(threads, registers, shared_bytes, gpu)) || return nothing
+    limit, gain = found
+    time * gain < best_time || return nothing
+    keys = Tuple(Symbol.(names(create_configs())))
+    c = NamedTuple{keys}(Tuple(k in (:extents, :PERM_M, :PERM_N, :PERM_K) ? collect(Int, row[k]) :
+                               k === :MAXREGS ? string(limit) : row[k] for k in keys))
+    h = hash(c)
+    seen = get!(Set{UInt}, REFINE_SEEN, problem.name)
+    h in seen && return nothing
+    push!(seen, h)
+    push!(get!(Set{UInt}, LIMITED_HASHES, problem.name), h)
+    pushfirst!(get!(Vector{Any}, REFINE_QUEUE, problem.name), c)
+    return limit
 end
 
 # A warm start (GK_SEED_CONFIGS, 4 December 2026): the GK_SEED_COUNT (default 5) fastest
@@ -560,7 +620,7 @@ const SEED_RELATED = get(ENV, "GK_SEED_RELATED", "0") == "1"
 const SEED_RELATED_COUNT = parse(Int, get(ENV, "GK_SEED_RELATED_COUNT", "2"))
 const SEED_RELATED_MAX = parse(Int, get(ENV, "GK_SEED_RELATED_MAX", "12"))
 const SHAPE_KEYS = (:BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :OP_M, :OP_N, :OP_K,
-                    :kernel_str, :SPLIT_K, :INDEXING, :EDGE, :cta_swizzle_str)
+                    :kernel_str, :SPLIT_K, :INDEXING, :EDGE, :cta_swizzle_str, keys(NO_LIMIT)...)
 const LAYOUT_KEYS = (:PERMUTE, :is_A_col_major, :is_B_col_major, :is_D_col_major, :PERM_M, :PERM_N, :PERM_K)
 
 # the extents of a problem's M, N and K modes, each sorted
@@ -613,7 +673,7 @@ function related_seed_configs(problem, keys)
             picked, seen = Any[], Set()
             for row in eachrow(rows)
                 shape = NamedTuple{SHAPE_KEYS}(Tuple(row[k] for k in SHAPE_KEYS))
-                key = Base.structdiff(shape, NamedTuple{(:cta_swizzle_str,)})
+                key = Base.structdiff(shape, NamedTuple{(:cta_swizzle_str, :MAXREGS)})
                 key in seen && continue
                 push!(seen, key); push!(picked, (shape, row.time))
                 length(picked) == SEED_RELATED_COUNT && break
@@ -742,7 +802,8 @@ function random_config_iterator(problem)
         PERM_N,
         PERM_K,
 
-        cta_swizzle_str
+        cta_swizzle_str,
+        NO_LIMIT...
     ) for (
         BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
         (OP_M, OP_N, OP_K), kernel_str, SPLIT_K, INDEXING, EDGE, PERMUTE, is_A_col_major,
@@ -953,6 +1014,7 @@ function repr_row(row)
     hasproperty(row, :INDEXING) && row.INDEXING != "default" && print(io, ", $(row.INDEXING) indexing")
     hasproperty(row, :EDGE) && row.EDGE != "pad" && print(io, ", $(row.EDGE) edge")
     hasproperty(row, :PERMUTE) && row.PERMUTE != "none" && print(io, ", $(row.PERMUTE) permuted")
+    REGISTER_LIMITS && hasproperty(row, :MAXREGS) && !isempty(row.MAXREGS) && print(io, ", at most $(row.MAXREGS) registers")
     print(io, ")")
 
     return String(take!(io))

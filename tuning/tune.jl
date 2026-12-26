@@ -1098,6 +1098,30 @@ function flush_l2()
     return
 end
 
+# GK_REGISTERS_LOG=<path prefix> (22 December 2026): each measurement worker notes, for every kernel it
+# runs, the registers per thread, bytes of local memory and bytes of shared memory, with the
+# contraction's name and the configuration (repr_row), in <path prefix>-<process id>.tsv. A kernel
+# with a few registers too many for one more of its thread blocks on an SM is much slower than it
+# would be with a register limit (MAXREGS); this tells which of a sweep's configurations those are,
+# without compiling them again. Never fails a measurement.
+const REGISTERS_LOG = get(ENV, "GK_REGISTERS_LOG", "")
+# the registers, shared memory and number of blocks of the kernel this worker measured last (for limit_registers!)
+const LAST_KERNEL = Ref{Any}(nothing)
+last_kernel() = LAST_KERNEL[]
+function note_registers(problem, config, args)
+    LAST_KERNEL[] = nothing
+    try
+        plan = args.plan.matmulPlan
+        LAST_KERNEL[] = (Int(CUDA.registers(plan.linked)), Int(plan.shmem), prod(Int.(Tuple(plan.blocks))))
+        isempty(REGISTERS_LOG) && return
+        line = join((problem.name, CUDA.registers(plan.linked), CUDA.memory(plan.linked).local, plan.shmem, repr_row(config)), '\t')
+        open(io -> println(io, line), "$(REGISTERS_LOG)-$(getpid()).tsv", "a")
+    catch err
+        err isa InterruptException && rethrow()
+    end
+    return
+end
+
 # take time measurements; also returns the SM clock after every measurement (see sm_clock)
 function measure_config(problem, config, max_time, filter = "profiler", verify_all = false,
                         reference_path = nothing, ref_clock = NaN)
@@ -1145,6 +1169,8 @@ function measure_config(problem, config, max_time, filter = "profiler", verify_a
             @error "Unknown error\n$log"
             return "unknown_error_during_measure", Float64[], nothing, (), nothing, Float64[]
         end
+
+        note_registers(problem, config, args)
 
         # A configuration whose first run (which also loads the kernel) takes seconds is
         # hopelessly slow: stop here rather than run it six more times, which overran the
@@ -1671,15 +1697,16 @@ function benchmark_problem(problem, problem_idx, data, candidate_configs, p)
     end
     synchronize()
 
-    # a variant with a register limit whose kernel without it uses no more registers is the same
-    # kernel (GK_MAXREGS_TUNE, see phase3_maxregs): not timed
+    # a variant with a register limit whose kernel uses as many registers as without it is the same
+    # kernel (GK_MAXREGS_TUNE, see phase3_maxregs): not timed. It can also use more: ptxas's own
+    # choice for a TC2 kernel on the A100 was 94, and with at most 128 it took 128 and was 12% faster
     if !isempty(MAXREGS_TUNE)
         kernel_registers = v -> try CUDA.registers(v.plan.matmulPlan.linked) catch; nothing end
         unlimited = Dict(v.twin => kernel_registers(v) for v in variants if v.kind == :ours && v.maxregs === nothing)
         filter!(variants) do v
             v.kind == :ours && v.maxregs !== nothing || return true
             r = get(unlimited, v.twin, nothing)
-            r === nothing || r > v.maxregs
+            r === nothing || kernel_registers(v) != r
         end
     end
 
@@ -3081,7 +3108,9 @@ function main()
             # each compilation task's worker when it ends (kept for the next problem)
             final_compile_workers = Any[nothing for _ in 1:compile_workers]
             results = Channel(Inf)
-            initial_jobs = Channel(100)
+            # (with register limits in the sweep, a short queue: a limited version is tried soon)
+            initial_jobs = Channel(REGISTER_LIMITS ? 2 * compile_workers : 100)
+            kernel_facts = Dict{Int, Any}()     # row => last_kernel(), see limit_registers!
             promising_jobs = Channel(2 * compile_workers)
             @sync begin
                 # Job queue
@@ -3396,6 +3425,13 @@ function main()
                                     error("Time-out measuring configuration")
                                 )
                                 worker_elapsed += measuring
+                                if REGISTER_LIMITS && status in ("success", "slow")
+                                    try
+                                        kernel_facts[i] = remotecall_fetch(last_kernel, worker)
+                                    catch err
+                                        err isa InterruptException && rethrow()
+                                    end
+                                end
                                 ## measure_config returns subtimes
                                 for (k,v) in pairs(times)
                                     note_time(measurement_times_worker, k, v)
@@ -3503,6 +3539,18 @@ function main()
                                 if PATIENCE !== nothing && best_time <= PATIENCE.factor * gain_reference[]
                                     last_gain[] = time()
                                     gain_reference[] = best_time
+                                end
+                            end
+                            # a kernel with a few registers too many for another block on the SM (see
+                            # limit_registers!): the same one with a limit next
+                            facts = pop!(kernel_facts, i, nothing)
+                            if facts !== nothing && config.status in ("success", "slow")
+                                try
+                                    limit = limit_registers!(problem, config, facts..., config.time, best_time)
+                                    limit === nothing ||
+                                        @info "$(facts[1]) registers for $(repr_row(config)): queued with at most $limit"
+                                catch err
+                                    @warn "limit_registers! failed" exception = err maxlog = 5
                                 end
                             end
                             @info "Result from worker $worker for $(repr_row(config)): $(config.status) -- $(prettytime(config.time)) (found after $(config.found_after) seconds of sweeping)"
