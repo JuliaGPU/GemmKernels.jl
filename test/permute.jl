@@ -48,6 +48,17 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                 Tensors.permute_tensor!(dst, src, perm; variant = (; qmerge, shape, pairs))
                 @test Array(dst) == permutedims(Array(src), perm)
             end
+            # in boxes (permute_boxes_kernel), where that applies: the smallest and the largest box
+            if Tensors.permute_boxes_eligible(dst, src, perm)
+                most = Int(attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+                C = Tensors.box_candidates(size, perm; max_shmem = most)
+                @test !isempty(C) || prod(size) < 2048
+                for box in unique(isempty(C) ? C : [first(C), last(C)]), order in (:src, :dst), threads in (128, 512)
+                    fill!(dst, 0)
+                    Tensors.permute_tensor!(dst, src, perm; variant = Tensors.box_variant(box, order, threads))
+                    @test Array(dst) == permutedims(Array(src), perm)
+                end
+            end
         end
 
         # src's stride-1 mode kept first (permute_rows_vec_kernel): rows of 1, 3, 9 and 275

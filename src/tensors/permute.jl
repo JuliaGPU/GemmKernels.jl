@@ -400,6 +400,169 @@ const PERMUTE_WORD_TYPES = Dict(16 => NTuple{4,VecElement{UInt32}}, 8 => NTuple{
 # (off: permute_rows_kernel as before; GemmKernels.Tensors.PERMUTE_ROWS_VECTOR[] = false)
 const PERMUTE_ROWS_VECTOR = Ref(true)
 
+# the number of elements in a word of 16 bytes where both stride-1 modes are whole numbers of such words, aligned; or 0
+function permute_square_elements(dst, src, e1, eq)
+    sizeof(eltype(src)) in (2, 4) || return 0
+    E = 16 ÷ sizeof(eltype(src))
+    e1 % E == 0 && eq % E == 0 || return 0
+    try
+        reinterpret(UInt, pointer(src)) % 16 == 0 && reinterpret(UInt, pointer(dst)) % 16 == 0 ? E : 0
+    catch
+        0
+    end
+end
+# The transpose in boxes (25 December 2026, p289 and p292): a permutation whose reads and writes are long contiguous runs. For FP16 tensors of 72^4, src's and dst's
+# stride-1 modes are only 144 bytes long. The kernels so far take a tile of those two modes, and so read and write pieces of at most 144
+# bytes: 122-148 us on an A100, against 73 us for a transpose with long runs (TC12's 5136 x 5136) and 66 for a copy.
+# Here a block takes a box: a tile of src's mode 1 and of mode q (dst's mode 1), and a few indices of src's and of dst's second modes, so that
+# it reads and writes runs of 288, 576 or 1152 bytes. A thread loads a square of 8 x 8 elements as 8 words of 16 bytes, transposes it in its
+# registers and puts it in shared memory in dst's order (words of 16 bytes again); after a barrier the box is stored word by word in dst's order.
+# Each row of the box in shared memory (dst's mode 1) is rotated, by a number of words that depends on the square: without, a warp's words
+# land in the same few banks, and its stores to shared memory take 9-24 cycles instead of about 5 (p289's first version: 100-113 us).
+# One barrier; all accesses to global and shared memory are 16 bytes per thread, neighbouring lanes at neighbouring words.
+
+# the coordinates of item i in a box of C[1] x C[2] x ... (constants), the modes taken in the order O (the first fastest)
+@inline @generated function box_coordinates(i::Int32, ::Val{C}, ::Val{O}) where {C, O}
+    N = length(C); ex = Expr(:block, Expr(:meta, :inline), :(r = reinterpret(UInt32, i)))
+    for (n, m) in enumerate(O)
+        if n == N
+            push!(ex.args, :($(Symbol(:c, m)) = r % Int32))
+        else
+            push!(ex.args, :($(Symbol(:s, n)) = r ÷ $(UInt32(C[m]))), :($(Symbol(:c, m)) = (r - $(Symbol(:s, n)) * $(UInt32(C[m]))) % Int32), :(r = $(Symbol(:s, n))))
+        end
+    end
+    push!(ex.args, Expr(:return, Expr(:tuple, (Symbol(:c, m) for m in 1:N)...)))
+    ex
+end
+@inline @generated dots(a::NTuple{N,Int32}, b::NTuple{N,Int32}) where N = Expr(:block, Expr(:meta, :inline), foldl((x, y) -> :($x + $y), [:(@inbounds(a[$i]) * @inbounds(b[$i])) for i in 1:N]))
+@inline @generated within(a::NTuple{N,Int32}, b::NTuple{N,Int32}) where N = Expr(:block, Expr(:meta, :inline), foldl((x, y) -> :($x & $y), [:(@inbounds(a[$i]) < @inbounds(b[$i])) for i in 1:N]))
+# the box's strides in shared memory: per mode, in elements, mode q (dst's mode 1) first
+box_strides(B, DO) = ntuple(m -> prod((B[DO[j]] for j in 1:findfirst(==(m), DO)-1); init = 1), length(B))
+
+# B: the box's extents in elements (B[1] and B[q] multiples of 8). ext, ss, ds: the tensor's (merged) modes in src's order: extents, and strides in
+# src and in dst, in elements. SO, DO: the modes in src's order and in dst's. TO: the order in which the blocks are numbered. NT: threads.
+# first the block: the box's first element per mode
+@inline @generated function box_base(block::Int32, tiles::NTuple{N,Int32}, ::Val{B}, ::Val{TO}) where {N, B, TO}
+    ex = Expr(:block, Expr(:meta, :inline), :(r = reinterpret(UInt32, block)))
+    for m in TO
+        push!(ex.args, :(e = @inbounds(tiles[$m]) % UInt32), :(d = r ÷ e), :($(Symbol(:t, m)) = ((r - d * e) * $(UInt32(B[m]))) % Int32), :(r = d))
+    end
+    push!(ex.args, Expr(:return, Expr(:tuple, (Symbol(:t, m) for m in 1:N)...)))
+    ex
+end
+# the word of a row where word c is kept: W words, rotated by the square's position along the other modes
+rotation(N, Q, index) = foldl((x, y) -> :($x + $y), [index(m) for m in 1:N if m != Q])
+@inline function rotated(c::Int32, by::Int32, ::Val{W}) where W
+    x = c + ((by % UInt32) % UInt32(W)) % Int32
+    return x >= Int32(W) ? x - Int32(W) : x
+end
+# a thread's item: the square's first word in src and in the box, and whether it is inside the tensor
+@inline @generated function permute_boxes_load(it::Int32, base::NTuple{N,Int32}, ext, ss, ::Val{B}, ::Val{Q}, ::Val{SO}, ::Val{BS}) where {N, B, Q, SO, BS}
+    C = ntuple(m -> m == 1 || m == Q ? B[m] ÷ 8 : B[m], N)
+    e = [m == 1 || m == Q ? :(c[$m] * Int32(8)) : :(c[$m]) for m in 1:N]
+    box = foldl((x, y) -> :($x + $y), [m == Q ? :(rotated(c[$Q], $(rotation(N, Q, m -> :(c[$m]))), $(Val(B[Q] ÷ 8)))) : m == 1 ? :(c[$m] * $(Int32(BS[m]))) : :(c[$m] * $(Int32(BS[m] ÷ 8))) for m in 1:N])
+    quote
+        Base.@_inline_meta
+        c = box_coordinates(it, $(Val(C)), $(Val(SO)))
+        at = $(Expr(:tuple, (:(@inbounds(base[$m]) + $(e[m])) for m in 1:N)...))
+        return dots(at, ss) >> Int32(3), $box, within(at, ext)
+    end
+end
+@inline @generated function permute_boxes_store(w::Int32, base::NTuple{N,Int32}, ext, ds, ::Val{B}, ::Val{Q}, ::Val{DO}) where {N, B, Q, DO}
+    C = ntuple(m -> m == Q ? B[m] ÷ 8 : B[m], N)
+    quote
+        Base.@_inline_meta
+        c = box_coordinates(w, $(Val(C)), $(Val(DO)))
+        at = $(Expr(:tuple, (:(@inbounds(base[$m]) + $(m == Q ? :(c[$m] * Int32(8)) : :(c[$m]))) for m in 1:N)...))
+        return dots(at, ds) >> Int32(3), within(at, ext), w - c[$Q] + rotated(c[$Q], $(rotation(N, Q, m -> m == 1 ? :(c[1] >> Int32(3)) : :(c[$m]))), $(Val(B[Q] ÷ 8)))
+    end
+end
+# the transpose of a square of 8 x 8 elements of 2 bytes: word x of the result has element x of each of the 8 words
+@inline @generated function transpose_square(w::NTuple{8,NTuple{4,VecElement{UInt32}}})
+    word(x) = Expr(:tuple, (begin
+        c = (x + 1) ÷ 2; a = :(@inbounds(w[$(2i-1)][$c]).value); b = :(@inbounds(w[$(2i)][$c]).value)
+        isodd(x) ? :(VecElement(($a & 0x0000ffff) | ($b << 0x10))) : :(VecElement(($a >> 0x10) | ($b & 0xffff0000)))
+    end for i in 1:4)...)
+    Expr(:block, Expr(:meta, :inline), Expr(:return, Expr(:tuple, (word(x) for x in 1:8)...)))
+end
+# (no closures below: the compiler left those as calls, with their arguments in local memory: 1.1-1.6 times slower, p289 and p292)
+function permute_boxes_kernel(dstp::Core.LLVMPtr{NTuple{4,VecElement{UInt32}}}, srcp::Core.LLVMPtr{NTuple{4,VecElement{UInt32}}}, ext::NTuple{N,Int32}, ss::NTuple{N,Int32}, ds::NTuple{N,Int32},
+                              tiles::NTuple{N,Int32}, vB::Val{B}, vQ::Val{Q}, vSO::Val, vDO::Val, vTO::Val, vBS::Val{BS}, ::Val{NT}) where {N, B, Q, BS, NT}
+    box = pointer(CuDynamicSharedArray(NTuple{4,VecElement{UInt32}}, prod(B) ÷ 8))
+    base = box_base(blockIdx().x - Int32(1), tiles, vB, vTO)
+    t = threadIdx().x - Int32(1)
+    sq = @inbounds(ss[Q]) >> Int32(3)
+    it = t
+    while it < Int32(prod(B) ÷ 64)
+        from, to, inside = permute_boxes_load(it, base, ext, ss, vB, vQ, vSO, vBS)
+        if inside
+            Base.Cartesian.@nexprs 8 k -> w_k = unsafe_load(srcp, from + Int32(k - 1) * sq + Int32(1), Val(16))
+            out = transpose_square((w_1, w_2, w_3, w_4, w_5, w_6, w_7, w_8))
+            Base.Cartesian.@nexprs 8 k -> unsafe_store!(box, @inbounds(out[k]), to + Int32((k - 1) * (BS[1] ÷ 8) + 1), Val(16))
+        end
+        it += Int32(NT)
+    end
+    sync_threads()
+    last = Int32(prod(B) ÷ 8 - 1)
+    w = t
+    while w <= last
+        Base.Cartesian.@nexprs 4 j -> begin
+            a_j = w + Int32((j - 1) * NT)
+            (d_j, in_j, at_j) = permute_boxes_store(ifelse(a_j > last, last, a_j), base, ext, ds, vB, vQ, vDO)
+            v_j = unsafe_load(box, at_j + Int32(1), Val(16))
+        end
+        Base.Cartesian.@nexprs 4 j -> begin
+            (a_j <= last) & in_j && unsafe_store!(dstp, v_j, d_j + Int32(1), Val(16))
+        end
+        w += Int32(4NT)
+    end
+    return
+end
+
+# the merged modes' extents and strides (in src's order), and dst's order of them
+function box_modes(sz, perm)
+    mext, mperm = merge_permuted_modes(sz, Tuple(perm)); M = length(mext); im = invperm(collect(mperm)); dext = mext[mperm]
+    ss = ntuple(i -> prod(mext[1:i-1]; init = 1), M); dsd = ntuple(j -> prod(dext[1:j-1]; init = 1), M)
+    return Tuple(mext), ss, ntuple(i -> dsd[im[i]], M), Tuple(mperm)
+end
+# a tile of about t elements that fits extent e a whole number of times or nearly so, a multiple of 8; or all of e
+box_tile(e, t) = e <= t + t ÷ 2 ? e : 8cld(cld(e, round(Int, e / t)), 8)
+"""
+    box_candidates(size(src), perm; max_shmem)
+
+The boxes worth timing for a permutation of 2-byte elements that moves the stride-1 mode: tiles of src's mode 1 and of dst's, and if those
+modes are taken whole, a few indices of the modes that follow them in src and in dst. Empty where permute_boxes_kernel does not apply.
+"""
+function box_candidates(sz, perm; max_shmem = 160 * 1024)
+    ext, ss, ds, DO = box_modes(sz, perm); N = length(ext); q = DO[1]
+    R = NTuple{N,Int}[]
+    (q == 1 || ext[1] % 8 != 0 || ext[q] % 8 != 0) && return R
+    for t1 in (64, 128), tq in (64, 128), S in (1, 2, 4, 8), D in (1, 2, 4, 8)
+        B = ones(Int, N); B[1] = box_tile(ext[1], t1); B[q] = box_tile(ext[q], tq)
+        S > 1 && (B[1] < ext[1] || N < 2 || q == 2 || S > ext[2]) && continue
+        S > 1 && (B[2] = S)
+        d = DO[2]
+        D > 1 && (B[q] < ext[q] || d == 1 || D > ext[d]) && continue
+        D > 1 && (B[d] = max(B[d], D))
+        2prod(B) <= max_shmem && 2prod(B) >= 4096 && push!(R, Tuple(B))
+    end
+    return unique(R)
+end
+function permute_boxes!(dst, src, perm, B; order = :src, threads = 256)
+    ext, ss, ds, DO = box_modes(size(src), perm); N = length(ext); SO = ntuple(identity, N)
+    tiles = ntuple(m -> cld(ext[m], B[m]), N); i32(t) = map(Int32, t)
+    args = (i32(ext), i32(ss), i32(ds), i32(tiles), Val(B), Val(DO[1]), Val(SO), Val(DO), Val(order == :src ? SO : DO), Val(box_strides(B, DO)), Val(threads))
+    V = PERMUTE_WORD_TYPES[16]
+    dstp, srcp = reinterpret(CuPtr{V}, pointer(dst)), reinterpret(CuPtr{V}, pointer(src))
+    k = @cuda launch = false permute_boxes_kernel(dstp, srcp, args...)
+    # (more than 48 KB of shared memory has to be allowed per kernel)
+    attributes(k.fun)[GemmKernels.CUDA_INTERNALS.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = 2prod(B)
+    k(dstp, srcp, args...; threads, blocks = prod(tiles), shmem = 2prod(B))
+    return dst
+end
+# the variants with boxes: (qmerge = false, shape = :boxes, pairs = false, box, order, threads)
+box_variant(box, order = :src, threads = 256) = (; qmerge = false, shape = :boxes, pairs = false, box, order, threads)
+
 # the permutation with modes merged that stay next to each other, in the same order, in dst:
 # the merged extents in src order, and the merged permutation
 function merge_permuted_modes(ext::NTuple{N,Int}, perm::NTuple{N,Int}) where N
@@ -455,7 +618,10 @@ end
 # the first time it permutes a size without a variant (choose_permute_variant!: about 10
 # permutations, so not in a timed run: the tuner warms up every configuration first).
 const PERMUTE_VARIANT_DEFAULT = (qmerge = false, shape = :square, pairs = false)
-const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple, Tuple}, typeof(PERMUTE_VARIANT_DEFAULT)}()
+# (the variants with boxes, box_variant, have three more fields)
+const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple, Tuple}, NamedTuple}()
+# whether choose_permute_variant! times them too (off: the variants before 25 December 2026)
+const PERMUTE_BOXES = Ref(true)
 const PERMUTE_CHOOSE = Ref(false)
 
 # the square tiles' rule (64 x 64, unless 32 x 32 ones waste clearly fewer threads on partial
@@ -477,6 +643,10 @@ function permute_pairs_eligible(dst, src, e1, qext)
     end
 end
 
+# where permute_boxes_kernel applies: 2-byte elements, the stride-1 modes of src and dst whole numbers of 16-byte words, both tensors so aligned
+permute_boxes_eligible(dst, src, perm) = sizeof(eltype(src)) == 2 && !isempty(src) &&
+    let (ext, _, _, DO) = box_modes(size(src), perm); length(ext) > 1 && DO[1] != 1 && permute_square_elements(dst, src, ext[1], ext[DO[1]]) == 8; end
+
 export choose_permute_variant!
 """
     choose_permute_variant!(dst, src, perm; runs = 5)
@@ -489,7 +659,9 @@ first (only the default for permutations without the tiled transpose).
 """
 function choose_permute_variant!(dst::AbstractArray{T}, src::AbstractArray{T}, perm; runs = 5) where T
     key = (T, Tuple(Int.(perm)), size(src))
-    timed = Tuple{typeof(PERMUTE_VARIANT_DEFAULT), Float64}[]
+    timed = Tuple{NamedTuple, Float64}[]
+    time!(v) = (permute_tensor!(dst, src, perm; variant = v); CUDA.synchronize();
+                push!(timed, (v, minimum(CUDA.@elapsed(permute_tensor!(dst, src, perm; variant = v)) for _ in 1:runs))))
     seen = Set{Any}()
     for qmerge in (false, true), shape in (:square, :cost), pairs in (false, true)
         v = (; qmerge, shape, pairs)
@@ -499,9 +671,17 @@ function choose_permute_variant!(dst::AbstractArray{T}, src::AbstractArray{T}, p
         launch === nothing && v != PERMUTE_VARIANT_DEFAULT && continue
         launch in seen && continue
         push!(seen, launch)
-        permute_tensor!(dst, src, perm; variant = v)
-        CUDA.synchronize()
-        push!(timed, (v, minimum(CUDA.@elapsed(permute_tensor!(dst, src, perm; variant = v)) for _ in 1:runs)))
+        time!(v)
+    end
+    # boxes: every one with 256 threads, then the two fastest with other numbers of threads and the blocks in dst's order
+    if PERMUTE_BOXES[] && permute_boxes_eligible(dst, src, perm)
+        most = Int(attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+        # (a variant that the GPU refuses, e.g. for its registers with 1024 threads, is left out)
+        first_box = length(timed) + 1; box!(v) = try time!(v) catch err; @debug "permute_boxes: left out" v err end
+        foreach(B -> box!(box_variant(B)), box_candidates(size(src), perm; max_shmem = most))
+        for v in first.(first(sort(timed[first_box:end]; by = last), 2)), (order, threads) in ((:src, 128), (:src, 512), (:src, 1024), (:dst, v.threads))
+            box!(box_variant(v.box, order, threads))
+        end
     end
     sort!(timed; by = last)
     PERMUTE_VARIANT[key] = first(first(timed))
@@ -572,6 +752,10 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
         @cuda threads = (32, PERMUTE_ROWS) blocks = (cld(rows, per_block), segments) permute_rows_kernel(
             dst, src, ext32, sstride32, dstride32, Int32(rows))
     else
+        if variant.shape == :boxes
+            dry && return (:boxes, variant.box, variant.order, variant.threads)
+            return permute_boxes!(dst, src, perm, variant.box; variant.order, variant.threads)
+        end
         # dst's modes before src's stride-1 mode, taken together (permute_tiled_q_kernel), or
         # only dst's stride-1 mode
         qmodes = variant.qmerge ? Tuple(mperm[1:findfirst(==(1), mperm) - 1]) : (q,)
