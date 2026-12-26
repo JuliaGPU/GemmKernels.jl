@@ -198,6 +198,7 @@ function extra_gpu_memory(problem)
     extra = permuted * sizeof(Float16)
     parts = maximum(split_k_values(problem))
     parts == 1 && return extra
+    get(ENV, "GK_REFINE_SPLITS", "0") == "1" && (parts = max(parts, 32))      # (MAX_PARTS)
     M = prod(padded[m] for m in intersect(D, A); init = 1)
     N = prod(padded[n] for n in intersect(D, B); init = 1)
     return extra + parts * M * N * sizeof(Float32) + sizeof(Int32) * cld(M, 8) * cld(N, 8)
@@ -460,7 +461,16 @@ end
 const REFINE = get(ENV, "GK_REFINE", "0") == "1"
 const REFINE_QUEUE = Dict{String, Vector{Any}}()
 const REFINE_SEEN = Dict{String, Set{UInt}}()
-const NEIGHBOUR_WARPS = [(wm, wn) for wm in 2 .^ (0:3) for wn in 2 .^ (0:3)]
+# Block sizes that are not powers of two (23 December 2026): the search space has none, but with
+# GK_REFINE_BLOCKS_MN and GK_REFINE_BLOCKS_K (lists, e.g. 96,192 and 48; default none), refinement
+# also tries these values for a new best's BLOCK_M, BLOCK_N and BLOCK_K where they are within a
+# factor of two of its own, and 3 and 6 warps, which divide such blocks.
+block_list(name) = parse.(Int, filter(!isempty, strip.(split(get(ENV, name, ""), ','))))
+const REFINE_BLOCKS = (BLOCK_M = block_list("GK_REFINE_BLOCKS_MN"), BLOCK_N = block_list("GK_REFINE_BLOCKS_MN"),
+                       BLOCK_K = block_list("GK_REFINE_BLOCKS_K"))
+const NEIGHBOUR_WARPS = let w = all(isempty, REFINE_BLOCKS) ? 2 .^ (0:3) : [1, 2, 3, 4, 6, 8]
+    [(wm, wn) for wm in w for wn in w]
+end
 const NEIGHBOUR_OPS = OP_SHAPES
 # Since 6 December 2026 refinement also varies one of the block sizes (halved or doubled), the
 # kernel, the CTA swizzle, split-K, the indexing, the edge handling and the permutation, besides
@@ -470,6 +480,58 @@ const NEIGHBOUR_OPS = OP_SHAPES
 # warps and the operator shape, all of them, as before.
 const REFINE_WIDE = get(ENV, "GK_REFINE_WIDE", "1") == "1"
 const REFINE_MAX = parse(Int, get(ENV, "GK_REFINE_MAX", "40"))
+# Since 24 December 2026 refinement also varies how the operands and the result are ordered: for
+# each PERMUTE value, the GK_REFINE_LAYOUTS (default 2; 0: none, as before) orderings the model
+# estimates best with the new best's other parameters. Before, a neighbour with another PERMUTE
+# value kept the ordering that suited the operand as it was, and nothing changed it afterwards:
+# in p247 on the RTX 6000 Ada, TC32 and TC38 ended 10% and 9% slower than in p165, with an
+# ordering the model itself ranks well below that of p165's best.
+const REFINE_LAYOUTS = parse(Int, get(ENV, "GK_REFINE_LAYOUTS", "2"))
+# the `count` best orderings of a configuration by the model's estimate that pass the pre-check
+# (of equal estimates, those with the fewest differences first)
+function best_layouts(base, p, gpu, count)
+    scored = Tuple{Float64, Int, typeof(base)}[]
+    for pm in ModelOrder.permutations_of(p.Mmodes), pn in ModelOrder.permutations_of(p.Nmodes),
+        pk in ModelOrder.permutations_of(p.Kmodes), a in (true, false), b in (true, false), d in (true, false)
+        c = merge(base, (; is_A_col_major = a, is_B_col_major = b, is_D_col_major = d,
+                           PERM_M = pm, PERM_N = pn, PERM_K = pk))
+        score = ModelOrder.score(c; gpu, problem = p)
+        isfinite(score) || continue
+        push!(scored, (score, Base.count(k -> c[k] != base[k], keys(c)), c))
+    end
+    sort!(scored; by = x -> (x[1], x[2]))
+    best = typeof(base)[]
+    for (_, _, c) in scored
+        length(best) == count && break
+        precheck_config(c; max_shmem = gpu.smem_per_block) === nothing && push!(best, c)
+    end
+    return best
+end
+# More stages (24 December 2026): the search space has async kernels of 2-4 stages; with
+# GK_REFINE_STAGES (a list, e.g. 5,6; default none) refinement also tries these numbers of
+# stages when the new best is an async kernel (on the A100, 6 stages made TC14 13% faster; the kernels
+# take up to 8).
+const REFINE_STAGES = parse.(Int, filter(!isempty, strip.(split(get(ENV, "GK_REFINE_STAGES", ""), ','))))
+all(n -> 2 <= n <= 8, REFINE_STAGES) || error("GK_REFINE_STAGES: numbers from 2 to 8")
+function with_stages(kernel_str, n)
+    m = match(r"^(pipelined_async_(?:db_)?)\d+(.*)$", kernel_str)
+    return m === nothing ? nothing : string(m[1], n, m[2])
+end
+# Split-K that fills the GPU (24 December 2026): the search space has 1, 2, 4, 8 and 16 parts. With
+# GK_REFINE_SPLITS=1 (default 0), refinement also tries, where split-K applies, as many parts as
+# fill one and two waves of the SMs with the new best's block shape, that shape and those next to it
+# included, and one part more or fewer (cuTENSOR's plan of TC19 on the H100: 3 parts of 41 tiles for
+# 132 SMs, 43% faster than our best with 4).
+const REFINE_SPLITS = get(ENV, "GK_REFINE_SPLITS", "0") == "1"
+const MAX_PARTS = 32
+function wave_splits(problem, c, sms)
+    split_k_values(problem) == [1] && return Int[]
+    D, A, B = problem.modes
+    extent(modes) = prod(problem.extents[m] for m in modes; init = 1)
+    tiles = cld(extent(intersect(D, A)), c.BLOCK_M) * cld(extent(intersect(D, B)), c.BLOCK_N)
+    fills = [waves * sms ÷ tiles for waves in (1, 2)]
+    return sort!(unique!(filter(s -> 2 <= s <= MAX_PARTS, [fills; c.SPLIT_K - 1; c.SPLIT_K + 1])))
+end
 const REFINE_SEED_HASHES = Dict{String, Set{UInt}}()
 # of those, the seeds from related problems (GK_SEED_RELATED): source "related" instead of "seed"
 const RELATED_SEED_HASHES = Dict{String, Set{UInt}}()
@@ -510,12 +572,29 @@ function refine!(problem, row)
             8 <= base.BLOCK_N * f <= 512 && add(merge(base, (; BLOCK_N = Int(base.BLOCK_N * f))))
             8 <= base.BLOCK_K * f <= 128 && add(merge(base, (; BLOCK_K = Int(base.BLOCK_K * f))))
         end
+        # (GK_REFINE_BLOCKS)
+        for (dim, values) in pairs(REFINE_BLOCKS), v in values
+            (own = getproperty(base, dim); v != own && own ÷ 2 <= v <= 2 * own) && add(merge(base, NamedTuple{(dim,)}((v,))))
+        end
         foreach(k -> add(merge(base, (; kernel_str = k))), KERNEL_STRINGS)
+        for n in REFINE_STAGES
+            k = with_stages(base.kernel_str, n)
+            k === nothing || add(merge(base, (; kernel_str = k)))
+        end
+        REFINE_SPLITS && for bm in unique((base.BLOCK_M, 2 * base.BLOCK_M, base.BLOCK_M ÷ 2)), bn in unique((base.BLOCK_N, 2 * base.BLOCK_N, base.BLOCK_N ÷ 2))
+            32 <= bm <= 256 && 32 <= bn <= 256 || continue
+            (bm, bn) == (base.BLOCK_M, base.BLOCK_N) || bm == base.BLOCK_M || bn == base.BLOCK_N || continue
+            c = merge(base, (; BLOCK_M = bm, BLOCK_N = bn))
+            foreach(v -> add(merge(c, (; SPLIT_K = v))), wave_splits(problem, c, gpu.sms))
+        end
         foreach(s -> add(merge(base, (; cta_swizzle_str = s))), SWIZZLES)
         foreach(v -> add(merge(base, (; SPLIT_K = v))), split_k_values(problem))
         foreach(v -> add(merge(base, (; INDEXING = v))), INDEXING_VALUES)
         foreach(v -> add(merge(base, (; EDGE = v))), EDGE_VALUES)
         foreach(v -> add(merge(base, (; PERMUTE = v))), permute_values(problem))
+        REFINE_LAYOUTS > 0 && for v in permute_values(problem)
+            foreach(add, best_layouts(merge(base, (; PERMUTE = v)), p, gpu, REFINE_LAYOUTS))
+        end
         # the ones the model estimates best (as the model's order does)
         sort!(candidates; by = first)
         length(candidates) > REFINE_MAX && resize!(candidates, REFINE_MAX)
@@ -891,6 +970,15 @@ function precheck_config(config; max_shmem)
     # get_config: at least one element per thread for copying A, B and C
     (BLOCK_M * BLOCK_K < 32 * warps || BLOCK_K * BLOCK_N < 32 * warps ||
      BLOCK_M * BLOCK_N < 32 * warps) && return rejected
+    # get_config: a block shape that is not a power of two must divide evenly over the warps, and
+    # the warps must be able to share the copies of A, B and D evenly
+    if !all(ispow2, (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N))
+        (BLOCK_M % WARPS_M == 0 && BLOCK_N % WARPS_N == 0 && BLOCK_K % OP_K == 0) || return rejected
+        col(k) = hasproperty(config, k) ? getproperty(config, k) : true
+        all(((p, c),) -> GemmKernels.elements_per_thread(2, p, warps, c) > 0,
+            (((M = BLOCK_M, K = BLOCK_K), col(:is_A_col_major)), ((K = BLOCK_K, N = BLOCK_N), col(:is_B_col_major)),
+             ((M = BLOCK_M, N = BLOCK_N), col(:is_D_col_major)))) || return rejected
+    end
     # get_config: the warp tile (BLOCK ÷ WARPS) must be a multiple of the operator shape
     warp_m, warp_n = BLOCK_M ÷ WARPS_M, BLOCK_N ÷ WARPS_N
     (warp_m == 0 || warp_n == 0 || warp_m % OP_M != 0 || warp_n % OP_N != 0) && return rejected
@@ -970,7 +1058,8 @@ function precheck_config(config; max_shmem)
         # with a pre-permuted operand (PERMUTE), the kernel copies it in GEMM order
         p = precheck_permuted(config, PERMUTE)
         _, A, B = p.modes
-        nA = min(8, BLOCK_M * BLOCK_K ÷ (32 * warps)); nB = min(8, BLOCK_K * BLOCK_N ÷ (32 * warps))
+        nA = GemmKernels.elements_per_thread(2, (M = BLOCK_M, K = BLOCK_K), warps, config.is_A_col_major)
+        nB = GemmKernels.elements_per_thread(2, (K = BLOCK_K, N = BLOCK_N), warps, config.is_B_col_major)
         dimsA = config.is_A_col_major ? ModelOrder.positions(A, collect(config.PERM_M)) :
                                         ModelOrder.positions(A, collect(config.PERM_K))
         dimsB = config.is_B_col_major ? ModelOrder.positions(B, collect(config.PERM_K)) :
