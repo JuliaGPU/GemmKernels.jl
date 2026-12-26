@@ -416,6 +416,32 @@ function set_kernel_cache(dir)
 end
 kernel_cache_path() = GemmKernels.LAST_KERNEL_CACHE_PATH[]
 
+# GK_CANDIDATES_DIFFER (24 December 2026; default 0: off): phase 3 takes candidates that differ in
+# their block shape, their warps or the ordering of the operands and D, each the fastest of its
+# kind and at most that share slower than the fastest of all (0.1: 10%), before it takes several of one
+# kind. Phase 3's options (COPIES, ALPHA, DIRECT, SHARED) help one kind more than another, and without
+# this its candidates are often one kind three times, with other kernels or swizzles.
+const CANDIDATES_DIFFER = parse(Float64, get(ENV, "GK_CANDIDATES_DIFFER", "0"))
+function different_candidates(configs, key, count, share)
+    order = sortperm(key)
+    isempty(order) && return order
+    kind(i) = Tuple(configs[i, c] for c in (:BLOCK_M, :BLOCK_N, :BLOCK_K, :WARPS_M, :WARPS_N, :PERMUTE, :is_A_col_major,
+                                            :is_B_col_major, :is_D_col_major, :PERM_M, :PERM_N, :PERM_K))
+    picked, seen = Int[], Set()
+    for i in order
+        length(picked) == count && break
+        key[i] <= (1 + share) * key[order[1]] || break
+        kind(i) in seen && continue
+        push!(seen, kind(i)); push!(picked, i)
+    end
+    # (not enough kinds: the fastest others)
+    for i in order
+        length(picked) >= count && break
+        i in picked || push!(picked, i)
+    end
+    return picked
+end
+
 # the configurations of a problem that phase 3 benchmarks: the best BENCHMARK_CANDIDATES, by
 # time or, with GK_RANK=cycles, by cycles (a configuration without a clock counts at the
 # median clock, one with a clock below half the highest at the highest, see normalize_time);
@@ -429,7 +455,8 @@ function benchmark_candidates(configs)
     else
         configs.time
     end
-    return first(sortperm(key), BENCHMARK_CANDIDATES)
+    CANDIDATES_DIFFER > 0 || return first(sortperm(key), BENCHMARK_CANDIDATES)
+    return different_candidates(configs, key, BENCHMARK_CANDIDATES, CANDIDATES_DIFFER)
 end
 
 # How configurations are ranked (GK_RANK):
