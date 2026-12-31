@@ -21,10 +21,12 @@ using LLVMLoopInfo: @loopinfo
            min((part + 1) * per_part, k_tiles) * conf.block_shape.K
 end
 
-# With split-K, only the first part adds C: the other parts start from zero.
-@inline function c_for_this_part(frag, tile, epilogue)
+# With split-K, only the first part adds C: the other parts start from the operator's neutral
+# element (zero; for (+, max) the smallest value).
+@inline function c_for_this_part(frag, tile, epilogue, ::Type{O}) where {O}
     Epilogue.split_count(epilogue) == 1 && return frag
-    return blockIdx().z == 1 ? frag : Transform.Elementwise(zero)(frag, tile)
+    return blockIdx().z == 1 ? frag :
+           Transform.Elementwise(x -> Operator.neutral_element(O, typeof(x)))(frag, tile)
 end
 
 # The barriers around C's trip through shared memory. With β = 0, C's shared layout is
@@ -104,7 +106,7 @@ end
     @loopinfo unrollfull for i = 1 : num_fragments_m
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue, conf.operator)
         end
     end
 
@@ -412,7 +414,7 @@ function (kernel::MatmulSinglestageSliced{SLICES, COPIES})(conf::GemmKernels.Con
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
-                    @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, in_slice), tile), tile, epilogue)
+                    @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, in_slice), tile), tile, epilogue, conf.operator)
                 end
             end
         end
@@ -579,7 +581,7 @@ end
     @loopinfo unrollfull for i = 1 : num_fragments_m
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue, conf.operator)
         end
     end
 
@@ -854,7 +856,7 @@ end
     @loopinfo unrollfull for i = 1 : num_fragments_m
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue, conf.operator)
         end
     end
 
@@ -1185,7 +1187,7 @@ end
     @loopinfo unrollfull for i = 1 : num_fragments_m
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue, conf.operator)
         end
     end
 
@@ -1408,7 +1410,7 @@ end
     @loopinfo unrollfull for i = 1 : num_fragments_m
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, tile), tile), tile, epilogue, conf.operator)
         end
     end
 
@@ -1725,7 +1727,7 @@ base_kernel(kernel) = kernel
                 tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
                 if fragment_in_slice(scheme, conf, Val(SLICES), s, j, tile)
                     in_slice = fragment_to_slice(scheme, conf, Val(SLICES), s, tile)
-                    @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, in_slice), tile), tile, epilogue)
+                    @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(Operator.load_c(conf.operator, conf.shared_c_layout, shmem_c, in_slice), tile), tile, epilogue, conf.operator)
                 end
             end
         end
@@ -1852,7 +1854,7 @@ is_direct(kernel) = false
         @loopinfo unrollfull for j = 1 : num_fragments_n
             tile = translate_offset(warp_tile, (M = (i-1)*conf.compute_op_shape.M, N = (j-1)*conf.compute_op_shape.N))
             frag = Operator.load_c_direct(conf.operator, conf.global_c_layout, c, tile, (M = block_i, N = block_j), transf_gl2sh_c)
-            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(frag, tile), tile, epilogue)
+            @inbounds @immutable c_frags[i, j] = c_for_this_part(transf_sh2rf_c(frag, tile), tile, epilogue, conf.operator)
         end
     end
 

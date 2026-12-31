@@ -3,7 +3,7 @@ module Epilogue
 
 using CUDA
 using GemmKernels
-using GemmKernels: CTASwizzle
+using GemmKernels: CTASwizzle, Operator
 using GemmKernels.Tiling
 using LLVMLoopInfo: @loopinfo
 
@@ -80,10 +80,11 @@ end
 # Split-K: the grid has `S` thread blocks per output tile (blockIdx().z), each of which
 # computes the product over its own part of the K dimension. Each block writes its partial
 # tile, as it is laid out in shared memory, to a workspace in global memory, and counts the
-# finished parts of its tile with an atomic counter. The block that finishes last adds the S
-# partial tiles, always in the order of their part (so the result does not depend on the
-# order in which blocks finish), resets the counter for the next launch, and runs the
-# `inner` epilogue on the sum.
+# finished parts of its tile with an atomic counter. The block that finishes last combines the
+# S partial tiles as the operator says (Operator.combine_parts: a sum, or a maximum for
+# (+, max)), always in the order of their part (so the result does not depend on the order in
+# which blocks finish), resets the counter for the next launch, and runs the `inner` epilogue
+# on the result.
 #
 # Use with `plan_matmul(...; split_k = S)`, which wraps the epilogue and allocates the
 # workspace (S partial tiles per output tile) and the counters (one per output tile) when
@@ -130,9 +131,9 @@ split_count(_) = 1
 
     i = Int(threadIdx().x)
     while i <= n
-        acc = zero(T)
+        acc = Operator.neutral_element(conf.operator, T)
         for p in 0:S-1
-            acc += unsafe_load(workspace, base + p * n + i)
+            acc = Operator.combine_parts(conf.operator, acc, unsafe_load(workspace, base + p * n + i))
         end
         @inbounds shmem_d[i] = acc
         i += Int(blockDim().x)

@@ -142,6 +142,18 @@ abstract type TropicalFPUOp{M, N, K, mb, nb, kb, CT, AT} <: GeneralFPUOp{M, N, K
     return max(a + b, c)
 end
 
+# Split-K (Epilogue.SplitK) computes the product in parts along K. How two partial results are
+# combined, and what the parts other than the first start from instead of C: a sum and zero for the
+# tensor-core operators and FPUOp, a maximum and the smallest value for the (+, max) one. Another
+# operator of the CUDA cores (a GeneralFPUOp of the user's) has to define both.
+@inline combine_parts(::Type, x, y) = x + y
+@inline neutral_element(::Type, ::Type{T}) where {T} = zero(T)
+@inline combine_parts(::Type{<:TropicalFPUOp}, x, y) = max(x, y)
+@inline neutral_element(::Type{<:TropicalFPUOp}, ::Type{T}) where {T} = typemin(T)
+supports_split_k(::Type) = true
+supports_split_k(::Type{<:GeneralFPUOp}) = false
+supports_split_k(::Type{<:Union{FPUOp, TropicalFPUOp}}) = true
+
 @inline function mma(operator_type::Type{<:GeneralFPUOp{M, N, K, mb, nb, kb, CT, AT}}, a_frag, b_frag, c_frag) where {M, N, K, mb, nb, kb, CT, AT}
     a_frag = LocalArray{Tuple{M ÷ mb, K}, CT}(a_frag)
     b_frag = LocalArray{Tuple{K, N ÷ nb}, CT}(b_frag)

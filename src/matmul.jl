@@ -153,6 +153,8 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
         # every part stores its partial sum to shared memory through this transform
         is_identity_transform(transform_regs_to_shared_d) ||
             throw(ConfigError("Split-K needs the identity as transform_regs_to_shared_d"))
+        Operator.supports_split_k(conf.operator) ||
+            throw(ConfigError("Split-K needs to know how $(conf.operator) combines partial results: define Operator.supports_split_k, combine_parts and neutral_element for it"))
         epilogue = Epilogue.SplitK{Int(split_k), Layout.eltype(conf.shared_d_layout)}(epilogue)
         blocks = ((blocks isa Integer ? (blocks, 1) : Tuple(blocks))..., Int(split_k))
     end
