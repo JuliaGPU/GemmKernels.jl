@@ -5,7 +5,8 @@ using LinearAlgebra
 isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
 
 # Split-K (plan_matmul(...; split_k)): split_k thread blocks per output tile each compute part
-# of the K dimension; the last one to finish adds the partial tiles (Epilogue.SplitK).
+# of the K dimension; the last one to finish adds the partial tiles (Epilogue.SplitK),
+# or combines them as the operator says (Operator.combine_parts).
 
 # A WMMA GEMM with the given kernel and split, planned once and run twice: the second run
 # checks that the counters were reset, and must give exactly the same result (the partial
@@ -55,6 +56,28 @@ end
                                                       split_k = 3, transpose_a = true, transpose_b = true)
             @test isapprox(run1, reference; rtol = sqrt(eps(Float16)))
             @test run1 == run2
+        end
+
+        # (+, max): the parts are combined with a maximum, and all but the first start from -Inf, not
+        # from C = 0. All sums are negative, so that a part starting from zero, or parts that are
+        # added, give another result; K = 160: with 4 parts, the last one is empty.
+        @testcase "(+, max), $(kernel), K = $(K), split_k = $(split_k)" for kernel in kernels[1:2], K in [1024, 160],
+                                                                            split_k in [1, 2, 4]
+            M, N = 256, 128
+            A, B = CUDA.rand(Float32, M, K) .- 2f0, CUDA.rand(Float32, K, N) .- 2f0
+            C, D = CUDA.fill(-Inf32, M, N), CUDA.zeros(Float32, M, N)
+            TD = GemmKernels.Tensors.TensorDescriptor
+            plan = GemmKernels.Tensors.ContractionPlan(
+                1, A, TD(A), [1, 3], B, TD(B), [3, 2], 1, C, TD(C), [1, 2], D, TD(D), [1, 2];
+                operator = Operator.TropicalFPUOp, computeType = Float32, accumulateType = Float32,
+                blockShape = (M = 64, N = 64, K = 32), kernel, splitK = split_k)
+            A_host, B_host = Array(A), Array(B)
+            reference = [maximum(A_host[m, k] + B_host[k, n] for k in 1:K) for m in 1:M, n in 1:N]
+            for _ in 1:2
+                fill!(D, 0)
+                GemmKernels.Tensors.contraction!(plan, 1, A, B, 1, C, D)
+                @test Array(D) == reference
+            end
         end
 
         @testcase "Rejections" begin
