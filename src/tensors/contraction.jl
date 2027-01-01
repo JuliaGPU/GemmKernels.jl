@@ -114,7 +114,8 @@ mutable struct ContractionPlan
     function ContractionPlan(desc::ContractionDescriptor, α, a, b, β, c, d;
                              algo::ALGO=ALGO_GETT, operator=Operator.WMMAOp,
                              blockShape=nothing, warpsPerBlock=nothing, computeWarp=nothing,
-                             kernel=Kernel.matmul_singlestage, splitK=1, indexing=:default,
+                             kernel=Kernel.matmul_singlestage, splitK=1, splitReduce::Symbol=GemmKernels.SPLIT_REDUCE[],
+                             indexing=:default,
                              edge=:pad, permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
                              alphaPlacement::Symbol=ALPHA_PLACEMENT[],
                              sharedPadding::Symbol=SHARED_PADDING[], fuseModes::Bool=GETTLayout.FUSE_MODES[],
@@ -197,7 +198,7 @@ mutable struct ContractionPlan
                 transform_global_to_shared_c = Transform.Elementwise(x -> β * unaryOpC(x)),
                 transform_regs_to_shared_d = transf_d,
                 transform_shared_to_global_d = transf_out,
-                kernel, split_k = splitK)
+                kernel, split_k = splitK, split_reduce = splitReduce)
 
         else
             throw(ArgumentError("Unsupported algorithm $algo: only ALGO_GETT, ALGO_TGETT and ALGO_TTGT are implemented"))
@@ -223,6 +224,7 @@ mutable struct ContractionPlan
         computeWarp=nothing,
         kernel=Kernel.matmul_singlestage,
         splitK=1,
+        splitReduce::Symbol=GemmKernels.SPLIT_REDUCE[],
         indexing=:default,
         edge=:pad,
         permute::Symbol=(algo == ALGO_TGETT ? :AB : :none),
@@ -243,7 +245,7 @@ mutable struct ContractionPlan
             accumulateType
         )
         return ContractionPlan(desc, α, a, b, β, c, d; algo, operator, kernel,
-                               blockShape, warpsPerBlock, computeWarp, splitK, indexing, edge,
+                               blockShape, warpsPerBlock, computeWarp, splitK, splitReduce, indexing, edge,
                                permute, alphaPlacement, sharedPadding, fuseModes, directPointers,
                                elementwisePlacement, layout, hopperConfig)
     end
