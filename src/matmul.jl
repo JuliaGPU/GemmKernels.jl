@@ -28,6 +28,10 @@ const LAST_KERNEL_CACHE_PATH = Ref{String}("")
 # low-level
 #
 
+# where the parts of split-K are combined by default (plan_matmul's split_reduce): by the last
+# block of every output tile (:block), or by a second kernel (:launch)
+const SPLIT_REDUCE = Ref(:block)
+
 mutable struct MatmulPlan
     const conf::Config
 
@@ -43,7 +47,8 @@ mutable struct MatmulPlan
     const kernel
     const args
 
-    # with split-K: the workspace and the counters, allocated when the plan is first executed
+    # with split-K: the workspace and the counters (or the kernel that combines the parts), made
+    # when the plan is first executed
     workspace
 end
 
@@ -115,6 +120,7 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
                      epilogue = Epilogue.Default(),
                      kernel = Kernel.matmul_singlestage,
                      split_k::Integer = 1,
+                     split_reduce::Symbol = SPLIT_REDUCE[],
                      maxregs::Union{Nothing,Int} = MAXREGS[])
     threads = conf.warps_per_block * 32
     # a part of the output's tiles only (CTASwizzle.Region): whole tiles, copies that start where the
@@ -155,7 +161,13 @@ function plan_matmul(@nospecialize(conf::Config), a, b, c, d;
             throw(ConfigError("Split-K needs the identity as transform_regs_to_shared_d"))
         Operator.supports_split_k(conf.operator) ||
             throw(ConfigError("Split-K needs to know how $(conf.operator) combines partial results: define Operator.supports_split_k, combine_parts and neutral_element for it"))
-        epilogue = Epilogue.SplitK{Int(split_k), Layout.eltype(conf.shared_d_layout)}(epilogue)
+        # :launch: a second kernel combines the parts, on all SMs (Epilogue.SplitKStore)
+        split_reduce in (:block, :launch) ||
+            throw(ArgumentError("split_reduce must be :block or :launch, not $(repr(split_reduce))"))
+        split_reduce === :launch && !(epilogue isa Epilogue.Default) &&
+            throw(ConfigError("split_reduce = :launch only supports the default epilogue, not $(typeof(epilogue))"))
+        SplitEpilogue = split_reduce === :launch ? Epilogue.SplitKStore : Epilogue.SplitK
+        epilogue = SplitEpilogue{Int(split_k), Layout.eltype(conf.shared_d_layout)}(epilogue)
         blocks = ((blocks isa Integer ? (blocks, 1) : Tuple(blocks))..., Int(split_k))
     end
 
@@ -366,18 +378,34 @@ function matmul(plan::MatmulPlan, a, b, c, d)
 
     args = plan.args
     epilogue = last(args)
-    if epilogue isa Epilogue.SplitK
-        # allocate the workspace (one partial tile per part and output tile, as laid out in
-        # shared memory) and the counters (zero, and reset to zero by every launch) once
+    if epilogue isa Union{Epilogue.SplitK, Epilogue.SplitKStore}
+        # once: allocate the workspace (one partial tile per part and output tile, as laid out in
+        # shared memory), and the counters (zero, and reset to zero by every launch) or compile the
+        # kernel that combines the parts
         if plan.workspace === nothing
             conf = plan.conf
             tiles = cld(conf.matmul_shape.M, conf.block_shape.M) * cld(conf.matmul_shape.N, conf.block_shape.N)
             tile_size = prod(Layout.physical_size(conf.shared_d_layout,
                                                   (; M = conf.block_shape.M, N = conf.block_shape.N)))
             T = Layout.eltype(conf.shared_d_layout)
-            plan.workspace = (CuArray{T}(undef, Epilogue.split_count(epilogue) * tiles * tile_size),
-                              CUDA.zeros(Int32, tiles))
+            workspace = CuArray{T}(undef, Epilogue.split_count(epilogue) * tiles * tile_size)
+            plan.workspace = if epilogue isa Epilogue.SplitK
+                (workspace, CUDA.zeros(Int32, tiles))
+            else
+                sms = Int(attribute(device(), CUDA_INTERNALS.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+                shares = Val(Epilogue.reduce_shares(tiles, sms))
+                store = typeof(epilogue)(pointer(workspace), epilogue.inner)
+                transform = args[4]   # transform_shared_to_global_d
+                reduce = @cuda launch = false Epilogue.splitk_reduce(conf, store, d, transform, shares)
+                (workspace, store, reduce, transform, shares, (tiles, Epilogue.reduce_shares(tiles, sms)))
+            end
         end
+    end
+    if epilogue isa Epilogue.SplitKStore
+        _, store, reduce, transform, shares, blocks = plan.workspace
+        plan.linked(plan.conf, a, b, c, d, args[1:end-1]..., store; plan.threads, plan.blocks, plan.shmem)
+        return reduce(plan.conf, store, d, transform, shares; plan.threads, blocks)
+    elseif epilogue isa Epilogue.SplitK
         workspace, counters = plan.workspace
         args = (args[1:end-1]..., typeof(epilogue)(pointer(workspace), pointer(counters), epilogue.inner))
     end

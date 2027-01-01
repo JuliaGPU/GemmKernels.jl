@@ -144,4 +144,76 @@ split_count(_) = 1
     ep.inner(conf, d, shmem_d, transform)
 end
 
+# Split-K whose parts are combined by a second kernel (`plan_matmul(...; split_reduce = :launch)`).
+# With `SplitK`, one thread block per output tile combines all of its parts. With few output tiles in
+# many parts, that is all of the reduction on a few SMs while the others wait: a tile of 160 x 160
+# in 27 parts is 2.8 MB. Here, every block of the first launch only stores its partial tile, and
+# `splitk_reduce` then combines the parts, with `R` thread blocks per output tile, so that all SMs
+# take part. The parts are combined in the same order as by `SplitK`.
+struct SplitKStore{S, T, E}
+    workspace::CuPtr{T}
+    inner::E
+end
+
+SplitKStore{S, T}(inner) where {S, T} = SplitKStore{S, T, typeof(inner)}(CuPtr{T}(0), inner)
+
+split_count(::SplitKStore{S}) where {S} = S
+
+@inline function (ep::SplitKStore{S, T})(conf::GemmKernels.Config, d, shmem_d, transform) where {S, T}
+    block_i, block_j = CTASwizzle.cta_swizzle(conf.cta_swizzle, blockIdx(), conf.block_shape, conf.matmul_shape)
+    tiles_m = cld(conf.matmul_shape.M, conf.block_shape.M)
+    tile = (block_j ÷ conf.block_shape.N) * tiles_m + block_i ÷ conf.block_shape.M   # 0-based
+    n = length(shmem_d)
+    base = (tile * S + blockIdx().z - 1) * n
+    workspace = reinterpret(Core.LLVMPtr{T, AS.Global}, ep.workspace)
+
+    i = Int(threadIdx().x)
+    while i <= n
+        @inbounds unsafe_store!(workspace, shmem_d[i], base + i)
+        i += Int(blockDim().x)
+    end
+    return
+end
+
+# The second kernel: D = the transform of the S partial tiles combined. blockIdx().x is the output
+# tile, blockIdx().y which of the R shares of it this block does: the copies to D of a warp are
+# divided among 32 R threads instead of 32.
+function splitk_reduce(conf::GemmKernels.Config, ep::SplitKStore{S, T}, d, transform, ::Val{R}) where {S, T, R}
+    tile = Int(blockIdx().x) - 1   # 0-based
+    warpId = (threadIdx().x - 1) ÷ 32 + 1
+    laneId = (threadIdx().x - 1) % 32 + 1 + 32 * (blockIdx().y - 1)
+
+    tiles_m = cld(conf.matmul_shape.M, conf.block_shape.M)
+    block_i = (tile % tiles_m) * conf.block_shape.M
+    block_j = (tile ÷ tiles_m) * conf.block_shape.N
+    block_tile = Tile(conf.block_shape)
+    size_ = Layout.physical_size(conf.shared_d_layout, block_tile.MN.size)
+    n = prod(size_)
+    workspace = reinterpret(Core.LLVMPtr{T, AS.Global}, ep.workspace)
+
+    @tileloop conf for warp_tile = parallelise(block_tile.MN, Tile(conf.mem_cd_warp), warpId, conf.warps_per_block, conf.is_cd_col_major)
+        @tileloop conf for thread_tile = parallelise(warp_tile, Tile(conf.mem_cd_thread), laneId, 32 * R, conf.is_cd_col_major)
+            parts = ntuple(Val(S)) do p
+                Base.@_inline_meta
+                part = CuDeviceArray{T, length(size_), AS.Global}(workspace + (tile * S + p - 1) * n * sizeof(T), size_)
+                @inbounds Layout.load(conf.shared_d_layout, part, thread_tile)
+            end
+            x = transform(combine_all(conf.operator, parts), thread_tile)
+            @inbounds Layout.store!(conf.global_d_layout, d, x, translate_base(thread_tile, (M = block_i, N = block_j)))
+        end
+    end
+    return
+end
+
+@inline combine(op::Type, x::VecElement, y::VecElement) = VecElement(Operator.combine_parts(op, x.value, y.value))
+@inline combine(op::Type, x::Tuple, y::Tuple) = ntuple(i -> combine(op, x[i], y[i]), Val(length(x)))
+@inline combine(op::Type, x, y) = Operator.combine_parts(op, x, y)
+@generated function combine_all(::Type{O}, parts::NTuple{S, Any}) where {O, S}
+    ex = foldl((x, p) -> :(combine(O, $x, parts[$p])), 2:S; init = :(parts[1]))
+    return :(Base.@_inline_meta; $ex)
+end
+
+# how many blocks share the reduction of an output tile: about one block per SM in total
+reduce_shares(tiles, sms) = clamp(cld(sms, tiles), 1, 16)
+
 end

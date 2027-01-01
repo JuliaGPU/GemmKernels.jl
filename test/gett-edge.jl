@@ -130,13 +130,18 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                                               accumulate_type = Float32, zero_c = true)
             split_kernels = Any[Kernel.matmul_singlestage, Kernel.matmul_pipelined, Kernel.matmul_pipelined_ng]
             capability(device()) ≥ v"8.0" && push!(split_kernels, Kernel.matmul_pipelined_async(3))
-            for split in [2, 3, 4], kernel in split_kernels
+            for split in [2, 3, 4], kernel in split_kernels, split_reduce in [:block, :launch]
                 params = (; BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32, WARPS_M = 2, WARPS_N = 2,
                             OP_M = 16, OP_N = 16, OP_K = 16, kernel,
                             is_A_col_major = true, is_B_col_major = true, is_D_col_major = true,
                             PERM_M = [1], PERM_N = [2], PERM_K = [3], cta_swizzle = CTASwizzle.Identity,
                             EDGE = "partialk", SPLIT_K = split)
-                @test run_contraction(problem, params)
+                GemmKernels.SPLIT_REDUCE[] = split_reduce   # (what plan_matmul does by default)
+                try
+                    @test run_contraction(problem, params)
+                finally
+                    GemmKernels.SPLIT_REDUCE[] = :block
+                end
             end
         end
 
