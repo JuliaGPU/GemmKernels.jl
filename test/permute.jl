@@ -138,6 +138,23 @@ isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
                 Tensors.PERMUTE_CHOOSE[] = false
                 delete!(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), size(src2)))
             end
+            # the choice by several tasks at once, for several sizes: all permute correctly, and every
+            # size gets its choice
+            sizes = [(64, 72, 24, 8 * i) for i in 1:8]
+            Tensors.PERMUTE_CHOOSE[] = true
+            try
+                correct = fetch.([Threads.@spawn begin
+                    x = CUDA.rand(Float16, sz...)
+                    y = CuArray{Float16}(undef, sz[2], sz[4], sz[1], sz[3])
+                    Tensors.permute_tensor!(y, x, (2, 4, 1, 3))
+                    Array(y) == permutedims(Array(x), (2, 4, 1, 3))
+                end for sz in sizes])
+                @test all(correct)
+                @test all(sz -> haskey(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), sz)), sizes)
+            finally
+                Tensors.PERMUTE_CHOOSE[] = false
+                foreach(sz -> delete!(Tensors.PERMUTE_VARIANT, (Float16, (2, 4, 1, 3), sz)), sizes)
+            end
             # rows only: the default, timed
             src = CUDA.rand(Float16, 8, 6, 2)
             @test first.(Tensors.choose_permute_variant!(similar(src, 8, 2, 6), src, (1, 3, 2))) == [Tensors.PERMUTE_VARIANT_DEFAULT]

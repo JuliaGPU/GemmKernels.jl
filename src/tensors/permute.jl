@@ -620,6 +620,8 @@ end
 const PERMUTE_VARIANT_DEFAULT = (qmerge = false, shape = :square, pairs = false)
 # (the variants with boxes, box_variant, have three more fields)
 const PERMUTE_VARIANT = Dict{Tuple{DataType, Tuple, Tuple}, NamedTuple}()
+# held to read or change PERMUTE_VARIANT: tasks may permute on several GPUs at once
+const PERMUTE_VARIANT_LOCK = ReentrantLock()
 # whether choose_permute_variant! times them too (off: the variants before 25 December 2026)
 const PERMUTE_BOXES = Ref(true)
 const PERMUTE_CHOOSE = Ref(false)
@@ -653,7 +655,7 @@ export choose_permute_variant!
 
 Times `permute_tensor!(dst, src, perm)` with each variant of the tiled transpose that applies
 (dst's leading modes merged or not, square or cost-chosen tiles, one or two elements per
-thread), and keeps the fastest for this element type, permutation and size of `src`
+thread), the fastest ones twice, and keeps the fastest for this element type, permutation and size of `src`
 (PERMUTE_VARIANT), which permute_tensor! then uses by default. Leaves `dst` permuted. Returns the variants and their times in seconds, fastest
 first (only the default for permutations without the tiled transpose).
 """
@@ -684,7 +686,21 @@ function choose_permute_variant!(dst::AbstractArray{T}, src::AbstractArray{T}, p
         end
     end
     sort!(timed; by = last)
-    PERMUTE_VARIANT[key] = first(first(timed))
+    # The fastest variants are often closer to each other than one launch's time varies. Those within
+    # 15% of the fastest (6 at most) are timed again, in turns: the mean of the faster half of their
+    # runs. Where the L2 cannot hold both arrays, every run is several launches, as the first one
+    # after another variant finds other data in the L2.
+    near = [v for (v, t) in first(timed, 6) if t <= 1.15 * timed[1][2]]
+    if length(near) > 1
+        l2 = attribute(device(), GemmKernels.CUDA_INTERNALS.DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+        launches, rounds = 2 * sizeof(T) * length(src) > l2 ? (8, 8) : (1, 24)
+        again = [CUDA.@elapsed(foreach(_ -> permute_tensor!(dst, src, perm; variant = v), 1:launches)) / launches
+                 for v in near, _ in 1:rounds]
+        half = rounds ÷ 2
+        timed[eachindex(near)] = [(v, sum(sort(again[i, :])[1:half]) / half) for (i, v) in enumerate(near)]
+        sort!(timed; by = last)
+    end
+    @lock PERMUTE_VARIANT_LOCK PERMUTE_VARIANT[key] = first(first(timed))
     return timed
 end
 
@@ -704,11 +720,12 @@ function permute_tensor!(dst::AbstractArray{T,N}, src::AbstractArray{T,N}, perm;
     perm = Tuple(Int.(perm))
     if variant === nothing
         key = (T, perm, size(src))
-        if !dry && PERMUTE_CHOOSE[] && !haskey(PERMUTE_VARIANT, key) && size(dst) == ntuple(i -> size(src, perm[i]), N)
+        chosen = @lock PERMUTE_VARIANT_LOCK get(PERMUTE_VARIANT, key, nothing)
+        if !dry && PERMUTE_CHOOSE[] && chosen === nothing && size(dst) == ntuple(i -> size(src, perm[i]), N)
             choose_permute_variant!(dst, src, perm)   # leaves dst permuted
             return dst
         end
-        variant = get(PERMUTE_VARIANT, key, PERMUTE_VARIANT_DEFAULT)
+        variant = something(chosen, PERMUTE_VARIANT_DEFAULT)
     end
     length(perm) == N && isperm(perm) || throw(ArgumentError("$perm is not a permutation of 1:$N"))
     size(dst) == ntuple(i -> size(src, perm[i]), N) ||
