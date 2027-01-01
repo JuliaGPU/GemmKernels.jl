@@ -1,6 +1,7 @@
 using GemmKernels
 
 isdefined(@__MODULE__, :Configs) || include("../configs/configs.jl")
+isdefined(@__MODULE__, :ModelOrder) || include("../tuning/model-order.jl")
 
 # Block shapes, powers of two or not: the warps of a block share the copies of its tiles of A, B,
 # C and D (Tiling.parallelise, get_config's mem_*_warp and mem_*_thread).
@@ -24,6 +25,16 @@ end
     @testcase "powers of two are accepted" begin
         for block_shape in [(M = 128, N = 128, K = 32), (M = 64, N = 32, K = 16), (M = 32, N = 256, K = 64)]
             @test wmma_config(block_shape; gemm_shape = (M = 1024, N = 1024, K = 1024)) isa GemmKernels.Config
+        end
+    end
+
+    # the tuner's cost model pads the extents as the kernels' tensors are padded
+    # (tuning/model-order.jl, which only uses Base)
+    @testcase "the cost model's padding, multiple of $multiple" for multiple in [32, 64, 128, 48, 80, 96, 160, 192]
+        for extents in [(72,), (200,), (72, 72), (24, 200), (312, 7), (24, 20, 72)]
+            padded = ModelOrder.minimal_padding(extents, multiple)
+            @test prod(padded) % multiple == 0 && all(padded .>= extents)
+            @test prod(padded) == prod(Configs.find_minimal_padding(extents, multiple))
         end
     end
 

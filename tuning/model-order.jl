@@ -56,6 +56,14 @@ function power_two_sequence(start, multiple)
 end
 
 function minimal_padding(extents, multiple)
+    # as Configs.find_minimal_padding: with a block dimension that is not a power of two, every
+    # extent is padded to a multiple of some divisor of it
+    if !ispow2(multiple)
+        divisors = filter(d -> multiple % d == 0, 1:multiple)
+        res = [x for x in Iterators.product((unique(cld(e, d) * d for d in divisors) for e in extents)...)
+               if prod(x) % multiple == 0]
+        return res[argmin(map(prod, res))]
+    end
     res = collect(Iterators.filter(x -> prod(x) % multiple == 0,
                                    Iterators.product(power_two_sequence.(extents, multiple)...)))
     _, idx = findmin(prod, res)
